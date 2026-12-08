@@ -6,8 +6,8 @@
 
 - 阶段：**P0 地基（进行中）**
 - 下一步：第 1 波并行实现 P0-2 / P0-3 / P0-7，完成后进入 P0-4 / P0-5 与集成
-- 进行中：P0-4（调度器）、P0-5（HTTP/SSE/占位前端）；P0-2、P0-3、P0-7 已完成
-- 最近更新：2026-12-08（P0-7 平台层完成；Windows attrs 恢复补齐；清单 mode 示例统一为权限位）
+- 进行中：P0-4（调度器）；P0-2、P0-3、P0-5、P0-7 已完成
+- 最近更新：2026-12-08（P0-5 HTTP/SSE/占位前端完成；P0-7 平台层完成）
 
 ## 阶段总览
 
@@ -27,7 +27,7 @@
 - [x] P0-2 应用库 schema/迁移、设置与任务 DAO 骨架
 - [x] P0-3 `logs/YYYY.M.D_HHMM.log` 文件日志、内存环形缓冲、状态广播
 - [ ] P0-4 调度器骨架：计划解析、队列、触发、取消、防重复
-- [ ] P0-5 `net/http` 服务、`/api/state`、`/api/events`、占位前端、`go:embed`
+- [x] P0-5 `net/http` 服务、`/api/state`、`/api/events`、占位前端、`go:embed`
 - [ ] P0-6 单元测试、`scripts/build.ps1`、`scripts/build.sh`、`go vet`/`go test` 通过
 - [x] P0-7 平台抽象层：元数据、文件锁、长路径、目录 sync、文件系统根（`internal/fsutil/`）
 - [ ] P0-8 双端交叉编译检查（windows/amd64 + linux/amd64）

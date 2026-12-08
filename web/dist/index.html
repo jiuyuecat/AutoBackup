@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AutoBackup</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-title">AutoBackup</span>
+      <span class="brand-sub">自动备份 · Windows / Linux · 本地存储</span>
+    </div>
+    <div class="meta">
+      <span id="conn-badge" class="badge badge-idle" role="status" aria-live="polite">连接中…</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="card span-2" aria-labelledby="tasks-title">
+      <div class="card-h">
+        <h2 id="tasks-title">任务</h2>
+        <span class="hint">只读预览 · P0</span>
+      </div>
+      <div class="table-wrap">
+        <table class="tbl">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>名称</th>
+              <th>类型</th>
+              <th>计划</th>
+              <th>下次运行</th>
+              <th>状态</th>
+            </tr>
+          </thead>
+          <tbody id="tasks-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="active-card" class="card span-2" aria-labelledby="active-title" hidden>
+      <div class="card-h">
+        <h2 id="active-title">运行中</h2>
+      </div>
+      <div id="active-list" class="active-list"></div>
+    </section>
+
+    <section class="card span-2" aria-labelledby="warn-title">
+      <div class="card-h">
+        <h2 id="warn-title">警告</h2>
+        <div class="counts">
+          <span id="err-count" class="count count-err">错误 0</span>
+          <span id="warn-count" class="count count-warn">警告 0</span>
+        </div>
+      </div>
+      <ul id="warnings-list" class="warning-list"></ul>
+      <div id="warnings-empty" class="empty">无警告</div>
+    </section>
+
+    <section class="card span-2" aria-labelledby="logs-title">
+      <div class="card-h">
+        <h2 id="logs-title">日志</h2>
+        <button id="log-pause" class="btn btn-ghost" type="button" aria-pressed="false">暂停滚动</button>
+      </div>
+      <div id="log-body" class="log-body" role="log" aria-live="off"></div>
+      <div id="log-empty" class="empty">暂无日志</div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span id="footer-message" class="footer-msg">就绪</span>
+  </footer>
+</body>
+</html>

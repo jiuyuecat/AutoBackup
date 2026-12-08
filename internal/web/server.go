@@ -1,0 +1,97 @@
+// Package web 提供 WebUI 的 HTTP 服务：状态快照、SSE 事件流与静态前端资源。
+//
+// 该包只依赖 internal/state 与内嵌的前端产物，不装配应用生命周期；由
+// internal/app 在启动 HTTP 监听时把 Handler 挂到 net/http.Server 上。
+package web
+
+import (
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"autobackup/internal/state"
+	webassets "autobackup/web"
+)
+
+// Options 是 Server 的构造参数。
+type Options struct {
+	// Bus 是共享状态来源；为 nil 时使用一个独立的空 Bus（便于预览与测试）。
+	Bus *state.Bus
+	// Assets 是前端文件根；为 nil 时使用编译进二进制的 web/dist。
+	Assets fs.FS
+	// Version 由 /api/version 返回，可为空。
+	Version string
+}
+
+// Server 持有状态总线、前端资源与版本信息。
+type Server struct {
+	bus     *state.Bus
+	assets  fs.FS
+	version string
+}
+
+// New 构造 Server；不会启动监听。
+func New(opts Options) *Server {
+	bus := opts.Bus
+	if bus == nil {
+		bus = state.New(0)
+	}
+	assets := opts.Assets
+	if assets == nil {
+		assets = webassets.Dist()
+	}
+	return &Server{bus: bus, assets: assets, version: opts.Version}
+}
+
+// Handler 返回可直接挂到 http.Server 的路由处理器。
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(s.route)
+}
+
+func (s *Server) route(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.URL.Path == "/api/state":
+		s.handleState(w, r)
+	case r.URL.Path == "/api/events":
+		s.handleEvents(w, r)
+	case r.URL.Path == "/api/version":
+		s.handleVersion(w, r)
+	case r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/"):
+		writeError(w, r, http.StatusNotFound, "not found")
+	default:
+		s.handleStatic(w, r)
+	}
+}
+
+type errorBody struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error"`
+}
+
+func methodNotAllowed(w http.ResponseWriter, r *http.Request, allow string) {
+	w.Header().Set("Allow", allow)
+	writeError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+}
+
+func writeError(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	writeJSON(w, r, status, errorBody{OK: false, Error: msg})
+}
+
+func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		// 本服务返回的都是固定结构，编码失败属于内部错误。
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
+}
