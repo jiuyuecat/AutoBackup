@@ -6,13 +6,13 @@
 
 ### 1.1 目标
 
-用 Go 重写自动备份程序，交付 Windows 优先、单 exe、带 WebUI 的备份工具：
+用 Go 重写自动备份程序，交付 Windows 与 Linux 双端、单文件、带 WebUI 的备份工具：
 
 - 支持两种任务类型：`full`（完整 zip）与 `incremental`（块级去重）。
 - 计划任务、手动运行、取消、实时进度、历史日志。
 - WebUI：任务列表、5 步编辑向导、进度面板、日志、版本浏览、完整恢复。
 - 配置与索引存 SQLite；增量索引按任务分库，可重建。
-- 单 exe：前端构建产物 `go:embed`，运行时只需 exe + 数据目录。
+- 单文件：前端构建产物 `go:embed`，运行时只需可执行文件 + 数据目录。
 
 ### 1.2 v1 不做
 
@@ -20,6 +20,8 @@
 - 跨任务块去重、增量链跨机器迁移、断点续传。
 - 移动端适配、多用户/权限系统。
 - `hybrid` 的“多读单写”：配置值接受，行为等同 `serial`。
+- Windows ACL、Unix xattr/ACL、硬链接、稀疏文件、Unix socket/FIFO/设备文件。
+- macOS 构建；后续需要时再加。
 
 ### 1.3 参考来源
 
@@ -38,6 +40,9 @@
 | 6 | 日志保留 `logs/YYYY.M.D_HHMM.log` 与 `[HH:MM:SS] [LEVEL] msg` 格式 |
 | 7 | v1 只备份本地磁盘；不做加密、远端、VSS、USN |
 | 8 | SQLite 驱动固定 `modernc.org/sqlite`；全项目禁止 cgo |
+| 9 | 双端支持 Windows amd64 与 Linux amd64；纯 Go 交叉编译，产出两个可执行文件 |
+| 10 | 跨系统恢复双向尽力支持：Windows 备份可在 Linux 恢复，反之亦然；权限/属性按目标系统映射，非法文件名/大小写冲突跳过并汇总报告 |
+| 11 | Linux 保存 mode + uid/gid；root 运行时恢复属主与权限，非 root 只恢复 mode 并告警 |
 
 ## 3. 技术栈与目录结构
 
@@ -45,12 +50,13 @@
 
 | 层 | 选型 | 说明 |
 |---|---|---|
-| 语言 | Go 1.25+ | Windows amd64 为主 |
+| 语言 | Go 1.25+ | Windows amd64 + Linux amd64 |
 | SQLite | `modernc.org/sqlite` | 纯 Go，无 cgo |
 | 压缩 | 标准库 `archive/zip` + `compress/flate` | zip deflate，级别 6 默认 |
 | 哈希 | 标准库 `crypto/sha256` | 块哈希、文件哈希 |
 | HTTP | 标准库 `net/http` | REST + SSE |
-| 前端 | Vue 3 + Vite + TypeScript | 构建产物 `web/dist` 通过 `go:embed` 打包 |
+| 系统调用 | `golang.org/x/sys` | 文件锁、Windows 服务、服务控制 |
+| 前端 | Vue 3 + Vite + TypeScript | 构建产物通过 `go:embed` 打包 |
 | 样式 | 手写 CSS | 沿用原项目深色变量，不引入组件库 |
 
 ### 3.2 目录结构
@@ -58,11 +64,23 @@
 ```text
 cmd/autobackup/            程序入口、命令行参数
 internal/
-  app/                     应用装配、生命周期、锁
+  app/                     应用装配、生命周期、单实例锁
   config/                  应用库、任务/设置 DAO、校验
   scheduler/               计划解析、队列、触发/取消
+  fsutil/                  平台抽象层（build tag）
+    meta_unix.go           读取/恢复 mode、uid/gid、mtime
+    meta_windows.go        读取/恢复 attrs、mtime
+    lock_unix.go           flock 实现
+    lock_windows.go        LockFileEx 实现
+    path_unix.go           路径校验
+    path_windows.go        长路径、保留名、非法字符、盘符
+    sync_unix.go           目录 fsync
+    sync_windows.go        目录 fsync no-op
+    roots_unix.go          文件系统根
+    roots_windows.go       盘符枚举
+    rename.go              原子改名 + Windows 重试
   backup/
-    full/                  全量引擎
+    full/                  全量引擎、全量恢复
     incr/                  增量引擎
       scan.go              枚举、过滤、变化检测
       chunk.go             切块、哈希、blocklist
@@ -71,6 +89,7 @@ internal/
       pipeline.go          增量备份编排
       retention.go         版本删除
       compact.go           compact
+      rebuild.go           从卷重建索引
       reconcile.go         启动对账
       restore.go           增量恢复
   logfile/                 文件日志、内存环形缓冲
@@ -78,13 +97,41 @@ internal/
   web/                     HTTP 路由、API、embed
   version/                 版本信息（ldflags 注入）
 web/                       前端源码；dist/ 为构建产物
+deploy/                    systemd unit、Windows 服务安装说明
 docs/                      开发文档
-scripts/                   构建脚本
+scripts/                   构建与交叉编译脚本
 ```
+
+### 3.3 跨平台设计
+
+核心原则：业务层不出现 `runtime.GOOS` 分支；所有平台差异收敛到 `internal/fsutil`，对上层暴露同一套接口。
+
+| 关注点 | Windows | Linux | 统一策略 |
+|---|---|---|---|
+| 路径分隔符 | `\` | `/` | 配置存本机绝对路径；清单/zip 内统一 `/`，恢复时转本机 |
+| 大小写 | 不区分 | 区分 | 按原始大小写存储；恢复目标为 Windows 时检测 `strings.EqualFold` 冲突 |
+| 非法文件名 | `<>:"\|?*`、`CON/NUL/COM1` 等保留名、结尾点/空格 | 仅 `/` 和 NUL | 恢复前用 `filepath.IsLocal` + 平台校验；非法文件跳过并计入报告 |
+| 长路径 | 260 字符历史限制 | 4096 | Windows 超 240 字符加 `\\?\` 前缀；测试 >260 字符 |
+| 文件元数据 | 只读/隐藏/系统/归档属性 | mode + uid/gid | `Meta` 结构统一收集；`meta_json` 记录全部字段 |
+| 符号链接 | 创建需权限/开发者模式 | 普通操作 | 存 `link_target`；创建失败告警，不中断任务 |
+| 文件锁 | `LockFileEx` | `flock` | `fsutil.Lock` 接口，build tag 实现 |
+| 原子改名 | 目标被占用会失败 | 同文件系统原子 | 临时文件 + 重命名；Windows 失败重试/退避 |
+| 目录 fsync | 不支持 | 支持 | Unix 真正 fsync，Windows no-op |
+| 特殊文件 | 无 | socket/FIFO/设备 | 扫描时跳过并告警 |
+| 文件系统根 | 盘符枚举 | `/` | `/api/fs/list` 按平台返回根列表 |
+| 时间精度 | 100ns | ns | 统一 `mtime_ns`（int64） |
+
+补充规则：
+
+- 文件名按 UTF-8 处理。Linux 上遇到非 UTF-8 字节的文件名，v1 跳过并告警，不做静默替换（后续可加百分号编码）。
+- 备份数据平台中立：路径为相对路径，元数据带平台字段；跨系统恢复时只应用目标平台支持的字段。
+- 同一个应用库不要在两套系统间共享（任务里的绝对路径不同）；备份目标目录可以共享。
+- 数据目录默认在可执行文件同级；Linux 以 systemd 运行时用 `--data-dir=/var/lib/autobackup`，目录权限 0750，属主为运行用户。
+- 新建卷文件权限 0644、目录 0755（受 umask 影响）；不继承源文件的权限到备份目录。
 
 ## 4. 运行时数据布局
 
-默认数据目录 = exe 所在目录；可用 `--data-dir` 覆盖。
+默认数据目录 = 可执行文件所在目录；可用 `--data-dir` 覆盖。Linux 以 systemd 运行时建议 `--data-dir=/var/lib/autobackup`（0750，属主为服务用户）。
 
 ```text
 {data-dir}/
@@ -109,6 +156,8 @@ scripts/                   构建脚本
 - 目标目录不能位于源目录内部；源目录也不能位于目标目录内部。
 - 目标目录必须可写；增量任务的目标必须是本地路径。
 - 全量与增量任务可以共用目标目录（靠前缀区分），但推荐分开。
+- 同一份应用库不要跨 Windows/Linux 共用（任务内是绝对路径）；备份目标目录和增量卷可以跨系统共享。
+- 数据目录、索引库、锁文件需要运行用户可写；备份目标需要可写。Linux 下不要用 root 运行整个服务，只有需要恢复属主时才用 root 执行恢复。
 
 ## 5. 应用数据库（data/backupd.db）
 
@@ -222,7 +271,8 @@ CREATE TABLE fileset (
   timestamp  TEXT NOT NULL,            -- UTC RFC3339
   file_count INTEGER NOT NULL,
   total_size INTEGER NOT NULL,
-  is_full    INTEGER NOT NULL DEFAULT 1
+  is_full    INTEGER NOT NULL DEFAULT 1,
+  source_os  TEXT NOT NULL DEFAULT ''  -- windows | linux
 );
 
 CREATE TABLE filelookup (
@@ -230,7 +280,7 @@ CREATE TABLE filelookup (
   path        TEXT NOT NULL,           -- 相对路径，'/' 分隔
   type        TEXT NOT NULL CHECK (type IN ('file','dir','symlink')),
   size        INTEGER NOT NULL,
-  mtime_ms    INTEGER NOT NULL,
+  mtime_ns    INTEGER NOT NULL,
   meta_hash   TEXT NOT NULL,
   meta_json   TEXT NOT NULL,
   blockset_id INTEGER,
@@ -293,6 +343,7 @@ CREATE TABLE indexblocklink (
 说明：
 
 - `blockset_id` 为 `NULL` 表示目录/符号链接/空文件；空文件仍按长度 0 建 `blockset`，便于统一。
+- `filelookup.meta_json` 保存平台元数据的规范化 JSON；`mtime_ns` 单独成列用于排序/展示，变更检测以 `meta_hash` 为准。
 - 块是全局去重单位；`block(hash,size)` 唯一。
 - blocklist 块也是普通块，存在 `block` 表里；`blocklisthash` 只记录文件 blockset 与 blocklist 块的顺序关系。
 - 不设引用计数字段；删除时按“是否仍被 `blocksetentry` 或 `blocklisthash` 引用”判断存活。
@@ -303,10 +354,11 @@ CREATE TABLE indexblocklink (
 
 - 文件名：`{taskid}_{YYYYMMDD_HHMMSS}.zip`（本地时间）。
 - 同秒冲突：已存在时追加 `_2`、`_3`，如 `dfk_20261208_030000_2.zip`。
-- 临时文件：`{zipname}.tmp`，写完 `fsync` 后 `os.Rename` 为正式文件。
-- zip 内容：文件条目使用相对路径、`/` 分隔；目录条目不写（保持原项目行为）；文件 mtime 保留。
-- 符号链接：跟随（与原项目一致）。
+- 临时文件：`{zipname}.tmp`，写完 `fsync` 后原子改名为正式文件（Windows 失败重试/退避）。
+- zip 内容：文件条目使用相对路径、`/` 分隔；目录条目不写（保持原项目行为）；文件 mtime 保留；通过 `zip.FileHeader.SetMode` 写入权限位（Linux 恢复时应用，Windows 忽略）。
+- 符号链接：跟随（与原项目一致）；必须记录已访问目录的 inode/文件 ID，避免循环和重复遍历。
 - 压缩：deflate，级别 `compression_level`（默认 6）。
+- 平台：文件枚举使用 `fsutil` 的 `Lstat`/`ReadDir` 抽象；Windows 长路径、Linux 特殊文件跳过规则在 `fsutil` 内处理。
 - 进度阶段：`scanning`（统计文件数/字节数）→ `compressing`（流式写入）→ `done`。
 - 保留：`auto_delete=1` 且 `keep_count>0` 时，按 `{taskid}_*.zip` 的 mtime 倒序保留最新 N 个；启动时清理残留 `{taskid}_*.zip.tmp` 并执行同样清理。
 
@@ -327,6 +379,7 @@ CREATE TABLE indexblocklink (
   "format": "autobackup/1",
   "volume_type": "blocks",
   "task_id": "dfk",
+  "source_os": "windows",
   "created_at": "2026-12-08T03:00:00Z",
   "blocksize": 1048576,
   "hash_algorithm": "SHA256",
@@ -377,9 +430,11 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
   "path": "plugins/foo.jar",
   "type": "file",
   "size": 123456,
-  "mtime_ms": 1765000000123,
+  "mtime_ns": 1765000000123000000,
   "mode": 420,
   "attrs": 32,
+  "uid": 0,
+  "gid": 0,
   "blockhash": "<base64url>"        // 0 < size <= blocksize 时存在
 }
 ```
@@ -391,7 +446,11 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
   "path": "world/region/r.0.0.mca",
   "type": "file",
   "size": 10485760,
-  "mtime_ms": 1765000000123,
+  "mtime_ns": 1765000000123000000,
+  "mode": 420,
+  "attrs": 0,
+  "uid": 1000,
+  "gid": 1000,
   "blocklists": ["<base64url>", "<base64url>"]
 }
 ```
@@ -399,13 +458,13 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 目录：
 
 ```json
-{"path": "plugins", "type": "dir", "size": 0, "mtime_ms": 1765000000123, "mode": 2147484141}
+{"path": "plugins", "type": "dir", "size": 0, "mtime_ns": 1765000000123000000, "mode": 2147484141, "attrs": 0}
 ```
 
 符号链接：
 
 ```json
-{"path": "link", "type": "symlink", "size": 0, "mtime_ms": 1765000000123, "link_target": "target"}
+{"path": "link", "type": "symlink", "size": 0, "mtime_ns": 1765000000123000000, "link_target": "target"}
 ```
 
 空文件：不写 `blockhash`/`blocklists`，`size=0`；恢复时创建空文件。
@@ -418,9 +477,10 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 - blocklist：把所有数据块哈希的原始 32 字节按顺序拼接；按 `blocksize` 切分这个字节流，每段作为一个 blocklist 块，计算其块哈希并写入 dblock。
 - 单块文件不需要 blocklist；多块文件的 dlist 只记录 blocklist 块哈希。
 - 恢复时：dlist → blocklist 块 → 数据块哈希序列 → 数据块。
-- 元数据 `meta_json`：规范化 JSON（字段固定顺序）：
-  `{"type":"file","size":123,"mtime_ms":...,"mode":420,"attrs":32,"link_target":""}`
+- 元数据 `meta_json`：规范化 JSON（字段固定顺序，平台不支持的字段写 0/空串，保证哈希稳定）：
+  `{"type":"file","size":123,"mtime_ns":1765000000123000000,"mode":420,"attrs":32,"uid":0,"gid":0,"link_target":""}`
   `meta_hash = base64url(SHA256(meta_json 字节))`。元数据不单独做块存储，直接放在 dlist/`filelookup` 中（v1 简化）。
+- 平台字段说明：`mode` 为 Unix 权限位（Windows 用只读位近似）；`attrs` 为 Windows 文件属性；`uid/gid` 仅 Unix 有效；`link_target` 仅符号链接有效。
 
 ## 8. 全量备份流程
 
@@ -462,8 +522,9 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 递归遍历源目录：
 
 - 应用 `depth`、include/exclude 正则（与全量同一套语义）。
-- 对每个条目 `lstat`（不跟随符号链接）；记录 `type/size/mtime_ms/mode/attrs`。
-- 计算 `meta_hash`。
+- 对每个条目 `lstat`（不跟随符号链接）；记录 `type/size/mtime_ns/mode/attrs/uid/gid/link_target`。
+- 计算 `meta_hash`；元数据字段由 `fsutil` 按平台收集。
+- Unix socket、FIFO、设备文件跳过并计入 warning；非 UTF-8 文件名跳过并计入 warning。
 - 与上一版本同路径条目比较：`type`、`size`、`meta_hash` 全部相同 → 未变化，复用旧 `filelookup.id`。
 - 不存在于上一版本 → 新文件。
 - 上一版本存在但本次未扫描到 → 视为删除（不写入新版本）。
@@ -566,8 +627,8 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 ### 11.3 防重复
 
-- 任务锁文件 `{data-dir}/locks/{taskid}.lock`（O_CREATE|O_EXCL + PID），运行结束释放。
-- 应用单实例锁 `{data-dir}/backupd.lock`。
+- 任务锁文件 `{data-dir}/locks/{taskid}.lock`（`fsutil.Lock`：Unix `flock` / Windows `LockFileEx`），运行结束释放。
+- 应用单实例锁 `{data-dir}/backupd.lock`，进程生命周期内持有。
 - 调度触发与手动触发共用同一队列去重逻辑。
 
 ## 12. 启动对账
@@ -653,7 +714,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | PUT | `/api/settings` | 更新设置 |
 | GET | `/api/config/export` | 导出任务为 YAML |
 | POST | `/api/config/import` | 从 YAML 导入任务（手动触发） |
-| POST | `/api/fs/list` | 目录浏览（路径选择器） |
+| POST | `/api/fs/list` | 目录浏览（Windows 盘符 / Linux 根目录，由 `fsutil` 提供） |
 
 `/api/state` 载荷：
 
@@ -675,7 +736,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 - 列出 `<target>/{taskid}_*.zip`，按 mtime 倒序。
 - 选择 zip → 解压到目标目录；冲突策略：`overwrite` / `skip` / `rename`。
-- 路径安全：拒绝绝对路径、`..`、Windows 盘符、UNC；解压后路径必须位于目标目录内。
+- 路径安全：拒绝绝对路径、`..`、Windows 盘符、UNC；转换成本机路径后用 `filepath.IsLocal` 校验，解压后路径必须位于目标目录内。
 - 恢复文件 mtime；目录按需创建。
 
 ### 15.2 增量恢复
@@ -690,6 +751,25 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
    - 块读取后校验 SHA256；不一致则该文件失败并记录 error。
 6. 写入临时文件 → fsync → 原子改名；恢复 `mtime/mode/attrs`；符号链接按 `link_target` 重建（失败则告警）。
 7. 恢复任务进入队列且优先于备份；进度通过 `/api/events` 推送。
+
+### 15.3 跨平台恢复规则
+
+- 路径：清单内 `/` 转本机分隔符，再用 `filepath.IsLocal` 校验；拒绝绝对路径、`..`、盘符、UNC。
+- Windows：额外检查保留名（`CON/NUL/COM1...`）、非法字符、结尾点/空格、260 字符长路径；对本次恢复涉及的文件检测大小写冲突（`strings.EqualFold`）。
+- Linux：检查单段文件名长度、非 UTF-8 字节；非法项跳过并写入恢复报告。
+- 元数据映射：
+
+| 源 → 目标 | 处理 |
+|---|---|
+| Windows → Windows | 恢复 attrs 与 mtime |
+| Linux → Linux | 恢复 mode、mtime；root 时恢复 uid/gid，非 root 告警 |
+| Windows → Linux | 忽略 attrs/uid/gid；只读文件映射为 0444，其余 0644；恢复 mtime |
+| Linux → Windows | 忽略 uid/gid/attrs；无写权限的文件设置只读属性；恢复 mtime |
+
+- 全量 zip：优先使用 zip 条目中的 Unix mode；缺失时按上表默认值处理。
+- 符号链接：按 `link_target` 重建；Windows 权限不足时告警并跳过，不中断整体恢复。
+- 恢复报告：汇总“非法文件名跳过、权限不足、哈希不匹配、符号链接失败、属主未恢复”等条目，UI 可查看。
+- 任何情况下不得写到目标目录之外；冲突策略只作用于目标目录内的已存在文件。
 
 索引库丢失时，v1 不提供恢复；P4 增加“从 dlist + dindex 重建索引”。
 
@@ -706,9 +786,11 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | P0-3 | 文件日志、内存日志、状态广播 | `internal/logfile/`、`internal/state/` |
 | P0-4 | 调度器骨架、队列、取消、计划解析 | `internal/scheduler/` |
 | P0-5 | HTTP 服务、SSE、占位 UI、embed | `internal/web/`、`web/dist/index.html` |
-| P0-6 | P0 测试与构建脚本 | 单元测试、`scripts/build.ps1` |
+| P0-6 | P0 测试与构建脚本 | 单元测试、`scripts/build.ps1`、`scripts/build.sh` |
+| P0-7 | 平台抽象层：元数据、锁、长路径、目录 sync、文件系统根 | `internal/fsutil/` |
+| P0-8 | 双端交叉编译检查 | `GOOS=windows/linux go build ./...` 脚本与结果 |
 
-**退出条件**：`go build ./...` 通过；程序启动生成日志；浏览器打开占位页；`/api/state` 返回任务与日志；调度器能触发/取消一个 dummy 任务；`go test ./...` 通过。
+**退出条件**：`go build ./...`、`GOOS=windows GOARCH=amd64 go build ./...`、`GOOS=linux GOARCH=amd64 go build ./...` 均通过；程序启动生成日志；浏览器打开占位页；`/api/state` 返回任务与日志；调度器能触发/取消一个 dummy 任务；`go test ./...` 通过。
 
 ### P1 全量与任务管理
 
@@ -718,8 +800,9 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | P1-2 | 任务 CRUD、校验、运行历史 API | `internal/config/`、`internal/web/` |
 | P1-3 | 前端外壳、任务列表、全量任务表单、进度/日志面板 | `web/src/` |
 | P1-4 | 全量集成测试 | `internal/backup/full/*_test.go` |
+| P1-5 | 双端全量验证（Windows + Linux/CI） | 测试记录 |
 
-**退出条件**：通过 UI 创建 full 任务并运行；产物命名/内容/日志格式符合规格；过滤与深度生效；取消删除 `.tmp`；keep_count 清理正确；启动清理正确。
+**退出条件**：通过 UI 创建 full 任务并运行；产物命名/内容/日志格式符合规格；过滤与深度生效；取消删除 `.tmp`；keep_count 清理正确；启动清理正确；Windows 本机与 Linux（CI/WSL/实机至少一种）各跑通一次。
 
 ### P2 增量引擎核心
 
@@ -727,7 +810,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 |---|---|---|
 | P2-1 | 索引库 schema 与 DAO | `internal/backup/incr/index/` |
 | P2-2 | dblock/dindex/dlist 读写与 manifest | `internal/backup/incr/volume.go` |
-| P2-3 | 扫描、过滤、变化检测、metadata hash | `internal/backup/incr/scan.go` |
+| P2-3 | 扫描、过滤、变化检测、平台元数据、metadata hash | `internal/backup/incr/scan.go`、`internal/fsutil/` |
 | P2-4 | 切块、块哈希、blocklist、文件级去重 | `internal/backup/incr/chunk.go` |
 | P2-5 | 增量编排、封卷、进度、取消 | `internal/backup/incr/pipeline.go` |
 | P2-6 | 启动对账、失败清理 | `internal/backup/incr/reconcile.go` |
@@ -735,19 +818,19 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 依赖：P2-1 与 P2-2 可并行；P2-3/P2-4 可并行；P2-5 依赖前三者；P2-6/P2-7 依赖 P2-5。
 
-**退出条件**：首次运行写入全部块并生成 dlist；源无变化时二次运行不产生新版本/新数据卷；修改一个文件只上传变化块；删除文件后新版本不含该文件；取消后无临时卷、旧版本可恢复；块去重率可验证。
+**退出条件**：首次运行写入全部块并生成 dlist；源无变化时二次运行不产生新版本/新数据卷；修改一个文件只上传变化块；删除文件后新版本不含该文件；取消后无临时卷、旧版本可恢复；块去重率可验证；`mtime_ns`、`mode/attrs/uid/gid` 正确写入 dlist 与索引库。
 
 ### P3 恢复
 
 | ID | 任务 | 交付物 |
 |---|---|---|
-| P3-1 | 全量恢复（解压、路径安全、冲突策略） | `internal/backup/full/restore.go` |
-| P3-2 | 增量恢复（版本、文件树、块读取、校验） | `internal/backup/incr/restore.go` |
+| P3-1 | 全量恢复（解压、路径安全、冲突策略、平台元数据） | `internal/backup/full/restore.go` |
+| P3-2 | 增量恢复（版本、文件树、块读取、校验、平台元数据） | `internal/backup/incr/restore.go` |
 | P3-3 | 恢复队列与 API | `internal/scheduler/`、`internal/web/` |
 | P3-4 | 恢复向导 UI | `web/src/` |
-| P3-5 | 恢复集成测试（逐字节/哈希比对） | `*_test.go` |
+| P3-5 | 恢复集成测试（逐字节/哈希比对、跨系统用例） | `*_test.go` |
 
-**退出条件**：全量与增量恢复到空目录后与源逐字节一致；单文件/子目录恢复正确；覆盖/跳过/重命名策略生效；路径穿越被拒绝；恢复任务优先于备份。
+**退出条件**：全量与增量恢复到空目录后与源逐字节一致；单文件/子目录恢复正确；覆盖/跳过/重命名策略生效；路径穿越被拒绝；恢复任务优先于备份；Windows 与 Linux 之间的跨系统恢复用例通过（权限按目标系统映射并记录告警）。
 
 ### P4 保留、删除与 compact
 
@@ -768,29 +851,31 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | P5-1 | 任务向导完善（新建/编辑/校验/错误定位） | `web/src/` |
 | P5-2 | 设置页、YAML 导入/导出、界面文本、消息模板 | `web/src/`、`internal/web/` |
 | P5-3 | 日志页、批量运行、警告区、恢复进度 | `web/src/` |
-| P5-4 | UI 手工验收与修复 | 验收记录 |
+| P5-4 | 文件系统选择器（Windows 盘符 / Linux 根目录） | `web/src/`、`internal/web/` |
+| P5-5 | UI 手工验收与修复（双端各一次） | 验收记录 |
 
-**退出条件**：所有页面可用；新建/编辑/删除/运行/取消/恢复/设置全流程通过；刷新/重连后状态正确；无控制台错误。
+**退出条件**：所有页面可用；新建/编辑/删除/运行/取消/恢复/设置全流程通过；刷新/重连后状态正确；无控制台错误；Windows 与 Linux 各完成一次手工验收。
 
 ### P6 发布与运维
 
 | ID | 任务 | 交付物 |
 |---|---|---|
-| P6-1 | 构建脚本、版本注入、单 exe 产物 | `scripts/`、`internal/version` |
-| P6-2 | Windows 服务安装/卸载（可选命令行子命令） | `internal/service/` |
-| P6-3 | 优雅退出、崩溃日志、单实例锁 | `internal/app/` |
-| P6-4 | 使用文档、发布说明 | `README.md`、`docs/` |
+| P6-1 | 双端构建脚本、版本注入、发布产物 | `scripts/`、`internal/version` |
+| P6-2 | Windows 服务安装/卸载 + Linux systemd unit | `internal/service/`、`deploy/autobackup.service` |
+| P6-3 | 优雅退出、崩溃日志、单实例锁 | `internal/app/`、`internal/fsutil/` |
+| P6-4 | 双端安装/使用文档、发布说明 | `README.md`、`docs/DEPLOYMENT.md` |
 
-**退出条件**：干净 Windows 环境解压即用；服务模式可开机自启；退出时任务取消且无残留；日志/数据目录正确。
+**退出条件**：干净 Windows 与 Linux 环境解压即用；Windows 服务可开机自启；Linux systemd 可 `enable --now`；退出时任务取消且无残留；日志/数据目录正确；两个平台均产出可执行文件。
 
 ## 17. 测试策略
 
-- 单元测试：计划解析、校验、过滤器、深度、卷命名、blocklist 切分、保留策略计算。
+- 单元测试：计划解析、校验、过滤器、深度、卷命名、blocklist 切分、保留策略计算、路径校验、元数据映射。
 - 集成测试：`t.TempDir()` 构造目录树，跑 full/incr，检查 zip 条目、索引库、恢复结果。
-- 边界：空目录、空文件、大文件、长路径、中文/空格路径、只读文件、被占用文件、符号链接、删除/改名、重复运行。
+- 边界：空目录、空文件、大文件、长路径（>260 字符）、中文/空格路径、只读文件、被占用文件、符号链接、删除/改名、重复运行、Windows 保留名、大小写冲突、非 UTF-8 文件名。
 - 失败注入：取消、磁盘满（可用小分区/模拟 writer）、索引库损坏、卷缺失。
+- 平台矩阵：Windows 与 Linux 各自运行 `go test ./...`；提交前额外跑两个 `GOOS` 的交叉编译。Linux 无实机时用 CI 或 WSL。
 - `go test -race ./...` 必须通过。
-- UI：浏览器手工验收关键路径；后续可加 Playwright。
+- UI：浏览器手工验收关键路径（双端各一次）；后续可加 Playwright。
 
 ## 18. 构建与发布
 
@@ -800,13 +885,25 @@ cd web
 npm ci
 npm run build
 
-# 后端
-go build -trimpath -ldflags "-s -w" -o bin/autobackup.exe ./cmd/autobackup
+# Windows amd64
+$env:GOOS="windows"; $env:GOARCH="amd64"
+go build -trimpath -ldflags "-s -w" -o bin/autobackup_windows_amd64.exe ./cmd/autobackup
+
+# Linux amd64
+$env:GOOS="linux"; $env:GOARCH="amd64"
+go build -trimpath -ldflags "-s -w" -o bin/autobackup_linux_amd64 ./cmd/autobackup
+```
+
+```bash
+# Linux / Git Bash 等价命令
+GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/autobackup_windows_amd64.exe ./cmd/autobackup
+GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/autobackup_linux_amd64 ./cmd/autobackup
 ```
 
 - `internal/version` 由 ldflags 注入：`Version`、`Commit`、`BuildDate`。
 - `web/dist` 提交到仓库，保证 `go build` 不依赖 npm。
-- 发布产物：`bin/autobackup.exe` + 空 `data/`、`logs/` 目录说明。
+- 发布产物：`bin/autobackup_windows_amd64.exe`、`bin/autobackup_linux_amd64`，附 `deploy/` 下的 systemd unit 与 Windows 服务安装说明。
+- 后续需要 Linux arm64 时，只需增加 `GOOS=linux GOARCH=arm64` 构建目标，不改代码。
 
 ## 19. 编码约定
 
@@ -814,9 +911,12 @@ go build -trimpath -ldflags "-s -w" -o bin/autobackup.exe ./cmd/autobackup
 - 错误用 `fmt.Errorf("...: %w", err)` 包装；对外 API 返回可读中文错误。
 - 所有长任务接收 `context.Context`；循环内定期检查 `ctx.Err()`。
 - 文件写入统一 `writeTemp + fsync + rename`；路径用 `filepath`，zip/清单内用 `/`。
+- 平台差异只允许出现在 `internal/fsutil` 的 build tag 文件中；业务包不得 import `syscall` 或直接判断 `runtime.GOOS`。
+- 时间统一 `mtime_ns`（int64）；内部时区 UTC，展示用本地时间。
+- 路径进入清单前必须校验：相对路径、`/` 分隔、无 `..`、无盘符/UNC、无 NUL。
 - SQLite 查询参数化；事务边界清晰；禁止在事务中做磁盘 IO。
 - 日志不要打印敏感信息（v1 无凭据）。
-- 测试不依赖真实时钟：注入 clock 或使用可配置的 now 函数。
+- 测试不依赖真实时钟：注入 clock 或使用可配置的 now 函数；平台相关测试用 build tag 分开。
 
 ## 20. 变更控制
 

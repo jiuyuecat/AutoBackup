@@ -4,7 +4,7 @@
 
 ## 1. 项目使命
 
-用 Go 重写自动备份程序 `AutoBackup`，交付一个 Windows 优先、单 exe、带 WebUI 的备份工具。
+用 Go 重写自动备份程序 `AutoBackup`，交付一个 Windows 与 Linux 双端、单文件、带 WebUI 的备份工具。
 
 - `full` 任务：完整 zip 备份，行为 1:1 对齐 `reference/autobackup`。
 - `incremental` 任务：Duplicati 风格块级去重，`dblock`/`dindex`/`dlist` 三类 zip 卷 + 每任务 SQLite 索引。
@@ -26,6 +26,9 @@
 | 6 | 日志保留原格式：`logs/YYYY.M.D_HHMM.log`，正文 `[HH:MM:SS] [LEVEL] msg`，文件头/尾格式不变 |
 | 7 | v1 只备份本地磁盘；不做加密、远端后端、VSS、USN journal |
 | 8 | 使用 `modernc.org/sqlite`，全项目禁止 cgo |
+| 9 | 双端支持 Windows amd64 与 Linux amd64；纯 Go 交叉编译，产物为两个可执行文件 |
+| 10 | 跨系统恢复双向尽力支持：权限/属性按目标系统映射，非法文件名/大小写冲突跳过并汇总报告 |
+| 11 | Linux 保存 mode + uid/gid；root 运行时恢复属主与权限，非 root 只恢复 mode 并告警 |
 
 ## 3. 角色与分工
 
@@ -82,6 +85,8 @@ gofmt -l .            # 必须无输出
 go vet ./...
 go test ./...
 go build ./...
+GOOS=windows GOARCH=amd64 go build ./...
+GOOS=linux   GOARCH=amd64 go build ./...
 ```
 
 - 涉及 WebUI：启动程序，用浏览器验证关键路径；控制台无报错。
@@ -114,6 +119,9 @@ go build ./...
 - 不读取或迁移 `config.yaml`；不把 YAML 当第二真源。
 - 不做加密、远端存储、VSS、USN journal、跨任务去重。
 - 不引入 cgo；不引入需要系统依赖的库。
+- 不在业务层写 `runtime.GOOS` 分支；平台差异只能落在 `internal/fsutil` 的 build tag 文件中。
+- 不备份 Unix socket、FIFO、设备文件；扫描时跳过并告警。
+- 不做 Windows ACL、Unix xattr 的保存/恢复（v1 边界）。
 - 不改全量任务的命名、日志格式、`.tmp` 原子改名、`keep_count` 语义。
 - 不实现 `hybrid` 的“多读单写”：配置值保留兼容，行为等同 `serial`。
 - 不在 WebUI 引入重型组件库；沿用深色自定义样式与 SSE 推送。
@@ -125,13 +133,13 @@ go build ./...
 
 | 阶段 | 目标 | 退出条件 |
 |---|---|---|
-| P0 | 项目骨架：应用库、日志、状态、调度、HTTP 壳 | 程序可启动，`/api/state` 可用，日志格式正确，测试通过 |
+| P0 | 项目骨架：应用库、日志、状态、调度、HTTP 壳、平台抽象层 | 程序可启动，`/api/state` 可用，日志格式正确，双端交叉编译通过 |
 | P1 | 全量引擎 + 任务 CRUD + 基础 UI | 通过 UI 创建并跑通 full 任务，产物/日志/清理符合规格 |
 | P2 | 增量引擎核心 | 首次全量块、二次零上传、改一文件只传变化块，取消可恢复 |
-| P3 | 完整恢复 | 全量与增量恢复逐字节一致，路径安全与冲突策略生效 |
+| P3 | 完整恢复 | 全量与增量恢复逐字节一致，跨系统恢复与路径安全生效 |
 | P4 | 保留、删除与 compact | 旧版本按策略删除，空间可回收，旧版本仍可恢复 |
 | P5 | UI 完善与配置导入导出 | 向导/设置/日志/批量操作完整，关键路径通过 |
-| P6 | 发布与运维 | 单 exe 构建、Windows 服务、优雅退出、发布文档 |
+| P6 | 发布与运维 | 双端构建、Windows 服务、systemd unit、优雅退出、发布文档 |
 
 ## 10. 常见陷阱
 
@@ -143,3 +151,8 @@ go build ./...
 - SQLite：开启 WAL；写事务串行；索引库按任务分文件，避免全局锁。
 - 取消：所有长循环检查 `context.Context`；取消后清理临时卷并回滚索引事务。
 - 崩溃：索引库以“卷写完 → 记录提交 → 清单最后”为顺序；启动时对账 `Temporary` 卷与磁盘文件。
+- 平台：任何 `syscall`、文件属性、锁、长路径逻辑都必须放进 `internal/fsutil` 的 build tag 文件；业务包不得直接 import `syscall`。
+- Windows 恢复：用 `filepath.IsLocal` 校验路径，额外检查 `CON/NUL/COM1` 等保留名、非法字符、结尾点/空格、260 字符长路径。
+- Linux 恢复：文件名可能是非 UTF-8 字节；v1 检测到无效 UTF-8 时跳过并告警，不得静默替换字符。
+- 跨系统恢复：不兼容的权限/属性忽略并告警；Windows 不区分大小写，恢复前检测 `A`/`a` 冲突。
+- 构建：每次提交前必须跑 Windows 与 Linux 两个 `GOOS` 的 `go build ./...`；只在本机跑测试不够。
