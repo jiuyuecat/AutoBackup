@@ -4,10 +4,16 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"autobackup/internal/backup/full"
+	"autobackup/internal/backup/incr"
+	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/reconcile"
 	"autobackup/internal/config"
 	"autobackup/internal/logfile"
 )
@@ -15,24 +21,21 @@ import (
 // runHistoryTimeout 限制退出/取消时写运行历史的等待时间，避免数据库繁忙卡住进程退出。
 const runHistoryTimeout = 5 * time.Second
 
-// backupRunner 是调度器注入的任务执行器：调用全量引擎并维护 run_history。
-// 增量引擎在 P2 接入后按任务类型分派。
+// backupRunner 是调度器注入的任务执行器：按任务类型调用全量或增量引擎，
+// 并维护 run_history。
 type backupRunner struct {
-	store  *config.Store
-	engine *full.Engine
-	log    *logfile.Logger
+	store    *config.Store
+	engine   *full.Engine
+	pipeline *incr.Pipeline
+	log      *logfile.Logger
 }
 
-func newBackupRunner(store *config.Store, engine *full.Engine, log *logfile.Logger) *backupRunner {
-	return &backupRunner{store: store, engine: engine, log: log}
+func newBackupRunner(store *config.Store, engine *full.Engine, pipeline *incr.Pipeline, log *logfile.Logger) *backupRunner {
+	return &backupRunner{store: store, engine: engine, pipeline: pipeline, log: log}
 }
 
 // RunTask 执行一次备份并写入运行历史；运行历史的写入失败不影响备份结果。
 func (r *backupRunner) RunTask(ctx context.Context, task config.Task) error {
-	if task.Type != config.TaskTypeFull {
-		return fmt.Errorf("任务 %s 的类型 %q 尚未实现（增量引擎将在 P2 接入）", task.ID, task.Type)
-	}
-
 	startedAt := time.Now().UTC()
 	history := config.RunHistory{
 		ID:        newRunID(),
@@ -45,7 +48,29 @@ func (r *backupRunner) RunTask(ctx context.Context, task config.Task) error {
 		r.log.Warn("[%s] 写入运行历史失败: %v", task.ID, err)
 	}
 
-	result, runErr := r.engine.Run(ctx, task)
+	var (
+		files    int64
+		bytes    int64
+		output   string
+		warnings []string
+		runErr   error
+		noChange bool
+	)
+	switch task.Type {
+	case config.TaskTypeFull:
+		result, err := r.engine.Run(ctx, task)
+		files, bytes, output, warnings, runErr = result.Files, result.Bytes, result.OutputPath, result.Warnings, err
+	case config.TaskTypeIncremental:
+		result, err := r.pipeline.Run(ctx, task)
+		files, bytes, warnings, runErr = result.Files, result.Bytes, result.Warnings, err
+		if result.NewVersion {
+			output = "版本 " + result.Timestamp
+		} else {
+			noChange = true
+		}
+	default:
+		runErr = fmt.Errorf("任务 %s 的类型 %q 不受支持", task.ID, task.Type)
+	}
 
 	finishedAt := time.Now().UTC()
 	status := "done"
@@ -54,20 +79,22 @@ func (r *backupRunner) RunTask(ctx context.Context, task config.Task) error {
 		status = "cancelled"
 	case runErr != nil:
 		status = "error"
+	case noChange:
+		status = "no_changes"
 	}
 	history.FinishedAt = finishedAt.Format(time.RFC3339)
 	history.Status = status
-	history.FilesTotal = result.Files
-	history.FilesDone = result.Files
-	history.BytesTotal = result.Bytes
-	history.BytesDone = result.Bytes
-	history.Output = result.OutputPath
+	history.FilesTotal = files
+	history.FilesDone = files
+	history.BytesTotal = bytes
+	history.BytesDone = bytes
+	history.Output = output
 	if runErr != nil {
 		history.Error = runErr.Error()
 	}
-	if len(result.Warnings) > 0 && history.Output != "" {
+	if len(warnings) > 0 && history.Output != "" {
 		// run_history 没有独立警告列；把警告摘要追加到 output 后，便于历史页排查。
-		history.Output = fmt.Sprintf("%s（%d 条警告，详见日志）", history.Output, len(result.Warnings))
+		history.Output = fmt.Sprintf("%s（%d 条警告，详见日志）", history.Output, len(warnings))
 	}
 
 	updateCtx, cancel := context.WithTimeout(context.Background(), runHistoryTimeout)
@@ -91,6 +118,47 @@ func cleanupFullTasks(ctx context.Context, store *config.Store, engine *full.Eng
 		}
 		if err := engine.Cleanup(ctx, task); err != nil {
 			log.Warn("[%s] 启动清理失败: %v", task.ID, err)
+		}
+	}
+}
+
+// reconcileIncrementalTasks 在调度器启动前对已存在索引库的增量任务执行一次
+// 启动对账：清理临时残留、标记缺失卷、清理 temporary 卷与孤儿块。单个任务
+// 失败只记日志，不阻止程序启动。
+func reconcileIncrementalTasks(ctx context.Context, store *config.Store, dataDir string, log *logfile.Logger) {
+	tasks, err := store.ListTasks(ctx)
+	if err != nil {
+		log.Warn("启动对账读取任务列表失败: %v", err)
+		return
+	}
+	for _, task := range tasks {
+		if task.Type != config.TaskTypeIncremental {
+			continue
+		}
+		indexPath := filepath.Join(dataDir, "index", task.ID+".db")
+		if _, err := os.Stat(indexPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue // 从未运行过，没有可对账的卷
+			}
+			log.Warn("[%s] 检查索引库失败，跳过启动对账: %v", task.ID, err)
+			continue
+		}
+		db, err := index.Open(indexPath)
+		if err != nil {
+			log.Warn("[%s] 打开索引库失败，跳过启动对账: %v", task.ID, err)
+			continue
+		}
+		report, runErr := reconcile.Run(ctx, reconcile.Options{Task: task, DB: db, Log: log})
+		closeErr := db.Close()
+		if runErr != nil {
+			log.Warn("[%s] 启动对账未完成: %v", task.ID, runErr)
+		}
+		if report.TemporaryRemoved > 0 || len(report.Missing) > 0 || len(report.Extra) > 0 || report.OrphanBlocks > 0 {
+			log.Info("[%s] 启动对账: temporary=%d, missing=%d, extra=%d, orphan_blocks=%d",
+				task.ID, report.TemporaryRemoved, len(report.Missing), len(report.Extra), report.OrphanBlocks)
+		}
+		if closeErr != nil {
+			log.Warn("[%s] 关闭索引库失败: %v", task.ID, closeErr)
 		}
 	}
 }

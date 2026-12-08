@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"autobackup/internal/backup/full"
+	"autobackup/internal/backup/incr"
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
@@ -87,8 +88,15 @@ func Run(ctx context.Context, opts Options) error {
 	defer cancel()
 
 	engine := full.New(full.Options{Log: logger, Bus: bus})
+	pipeline := incr.New(incr.Options{
+		IndexDir: filepath.Join(dataDir, "index"),
+		LockDir:  filepath.Join(dataDir, "locks"),
+		Log:      logger,
+		Bus:      bus,
+	})
 	cleanupFullTasks(runCtx, store, engine, logger)
-	runner := newBackupRunner(store, engine, logger)
+	reconcileIncrementalTasks(runCtx, store, dataDir, logger)
+	runner := newBackupRunner(store, engine, pipeline, logger)
 	sched := scheduler.New(scheduler.Options{
 		Store:       store,
 		Log:         logger,
