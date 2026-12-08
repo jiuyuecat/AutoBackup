@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { ApiError, createTask, getTask, updateTask } from '../api/client'
 import type { TaskDTO } from '../api/types'
 import { messageOf, refreshTasks, setBanner } from '../stores/app'
+import StepIndicator from './StepIndicator.vue'
 import StepDestination from './wizard/StepDestination.vue'
 import StepGeneral from './wizard/StepGeneral.vue'
 import StepOptions from './wizard/StepOptions.vue'
@@ -170,16 +171,6 @@ onMounted(() => {
 
 <template>
   <div class="wizard">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">{{ title }}</h1>
-        <p class="hint">
-          {{ isEdit ? `正在编辑任务 ${taskId ?? ''}` : '按 5 个步骤配置一个新的备份任务。' }}
-        </p>
-      </div>
-      <button type="button" class="btn btn-ghost" @click="cancel">返回任务列表</button>
-    </div>
-
     <div v-if="loading" class="card">
       <div class="empty">正在加载任务配置…</div>
     </div>
@@ -193,28 +184,24 @@ onMounted(() => {
     </div>
 
     <template v-else>
-      <ol class="steps" aria-label="任务配置步骤">
-        <li v-for="(item, index) in steps" :key="item.key">
-          <button
-            type="button"
-            class="step-btn"
-            :class="{ active: step === index, done: index < step }"
-            :aria-current="step === index ? 'step' : undefined"
-            @click="goStep(index)"
-          >
-            <span class="step-no">{{ index + 1 }}</span>
-            <span class="step-copy">
-              <span class="step-label">{{ item.label }}</span>
-              <span class="step-desc">{{ item.desc }}</span>
-            </span>
-          </button>
-        </li>
-      </ol>
+      <StepIndicator
+        :steps="steps"
+        :current="step"
+        :disabled="saving"
+        aria-label="任务配置步骤"
+        @select="goStep"
+      />
 
       <div class="card wizard-card">
         <div class="card-h">
-          <h2>第 {{ step + 1 }} 步 · {{ steps[step].label }}</h2>
-          <span class="hint">{{ step + 1 }} / {{ steps.length }}</span>
+          <div class="card-title-group">
+            <h2>{{ title }}</h2>
+            <span class="hint">第 {{ step + 1 }} 步 · {{ steps[step].label }}</span>
+          </div>
+          <div class="toolbar">
+            <span class="hint">{{ step + 1 }} / {{ steps.length }}</span>
+            <button type="button" class="link-btn" @click="cancel">返回任务列表</button>
+          </div>
         </div>
 
         <div v-if="errorText" class="inline-banner" role="alert">{{ errorText }}</div>

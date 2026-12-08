@@ -1,0 +1,218 @@
+<script setup lang="ts">
+import AppIcon from './AppIcon.vue'
+
+const props = withDefaults(
+  defineProps<{
+    steps: { key: string; label: string; desc?: string }[]
+    current: number
+    disabled?: boolean
+    ariaLabel?: string
+  }>(),
+  {
+    disabled: false,
+    ariaLabel: '步骤导航',
+  },
+)
+
+const emit = defineEmits<{ (e: 'select', index: number): void }>()
+
+function select(index: number): void {
+  if (props.disabled) return
+  emit('select', index)
+}
+
+function isDone(index: number): boolean {
+  return index < props.current
+}
+</script>
+
+<template>
+  <nav class="step-track-wrap" :aria-label="ariaLabel">
+    <ol class="step-track">
+      <li
+        v-for="(item, index) in steps"
+        :key="item.key"
+        :class="{ active: current === index, done: isDone(index) }"
+      >
+        <button
+          type="button"
+          class="step-tab"
+          :disabled="disabled"
+          :aria-current="current === index ? 'step' : undefined"
+          :aria-label="`第 ${index + 1} 步：${item.label}${isDone(index) ? '（已完成）' : ''}`"
+          @click="select(index)"
+        >
+          <span class="step-circle">
+            <AppIcon v-if="isDone(index)" name="check" :size="13" :stroke-width="2.2" />
+            <span v-else>{{ index + 1 }}</span>
+          </span>
+          <span class="step-label">{{ item.label }}</span>
+          <span v-if="item.desc" class="step-desc">{{ item.desc }}</span>
+        </button>
+      </li>
+    </ol>
+  </nav>
+</template>
+
+<style scoped>
+.step-track-wrap {
+  padding: 16px 18px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  background: var(--panel);
+}
+
+.step-track {
+  display: flex;
+  align-items: flex-start;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.step-track li {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.step-track li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 14px;
+  left: calc(50% + 19px);
+  right: calc(-50% + 19px);
+  height: 1px;
+  background: var(--border);
+}
+
+.step-track li.done:not(:last-child)::after {
+  background: rgba(74, 158, 255, 0.55);
+}
+
+.step-tab {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  text-align: center;
+  cursor: pointer;
+}
+
+.step-tab:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.step-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.step-circle {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 2px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg-deep);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.step-tab:hover:not(:disabled) .step-circle {
+  border-color: var(--accent-2);
+  color: var(--accent-2);
+}
+
+.step-track li.active .step-circle {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+  box-shadow: 0 0 0 4px rgba(74, 158, 255, 0.14);
+}
+
+.step-track li.done .step-circle {
+  border-color: rgba(108, 192, 112, 0.65);
+  background: rgba(108, 192, 112, 0.12);
+  color: var(--ok);
+}
+
+.step-label {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.step-track li.active .step-label {
+  color: var(--accent-2);
+}
+
+.step-track li.done .step-label {
+  color: #b9c9b9;
+}
+
+.step-desc {
+  max-width: 100%;
+  overflow: hidden;
+  color: #75757c;
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 900px) {
+  .step-track-wrap {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+
+  .step-desc {
+    display: none;
+  }
+
+  .step-label {
+    font-size: 11px;
+  }
+}
+
+@media (max-width: 560px) {
+  .step-track-wrap {
+    padding-top: 13px;
+    padding-bottom: 10px;
+  }
+
+  .step-circle {
+    width: 25px;
+    height: 25px;
+    font-size: 11px;
+  }
+
+  .step-track li:not(:last-child)::after {
+    top: 12px;
+    left: calc(50% + 17px);
+    right: calc(-50% + 17px);
+  }
+
+  .step-label {
+    font-size: 10px;
+    white-space: normal;
+  }
+}
+</style>

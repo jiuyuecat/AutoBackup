@@ -9,9 +9,11 @@ export const DEFAULT_LABELS: Record<string, string> = {
   brand_title: 'AutoBackup',
   brand_sub: '自动备份 · Windows / Linux · 本地存储',
   nav_tasks: '任务',
+  nav_new: '新建备份',
   nav_restore: '恢复',
   nav_logs: '日志',
   nav_settings: '设置',
+  nav_about: '关于',
 }
 
 const state = reactive<Record<string, string>>({ ...DEFAULT_LABELS })

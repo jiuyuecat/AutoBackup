@@ -250,7 +250,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
 .fs-root.active {
   border-color: var(--accent);
-  background: #1f6feb22;
+  background: var(--accent-soft);
   color: var(--accent-2);
 }
 
@@ -273,8 +273,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
   overflow: auto;
   padding: 4px;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: #0d1117;
+  border-radius: 4px;
+  background: #191919;
 }
 
 .fs-entry {
@@ -297,7 +297,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 }
 
 .fs-entry.selected {
-  background: #1f6feb22;
+  background: var(--accent-soft);
   color: var(--accent-2);
 }
 
@@ -307,7 +307,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
   height: 10px;
   border: 1px solid var(--accent);
   border-radius: 2px;
-  background: #1f6feb33;
+  background: var(--accent-soft);
   box-shadow: -3px -3px 0 -2px var(--accent);
 }
 

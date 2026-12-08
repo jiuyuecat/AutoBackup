@@ -7,6 +7,10 @@ import { mockApiPlugin } from './dev/mock-api.ts'
 export default defineConfig({
   base: '/',
   plugins: [vue(), mockApiPlugin()],
+  // About 页面展示前端构建时间；由构建时注入，避免运行时伪造。
+  define: {
+    __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
+  },
   build: {
     outDir: 'dist',
     emptyOutDir: true,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { exportConfig, getSettings, importConfig, updateSettings } from '../api/client'
 import type { ConfigImportResult } from '../api/types'
 import { messageOf, refreshTasks } from '../stores/app'
@@ -29,10 +29,23 @@ const LABEL_FIELDS: { key: string; label: string; placeholder: string }[] = [
     placeholder: '自动备份 · Windows / Linux · 本地存储',
   },
   { key: 'nav_tasks', label: '导航：任务', placeholder: '任务' },
+  { key: 'nav_new', label: '导航：新建备份', placeholder: '新建备份' },
   { key: 'nav_restore', label: '导航：恢复', placeholder: '恢复' },
   { key: 'nav_logs', label: '导航：日志', placeholder: '日志' },
   { key: 'nav_settings', label: '导航：设置', placeholder: '设置' },
+  { key: 'nav_about', label: '导航：关于', placeholder: '关于' },
 ]
+
+const SECTIONS = [
+  { id: 'settings-web', label: 'Web 服务' },
+  { id: 'settings-logs', label: '日志' },
+  { id: 'settings-schedule', label: '调度' },
+  { id: 'settings-message', label: '消息模板' },
+  { id: 'settings-labels', label: '界面文本' },
+  { id: 'settings-yaml', label: '导入 / 导出' },
+]
+
+const activeSection = ref(SECTIONS[0].id)
 
 const LABEL_KEYS = LABEL_FIELDS.map((field) => field.key)
 
@@ -288,20 +301,47 @@ function clearImport(): void {
   importError.value = ''
 }
 
+function scrollToSection(id: string): void {
+  activeSection.value = id
+  const element = document.getElementById(id)
+  if (element !== null) element.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+/** 滚动时把左侧分类高亮切换到当前进入视口顶部的区块。 */
+function syncActiveSection(): void {
+  const documentElement = document.documentElement
+  // 最后一个区块较短时无法滚到顶部，滚到底部时直接高亮它。
+  if (window.innerHeight + window.scrollY >= documentElement.scrollHeight - 8) {
+    activeSection.value = SECTIONS[SECTIONS.length - 1].id
+    return
+  }
+  const offset = 96
+  let current = SECTIONS[0].id
+  for (const section of SECTIONS) {
+    const element = document.getElementById(section.id)
+    if (element !== null && element.getBoundingClientRect().top <= offset) {
+      current = section.id
+    }
+  }
+  activeSection.value = current
+}
+
 onMounted(() => {
   void load()
+  window.addEventListener('scroll', syncActiveSection, { passive: true })
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('scroll', syncActiveSection)
 })
 </script>
 
 <template>
   <div class="settings-page">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">设置</h1>
-        <p class="hint">
-          全局设置保存在 SQLite；YAML 仅用于手动导入/导出任务，不会作为运行时配置读取。
-        </p>
-      </div>
+    <div class="settings-head">
+      <p class="settings-intro">
+        全局设置保存在 SQLite；YAML 仅用于手动导入/导出任务，不会作为运行时配置读取。
+      </p>
       <div class="settings-head-actions">
         <button type="button" class="btn btn-ghost" :disabled="loading || saving" @click="load">
           重置
@@ -328,15 +368,30 @@ onMounted(() => {
       </button>
     </div>
 
-    <div class="panel-note">
-      Web、日志与调度设置需要重启 AutoBackup 后生效；界面文本与消息模板保存后立即更新。
-      <p>底部状态栏文字由任务运行状态决定，这里的消息模板只用于后续任务结束提示。</p>
-    </div>
+    <div class="settings-layout">
+      <nav class="settings-nav" aria-label="设置分类">
+        <button
+          v-for="section in SECTIONS"
+          :key="section.id"
+          type="button"
+          :class="{ active: activeSection === section.id }"
+          :aria-current="activeSection === section.id ? 'true' : undefined"
+          @click="scrollToSection(section.id)"
+        >
+          {{ section.label }}
+        </button>
+      </nav>
 
-    <section class="card settings-card">
-      <div class="card-h">
-        <h2>Web 服务</h2>
-      </div>
+      <div class="settings-sections">
+        <div class="panel-note">
+          Web、日志与调度设置需要重启 AutoBackup 后生效；界面文本与消息模板保存后立即更新。
+          <p>底部状态栏文字由任务运行状态决定，这里的消息模板只用于后续任务结束提示。</p>
+        </div>
+
+        <section id="settings-web" class="card settings-card">
+          <div class="card-h">
+            <h2>Web 服务</h2>
+          </div>
       <div class="form-grid">
         <div class="field">
           <label class="field-label" for="settings-host">监听地址</label>
@@ -370,10 +425,10 @@ onMounted(() => {
       </label>
     </section>
 
-    <section class="card settings-card">
-      <div class="card-h">
-        <h2>日志</h2>
-      </div>
+        <section id="settings-logs" class="card settings-card">
+          <div class="card-h">
+            <h2>日志</h2>
+          </div>
       <div class="form-grid">
         <div class="field">
           <label class="field-label" for="settings-log-level">日志级别</label>
@@ -392,10 +447,10 @@ onMounted(() => {
       </div>
     </section>
 
-    <section class="card settings-card">
-      <div class="card-h">
-        <h2>调度</h2>
-      </div>
+        <section id="settings-schedule" class="card settings-card">
+          <div class="card-h">
+            <h2>调度</h2>
+          </div>
       <div class="form-grid">
         <div class="field">
           <label class="field-label" for="settings-mode">运行模式</label>
@@ -427,11 +482,11 @@ onMounted(() => {
       </div>
     </section>
 
-    <section class="card settings-card">
-      <div class="card-h">
-        <h2>消息模板</h2>
-        <span class="hint">{{ msgLength }} / 1000</span>
-      </div>
+        <section id="settings-message" class="card settings-card">
+          <div class="card-h">
+            <h2>消息模板</h2>
+            <span class="hint">{{ msgLength }} / 1000</span>
+          </div>
       <div class="field">
         <label class="field-label" for="settings-msg">任务结束消息</label>
         <textarea
@@ -451,10 +506,10 @@ onMounted(() => {
       </div>
     </section>
 
-    <section class="card settings-card">
-      <div class="card-h">
-        <h2>界面文本</h2>
-      </div>
+        <section id="settings-labels" class="card settings-card">
+          <div class="card-h">
+            <h2>界面文本</h2>
+          </div>
       <p class="hint">
         覆盖品牌与导航文字；留空使用默认中文。保存后立即生效，无需重启。
       </p>
@@ -475,10 +530,10 @@ onMounted(() => {
       </div>
     </section>
 
-    <section class="card settings-card">
-      <div class="card-h">
-        <h2>任务配置导入 / 导出</h2>
-      </div>
+        <section id="settings-yaml" class="card settings-card">
+          <div class="card-h">
+            <h2>任务配置导入 / 导出</h2>
+          </div>
 
       <div class="export-row">
         <button
@@ -554,7 +609,9 @@ onMounted(() => {
           </ul>
         </div>
       </div>
-    </section>
+        </section>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -563,15 +620,83 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-width: 980px;
   width: 100%;
-  margin: 0 auto;
+}
+
+.settings-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding-bottom: 11px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.settings-intro {
+  margin: 0;
+  max-width: 760px;
+  color: var(--muted);
+  font-size: 11.5px;
 }
 
 .settings-head-actions {
   display: flex;
   align-items: center;
   gap: 8px;
+  margin-left: auto;
+}
+
+.settings-layout {
+  display: grid;
+  grid-template-columns: 188px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.settings-nav {
+  position: sticky;
+  top: calc(var(--header-h) + 14px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  background: var(--panel);
+}
+
+.settings-nav button {
+  padding: 9px 12px;
+  border: 0;
+  border-left: 3px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.settings-nav button:hover {
+  background: #2a2a2d;
+  color: var(--text);
+}
+
+.settings-nav button.active {
+  border-left-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-2);
+}
+
+.settings-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.settings-sections > section {
+  scroll-margin-top: calc(var(--header-h) + 14px);
 }
 
 .settings-card {
@@ -592,8 +717,8 @@ onMounted(() => {
 
 .yaml-text {
   min-height: 160px;
-  font-family: "Consolas", "Cascadia Code", "Menlo", monospace;
-  font-size: 12px;
+  font-family: var(--mono);
+  font-size: 11.5px;
   line-height: 1.55;
 }
 
@@ -601,10 +726,10 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 10px 12px;
+  padding: 9px 11px;
   border: 1px dashed var(--border);
-  border-radius: 8px;
-  background: #0d1117;
+  border-radius: 4px;
+  background: #191919;
 }
 
 .msg-preview-label {
@@ -646,11 +771,11 @@ onMounted(() => {
 }
 
 .import-report {
-  padding: 10px 12px;
+  padding: 9px 11px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 4px;
   background: var(--panel-2);
-  font-size: 12px;
+  font-size: 11.5px;
 }
 
 .import-report p {
@@ -669,6 +794,30 @@ onMounted(() => {
 
 .import-errors {
   color: var(--err);
+}
+
+@media (max-width: 900px) {
+  .settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-nav {
+    position: static;
+    flex-direction: row;
+    overflow-x: auto;
+    border-radius: 4px;
+  }
+
+  .settings-nav button {
+    border-bottom: 2px solid transparent;
+    border-left: 0;
+    white-space: nowrap;
+  }
+
+  .settings-nav button.active {
+    border-bottom-color: var(--accent);
+    border-left-color: transparent;
+  }
 }
 
 @media (max-width: 720px) {

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import AppIcon from '../components/AppIcon.vue'
 import LogPanel from '../components/LogPanel.vue'
 import { fetchLogs } from '../api/client'
 import type { LogEntry } from '../api/types'
@@ -8,7 +10,13 @@ import { messageOf, useAppStore } from '../stores/app'
 const PAGE_SIZE = 500
 
 const store = useAppStore()
-const taskFilter = ref('')
+const route = useRoute()
+
+function queryTaskId(): string {
+  return typeof route.query.task === 'string' ? route.query.task : ''
+}
+
+const taskFilter = ref(queryTaskId())
 const levelFilter = ref('')
 
 const history = ref<LogEntry[]>([])
@@ -45,6 +53,9 @@ const taskOptions = computed(() => {
 })
 
 const currentTask = computed(() => taskOptions.value.find((task) => task.id === taskFilter.value))
+const taskFilterMissing = computed(
+  () => taskFilter.value !== '' && currentTask.value === undefined,
+)
 
 function normalizeLevel(level: string | null | undefined): string {
   const key = String(level ?? 'info').toLowerCase()
@@ -160,6 +171,14 @@ watch([taskFilter, levelFilter], () => {
   void reloadHistory()
 })
 
+watch(
+  () => route.query.task,
+  (value) => {
+    const id = typeof value === 'string' ? value : ''
+    if (id !== taskFilter.value) taskFilter.value = id
+  },
+)
+
 onMounted(() => {
   void reloadHistory()
 })
@@ -172,28 +191,23 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="logs-page">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">日志</h1>
-        <p class="hint">
-          历史日志来自 data/logs（按时间从新到旧分页加载），实时日志通过 SSE 追加；筛选同时作用于两者。
-        </p>
-      </div>
-    </div>
-
-    <section class="card" aria-labelledby="logs-title">
-      <div class="card-h">
-        <div class="card-title-group">
-          <h2 id="logs-title">历史与实时日志</h2>
-          <span class="hint">{{ statusText }}</span>
+    <section class="card logs-card" aria-labelledby="logs-title">
+      <div class="logs-toolbar">
+        <div class="logs-toolbar-left">
+          <h2 id="logs-title" class="logs-title">
+            <AppIcon name="logs" :size="15" />
+            历史与实时日志
+          </h2>
+          <span class="logs-status">{{ statusText }}</span>
         </div>
-        <div class="toolbar">
+        <div class="toolbar logs-actions">
           <button
             type="button"
             class="btn btn-sm btn-ghost"
             :disabled="loadingHistory"
             @click="reloadHistory()"
           >
+            <AppIcon name="refresh" :size="12" :class="{ 'icon-busy': loadingHistory }" />
             {{ loadingHistory ? '加载中…' : '刷新历史' }}
           </button>
           <button
@@ -203,37 +217,41 @@ onBeforeUnmount(() => {
             :disabled="loadingHistory || loadingMore"
             @click="loadMore()"
           >
+            <AppIcon name="download" :size="12" />
             {{ loadingMore ? '加载中…' : '加载更多' }}
           </button>
         </div>
       </div>
 
-      <div v-if="loadError" class="inline-banner" role="alert">
-        历史日志加载失败：{{ loadError }}
-        <button type="button" class="link-btn" @click="reloadHistory()">重试</button>
-      </div>
-
-      <div class="log-filters">
-        <label class="filter-field">
-          <span>任务</span>
-          <select v-model="taskFilter" class="text-input">
+      <div class="logs-filterbar">
+        <label class="logs-filter">
+          <span class="logs-filter-label">任务</span>
+          <select v-model="taskFilter" class="text-input logs-select">
             <option value="">全部任务</option>
+            <option v-if="taskFilterMissing" :value="taskFilter">
+              任务 {{ taskFilter }}（未在列表中）
+            </option>
             <option v-for="task in taskOptions" :key="task.id" :value="task.id">
               {{ task.name }}（{{ task.id }}）
             </option>
           </select>
         </label>
-        <label class="filter-field">
-          <span>级别</span>
-          <select v-model="levelFilter" class="text-input">
+        <label class="logs-filter">
+          <span class="logs-filter-label">级别</span>
+          <select v-model="levelFilter" class="text-input logs-select logs-select-level">
             <option v-for="level in LEVELS" :key="level.value" :value="level.value">
               {{ level.label }}
             </option>
           </select>
         </label>
-        <div class="hint">
+        <span class="hint logs-filter-hint">
           任务筛选用日志文本匹配任务 ID 或名称；历史日志显示文件日期，实时日志按当前时间。
-        </div>
+        </span>
+      </div>
+
+      <div v-if="loadError" class="inline-banner" role="alert">
+        历史日志加载失败：{{ loadError }}
+        <button type="button" class="link-btn" @click="reloadHistory()">重试</button>
       </div>
 
       <LogPanel
@@ -244,12 +262,142 @@ onBeforeUnmount(() => {
         :empty-text="emptyText"
       />
 
-      <p v-if="hasMore" class="hint log-more-hint">
-        还有更早的匹配日志。已加载历史 {{ history.length }} / {{ historyTotal }} 条。
-      </p>
-      <p v-else-if="history.length > 0" class="hint log-more-hint">
-        已加载全部历史匹配日志（{{ historyTotal }} 条）。
-      </p>
+      <div class="logs-foot">
+        <p v-if="hasMore" class="hint log-more-hint">
+          还有更早的匹配日志。已加载历史 {{ history.length }} / {{ historyTotal }} 条。
+        </p>
+        <p v-else-if="history.length > 0" class="hint log-more-hint">
+          已加载全部历史匹配日志（{{ historyTotal }} 条）。
+        </p>
+        <span v-else class="hint log-more-hint">历史日志按时间从新到旧分页加载。</span>
+      </div>
     </section>
   </div>
 </template>
+
+<style scoped>
+.logs-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.logs-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 9px 14px;
+  margin-bottom: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.logs-toolbar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.logs-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  color: #c9c9c9;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+}
+
+.logs-status {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.logs-actions {
+  flex-shrink: 0;
+}
+
+.icon-busy {
+  animation: logs-spin 1.1s linear infinite;
+}
+
+@keyframes logs-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.logs-filterbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px 14px;
+  margin-bottom: 11px;
+}
+
+.logs-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.logs-filter-label {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.logs-select {
+  width: auto;
+  min-width: 170px;
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.logs-select-level {
+  min-width: 120px;
+}
+
+.logs-filter-hint {
+  flex: 1 1 280px;
+  min-width: 200px;
+}
+
+.logs-foot {
+  margin-top: 2px;
+}
+
+.logs-foot .log-more-hint {
+  margin: 7px 0 0;
+}
+
+@media (max-width: 640px) {
+  .logs-filter {
+    flex-wrap: nowrap;
+    width: 100%;
+  }
+
+  .logs-filter-label {
+    flex-shrink: 0;
+  }
+
+  .logs-select {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+
+  .logs-actions {
+    width: 100%;
+  }
+
+  .logs-actions .btn {
+    flex: 1;
+  }
+}
+</style>

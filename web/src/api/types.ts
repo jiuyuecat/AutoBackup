@@ -143,6 +143,7 @@ export interface TaskRow {
   type: string
   schedule: string
   source: string
+  target_path: string
   next_run: string
   status: string
   last_run: string

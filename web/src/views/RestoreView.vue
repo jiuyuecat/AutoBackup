@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import {
   ApiError,
   cancelRestore,
@@ -18,6 +19,7 @@ import type {
   TaskDTO,
 } from '../api/types'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
+import StepIndicator from '../components/StepIndicator.vue'
 import StepConfirm from '../components/restore/StepConfirm.vue'
 import StepContent from '../components/restore/StepContent.vue'
 import StepTarget from '../components/restore/StepTarget.vue'
@@ -39,10 +41,16 @@ const steps = [
   { key: 'run', label: '执行', desc: '确认与进度' },
 ]
 
+const route = useRoute()
+
+function queryTaskId(): string {
+  return typeof route.query.task === 'string' ? route.query.task : ''
+}
+
 const tasks = ref<TaskDTO[]>([])
 const tasksLoading = ref(false)
 const tasksError = ref('')
-const taskId = ref('')
+const taskId = ref(queryTaskId())
 
 const versions = ref<RestoreVersion[]>([])
 const versionsLoading = ref(false)
@@ -105,6 +113,10 @@ async function loadTasks(): Promise<void> {
     tasks.value = await listTasks()
     if (taskId.value !== '' && !tasks.value.some((task) => task.id === taskId.value)) {
       taskId.value = ''
+    }
+    // 从任务列表带 ?task= 进入时，任务加载完成后立即预取版本。
+    if (taskId.value !== '' && versions.value.length === 0 && !versionsLoading.value) {
+      void loadVersions()
     }
   } catch (err) {
     tasksError.value = messageOf(err)
@@ -253,6 +265,16 @@ function goStep(index: number): void {
   step.value = index
   scrollTop()
 }
+
+watch(
+  () => route.query.task,
+  (value) => {
+    const id = typeof value === 'string' ? value : ''
+    if (id === '' || id === taskId.value) return
+    taskId.value = id
+    step.value = 0
+  },
+)
 
 watch(taskId, (value, previous) => {
   if (value === previous) return
@@ -418,35 +440,20 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="wizard restore-page">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">恢复</h1>
-        <p class="hint">从全量 zip 或增量版本中选择内容，恢复到指定目录。</p>
-      </div>
-    </div>
-
-    <ol class="steps" aria-label="恢复步骤">
-      <li v-for="(item, index) in steps" :key="item.key">
-        <button
-          type="button"
-          class="step-btn"
-          :class="{ active: step === index, done: index < step }"
-          :aria-current="step === index ? 'step' : undefined"
-          :disabled="navigationLocked"
-          @click="goStep(index)"
-        >
-          <span class="step-no">{{ index + 1 }}</span>
-          <span class="step-copy">
-            <span class="step-label">{{ item.label }}</span>
-            <span class="step-desc">{{ item.desc }}</span>
-          </span>
-        </button>
-      </li>
-    </ol>
+    <StepIndicator
+      :steps="steps"
+      :current="step"
+      :disabled="navigationLocked"
+      aria-label="恢复步骤"
+      @select="goStep"
+    />
 
     <div class="card wizard-card">
       <div class="card-h">
-        <h2>第 {{ step + 1 }} 步 · {{ steps[step].label }}</h2>
+        <div class="card-title-group">
+          <h2>恢复向导</h2>
+          <span class="hint">第 {{ step + 1 }} 步 · {{ steps[step].label }}</span>
+        </div>
         <span class="hint">{{ step + 1 }} / {{ steps.length }}</span>
       </div>
 

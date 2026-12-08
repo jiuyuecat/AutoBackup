@@ -1,0 +1,678 @@
+<script setup lang="ts">
+import { ref } from 'vue'
+import type { ActiveProgress, TaskRow } from '../api/types'
+import AppIcon from './AppIcon.vue'
+import type { IconName } from './icons'
+import {
+  formatBytes,
+  formatSpeed,
+  isActiveStatus,
+  phaseLabel,
+  progressPercent,
+  statusInfo,
+  typeLabel,
+} from '../utils/format'
+
+const props = withDefaults(
+  defineProps<{
+    rows: TaskRow[]
+    selected: string[]
+    active: ActiveProgress[]
+    busy?: boolean
+  }>(),
+  { busy: false },
+)
+
+const emit = defineEmits<{
+  (e: 'update:selected', ids: string[]): void
+  (e: 'run', id: string): void
+  (e: 'cancel', id: string): void
+  (e: 'edit', id: string): void
+  (e: 'delete', row: TaskRow): void
+  (e: 'restore', id: string): void
+  (e: 'logs', id: string): void
+}>()
+
+const expandedId = ref('')
+
+function toggle(id: string): void {
+  expandedId.value = expandedId.value === id ? '' : id
+}
+
+function isSelected(id: string): boolean {
+  return props.selected.includes(id)
+}
+
+function toggleOne(id: string, event: Event): void {
+  const checked = (event.target as HTMLInputElement).checked
+  const next = new Set(props.selected)
+  if (checked) next.add(id)
+  else next.delete(id)
+  emit('update:selected', [...next])
+}
+
+function canRun(row: TaskRow): boolean {
+  return !isActiveStatus(row.status)
+}
+
+function canCancel(row: TaskRow): boolean {
+  return isActiveStatus(row.status)
+}
+
+function statusIcon(row: TaskRow): IconName {
+  if (!row.enabled) return 'archive'
+  switch (statusInfo(row.status).tone) {
+    case 'ok':
+      return 'check-circle'
+    case 'err':
+      return 'x-circle'
+    case 'warn':
+      return 'clock'
+    case 'running':
+      return 'loader'
+    default:
+      return 'database'
+  }
+}
+
+function statusTone(row: TaskRow): string {
+  return row.enabled ? `tone-${statusInfo(row.status).tone}` : 'tone-idle'
+}
+
+function activeOf(id: string): ActiveProgress | undefined {
+  return props.active.find((item) => item.task_id === id)
+}
+
+function percentOf(id: string): number {
+  const item = activeOf(id)
+  return item === undefined ? 0 : progressPercent(item.bytes_done, item.bytes_total)
+}
+</script>
+
+<template>
+  <div class="tasklist">
+    <article
+      v-for="row in rows"
+      :key="row.id"
+      class="task-row"
+      :class="{ open: expandedId === row.id, disabled: !row.enabled }"
+    >
+      <div class="task-head">
+        <label class="task-check" @click.stop>
+          <input
+            type="checkbox"
+            :checked="isSelected(row.id)"
+            :aria-label="`选择任务 ${row.name}`"
+            @change="toggleOne(row.id, $event)"
+          />
+        </label>
+
+        <button
+          type="button"
+          class="task-toggle"
+          :aria-expanded="expandedId === row.id"
+          :aria-controls="`task-panel-${row.id}`"
+          @click="toggle(row.id)"
+        >
+          <span class="task-status-icon" :class="statusTone(row)">
+            <AppIcon :name="statusIcon(row)" :size="15" />
+          </span>
+
+          <span class="task-main">
+            <span class="task-title-line">
+              <span class="task-title">{{ row.name }}</span>
+              <span class="type-pill" :class="`type-${row.type}`">{{ typeLabel(row.type) }}</span>
+              <span class="status-pill" :class="`tone-${statusInfo(row.status).tone}`">
+                <span class="status-dot"></span>{{ statusInfo(row.status).label }}
+              </span>
+              <span v-if="!row.enabled" class="tag tag-muted task-disabled-tag">已禁用</span>
+            </span>
+            <span class="task-meta-line">
+              <span class="task-meta-item" :title="row.schedule">
+                <AppIcon name="calendar" :size="12" />
+                {{ row.schedule || '未设置计划' }}
+              </span>
+              <span class="task-meta-item" :title="row.next_run">
+                <AppIcon name="clock" :size="12" />
+                下次 {{ row.next_run || '—' }}
+              </span>
+              <span class="task-meta-item task-meta-last">
+                最近 {{ row.last_run || '从未运行' }}
+              </span>
+            </span>
+          </span>
+
+          <span class="task-id-chip">{{ row.id }}</span>
+          <AppIcon name="chevron-down" :size="16" class="task-chevron" />
+        </button>
+      </div>
+
+      <div
+        v-if="expandedId === row.id"
+        :id="`task-panel-${row.id}`"
+        class="task-body"
+        role="region"
+        :aria-label="`${row.name} 任务操作`"
+      >
+        <div class="task-menu">
+          <div class="task-menu-col">
+            <span class="task-menu-title">操作</span>
+            <button
+              type="button"
+              class="task-menu-link"
+              :disabled="busy || !canRun(row)"
+              @click="emit('run', row.id)"
+            >
+              <AppIcon name="play" :size="14" />
+              立即运行
+            </button>
+            <button
+              type="button"
+              class="task-menu-link"
+              :disabled="busy"
+              @click="emit('restore', row.id)"
+            >
+              <AppIcon name="restore" :size="14" />
+              恢复文件
+            </button>
+          </div>
+
+          <div class="task-menu-col">
+            <span class="task-menu-title">配置</span>
+            <button
+              type="button"
+              class="task-menu-link"
+              :disabled="busy"
+              @click="emit('edit', row.id)"
+            >
+              <AppIcon name="edit" :size="14" />
+              编辑任务
+            </button>
+            <button type="button" class="task-menu-link" @click="emit('logs', row.id)">
+              <AppIcon name="logs" :size="14" />
+              查看日志
+            </button>
+          </div>
+
+          <div class="task-menu-col">
+            <span class="task-menu-title">维护</span>
+            <button
+              v-if="canCancel(row)"
+              type="button"
+              class="task-menu-link"
+              :disabled="busy"
+              @click="emit('cancel', row.id)"
+            >
+              <AppIcon name="stop" :size="14" />
+              取消运行
+            </button>
+            <button
+              type="button"
+              class="task-menu-link task-menu-danger"
+              :disabled="busy"
+              @click="emit('delete', row)"
+            >
+              <AppIcon name="trash" :size="14" />
+              删除任务
+            </button>
+          </div>
+        </div>
+
+        <dl class="task-config">
+          <div>
+            <dt>计划</dt>
+            <dd>{{ row.schedule || '未设置' }}</dd>
+          </div>
+          <div>
+            <dt>下次运行</dt>
+            <dd>{{ row.next_run || '—' }}</dd>
+          </div>
+          <div>
+            <dt>最近运行</dt>
+            <dd>
+              {{ row.last_run || '从未运行' }}
+              <span v-if="row.last_elapsed" class="task-hint">· 耗时 {{ row.last_elapsed }}</span>
+            </dd>
+          </div>
+          <div>
+            <dt>状态</dt>
+            <dd>
+              {{ statusInfo(row.status).label }}
+              <span class="task-hint">· {{ row.enabled ? '已启用' : '已禁用' }}</span>
+            </dd>
+          </div>
+          <div class="task-config-wide">
+            <dt>源目录</dt>
+            <dd class="task-mono">{{ row.source || '—' }}</dd>
+          </div>
+          <div class="task-config-wide">
+            <dt>备份目标</dt>
+            <dd class="task-mono">{{ row.target_path || '—' }}</dd>
+          </div>
+        </dl>
+
+        <div v-if="activeOf(row.id) !== undefined" class="task-progress">
+          <div class="task-progress-head">
+            <span class="task-progress-phase">
+              <AppIcon name="loader" :size="13" />
+              {{ phaseLabel(activeOf(row.id)?.phase) }}
+            </span>
+            <span class="task-progress-count">
+              文件 {{ activeOf(row.id)?.files_done ?? 0 }} /
+              {{ activeOf(row.id)?.files_total ?? 0 }}
+            </span>
+          </div>
+          <div
+            class="progress-track"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            :aria-valuenow="Math.round(percentOf(row.id))"
+          >
+            <div class="progress-fill" :style="{ width: `${percentOf(row.id)}%` }"></div>
+          </div>
+          <div class="task-progress-foot">
+            <span>{{ percentOf(row.id).toFixed(1) }}%</span>
+            <span>
+              {{ formatBytes(activeOf(row.id)?.bytes_done) }} /
+              {{ formatBytes(activeOf(row.id)?.bytes_total) }}
+            </span>
+            <span>
+              读 {{ formatSpeed(activeOf(row.id)?.read_speed) }} · 写
+              {{ formatSpeed(activeOf(row.id)?.write_speed) }}
+            </span>
+          </div>
+          <div class="task-progress-file">
+            当前文件：{{ activeOf(row.id)?.current_file || '—' }}
+          </div>
+        </div>
+        <div v-else-if="isActiveStatus(row.status)" class="task-progress task-progress-waiting">
+          <AppIcon name="loader" :size="13" />
+          任务已排队，等待调度器开始…
+        </div>
+      </div>
+    </article>
+
+    <div v-if="rows.length === 0" class="tasklist-empty empty">没有可显示的任务。</div>
+  </div>
+</template>
+
+<style scoped>
+.tasklist {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-soft);
+}
+
+.task-row {
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.task-row:last-child {
+  border-bottom: 0;
+}
+
+.task-head {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  min-height: 50px;
+}
+
+.task-head:hover {
+  background: #2a2a2d;
+}
+
+.task-row.open > .task-head {
+  background: #2b2b2f;
+}
+
+.task-check {
+  display: flex;
+  align-items: center;
+  padding: 0 2px 0 10px;
+  cursor: pointer;
+}
+
+.task-check input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent-strong);
+  cursor: pointer;
+}
+
+.task-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px 8px 6px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.task-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.task-status-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+.task-status-icon.tone-running :deep(.app-icon) {
+  animation: task-spin 1.2s linear infinite;
+}
+
+@keyframes task-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.task-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.task-title-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.task-title {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: #e6e6e6;
+  font-size: 13.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-disabled-tag {
+  margin-top: 0;
+}
+
+.task-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 13px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.task-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-meta-item :deep(.app-icon) {
+  opacity: 0.75;
+}
+
+.task-meta-last {
+  color: #85858b;
+}
+
+.task-id-chip {
+  flex-shrink: 1;
+  max-width: 150px;
+  padding: 1px 6px;
+  overflow: hidden;
+  border: 1px solid var(--border-soft);
+  border-radius: 3px;
+  background: #232325;
+  color: #8d8d94;
+  font-family: var(--mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-chevron {
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: transform 0.16s ease, color 0.16s ease;
+}
+
+.task-row.open .task-chevron {
+  color: var(--accent-2);
+  transform: rotate(180deg);
+}
+
+.task-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 2px 14px 15px 46px;
+  background: #222224;
+}
+
+.task-menu {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 18px;
+  padding: 8px 0 12px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.task-menu-col {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.task-menu-title {
+  margin-bottom: 3px;
+  color: #7b7b82;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+}
+
+.task-menu-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.task-menu-link:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-2);
+}
+
+.task-menu-link:disabled {
+  color: #67676e;
+  cursor: not-allowed;
+}
+
+.task-menu-danger {
+  color: #cf8585;
+}
+
+.task-menu-danger:hover:not(:disabled) {
+  background: rgba(226, 106, 106, 0.12);
+  color: var(--err);
+}
+
+.task-config {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px 18px;
+  margin: 0;
+}
+
+.task-config > div {
+  min-width: 0;
+}
+
+.task-config-wide {
+  grid-column: span 2;
+}
+
+.task-config dt {
+  color: #7b7b82;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+}
+
+.task-config dd {
+  margin: 2px 0 0;
+  color: var(--text);
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.task-mono {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.task-hint {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.task-progress {
+  padding: 10px 12px;
+  border: 1px solid rgba(74, 158, 255, 0.35);
+  border-radius: 4px;
+  background: rgba(74, 158, 255, 0.06);
+}
+
+.task-progress-head,
+.task-progress-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.task-progress-head {
+  margin-bottom: 6px;
+}
+
+.task-progress-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--running);
+  font-weight: 600;
+}
+
+.task-progress-foot {
+  margin-top: 5px;
+}
+
+.task-progress-file {
+  margin-top: 4px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  word-break: break-all;
+}
+
+.task-progress-waiting {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--warn);
+  font-size: 11.5px;
+}
+
+.tasklist-empty {
+  border-bottom: 0;
+  padding: 16px 4px;
+}
+
+@media (max-width: 900px) {
+  .task-body {
+    padding-left: 14px;
+  }
+
+  .task-menu {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .task-config {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .task-config-wide {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 640px) {
+  .task-id-chip {
+    display: none;
+  }
+
+  .task-meta-last {
+    display: none;
+  }
+
+  .task-title {
+    white-space: normal;
+  }
+
+  .task-menu {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .task-config {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .task-config-wide {
+    grid-column: auto;
+  }
+
+  .task-body {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+}
+</style>
