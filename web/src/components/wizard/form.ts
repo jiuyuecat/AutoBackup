@@ -1,0 +1,341 @@
+import type { TaskDTO, TaskPayload, TaskType } from '../../api/types'
+import { patternError } from '../../utils/pattern'
+
+export const MiB = 1024 * 1024
+
+export type ScheduleMode = 'fixed' | 'interval'
+export type IntervalUnit = 'm' | 'h' | 'd'
+export type FieldErrors = Record<string, string>
+
+export interface TaskForm {
+  id: string
+  name: string
+  type: TaskType
+  enabled: boolean
+  target_path: string
+  compression_level: number
+  blocksize_mb: number
+  dblock_mb: number
+  source_path: string
+  depth: number
+  include: string[]
+  exclude: string[]
+  schedule_mode: ScheduleMode
+  schedule_time: string
+  interval_value: number
+  interval_unit: IntervalUnit
+  days: string[]
+  auto_delete: boolean
+  keep_count: number
+  keep_versions: number
+  keep_time: string
+}
+
+export interface ValidationResult {
+  errors: FieldErrors
+  firstStep: number
+}
+
+export const ALL_DAYS = ['1', '2', '3', '4', '5', '6', '7']
+
+export const TASK_ID_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/
+export const ABSOLUTE_PATH_PATTERN = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+|\/)/
+export const KEEP_TIME_PATTERN = /^[1-9]\d*[mhd]$/
+
+export function emptyForm(): TaskForm {
+  return {
+    id: '',
+    name: '',
+    type: 'full',
+    enabled: true,
+    target_path: '',
+    compression_level: 6,
+    blocksize_mb: 1,
+    dblock_mb: 50,
+    source_path: '',
+    depth: 0,
+    include: [],
+    exclude: [],
+    schedule_mode: 'fixed',
+    schedule_time: '02:00',
+    interval_value: 6,
+    interval_unit: 'h',
+    days: [...ALL_DAYS],
+    auto_delete: true,
+    keep_count: 5,
+    keep_versions: 0,
+    keep_time: '',
+  }
+}
+
+function parseSchedule(schedule: string): {
+  mode: ScheduleMode
+  time: string
+  value: number
+  unit: IntervalUnit
+} {
+  const fixed = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(schedule.trim())
+  if (fixed) {
+    return { mode: 'fixed', time: schedule.trim(), value: 6, unit: 'h' }
+  }
+  const interval = /^(\d+)([mhd])$/.exec(schedule.trim())
+  if (interval) {
+    return {
+      mode: 'interval',
+      time: '02:00',
+      value: Number(interval[1]),
+      unit: interval[2] as IntervalUnit,
+    }
+  }
+  return { mode: 'fixed', time: '02:00', value: 6, unit: 'h' }
+}
+
+function parseDays(value: string): string[] {
+  const trimmed = value.trim()
+  if (trimmed === '' || trimmed.toLowerCase() === 'all') {
+    return [...ALL_DAYS]
+  }
+  const days = trimmed
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => /^[1-7]$/.test(part))
+  return days.length > 0 ? [...new Set(days)].sort() : [...ALL_DAYS]
+}
+
+function bytesToMiB(value: number): number {
+  const bytes = Number(value)
+  if (!Number.isFinite(bytes) || bytes <= 0) return 0
+  return Math.round((bytes / MiB) * 100) / 100
+}
+
+export function formFromTask(task: TaskDTO): TaskForm {
+  const schedule = parseSchedule(task.schedule || '')
+  return {
+    id: task.id,
+    name: task.name,
+    type: task.type === 'incremental' ? 'incremental' : 'full',
+    enabled: task.enabled,
+    target_path: task.target_path,
+    compression_level: task.compression_level,
+    blocksize_mb: bytesToMiB(task.blocksize),
+    dblock_mb: bytesToMiB(task.dblock_size),
+    source_path: task.source_path,
+    depth: task.depth,
+    include: (task.filters ?? []).filter((f) => f.kind === 'include').map((f) => f.pattern),
+    exclude: (task.filters ?? []).filter((f) => f.kind === 'exclude').map((f) => f.pattern),
+    schedule_mode: schedule.mode,
+    schedule_time: schedule.time,
+    interval_value: schedule.value,
+    interval_unit: schedule.unit,
+    days: parseDays(task.schedule_days || 'all'),
+    auto_delete: task.auto_delete,
+    keep_count: task.keep_count,
+    keep_versions: task.keep_versions,
+    keep_time: task.keep_time,
+  }
+}
+
+function scheduleValue(form: TaskForm): string {
+  if (form.schedule_mode === 'interval') {
+    return `${form.interval_value}${form.interval_unit}`
+  }
+  return form.schedule_time
+}
+
+function scheduleDaysValue(form: TaskForm): string {
+  if (form.schedule_mode === 'interval' || form.days.length === ALL_DAYS.length) {
+    return 'all'
+  }
+  return [...form.days].sort().join(',')
+}
+
+export function formToPayload(form: TaskForm): TaskPayload {
+  const payload: TaskPayload = {
+    name: form.name.trim(),
+    type: form.type,
+    enabled: form.enabled,
+    source_path: form.source_path.trim(),
+    target_path: form.target_path.trim(),
+    depth: Math.trunc(Number(form.depth)),
+    schedule: scheduleValue(form),
+    schedule_days: scheduleDaysValue(form),
+    compression_level: Number(form.compression_level),
+    auto_delete: form.auto_delete,
+    keep_count: Math.trunc(Number(form.keep_count)),
+    keep_versions: Math.trunc(Number(form.keep_versions)),
+    keep_time: form.keep_time.trim(),
+    blocksize: Math.round(Number(form.blocksize_mb) * MiB),
+    dblock_size: Math.round(Number(form.dblock_mb) * MiB),
+    filters: [
+      ...form.include.map((pattern) => ({ kind: 'include' as const, pattern })),
+      ...form.exclude.map((pattern) => ({ kind: 'exclude' as const, pattern })),
+    ],
+  }
+  return payload
+}
+
+/** 创建任务时 ID 是请求体的一部分；更新任务时 ID 只出现在 URL。 */
+export function formToCreatePayload(form: TaskForm): TaskPayload {
+  return { ...formToPayload(form), id: form.id.trim() }
+}
+
+function errorFieldForIndex(kind: 'include' | 'exclude', index: number): string {
+  return `filter_${kind}_${index}`
+}
+
+export function stepForField(field: string): number {
+  const key = field.toLowerCase()
+  if (key === 'name' || key === 'id' || key === 'type' || key === 'enabled') return 0
+  if (key.startsWith('filter') || key === 'source_path' || key === 'depth') return 2
+  if (
+    key === 'target_path' ||
+    key === 'compression_level' ||
+    key === 'blocksize' ||
+    key === 'dblock_size'
+  ) {
+    return 1
+  }
+  if (key.startsWith('schedule')) return 3
+  if (key.startsWith('keep') || key === 'auto_delete') return 4
+  if (key.includes('target') || key.includes('compression')) return 1
+  if (key.includes('source') || key.includes('depth')) return 2
+  if (key.includes('schedule') || key.includes('days')) return 3
+  if (key.includes('keep') || key.includes('auto_delete')) return 4
+  return 0
+}
+
+/** 服务端字段名可能带 filters[0].pattern 等形式，归并到表单元字段。 */
+export function normalizeServerField(field: string): string {
+  const value = field.trim()
+  const key = value.toLowerCase()
+  if (key.startsWith('filters') || key.startsWith('filter[') || key.startsWith('filter_')) {
+    return 'filters'
+  }
+  if (key === 'blocksize' || key === 'dblock_size') {
+    return key
+  }
+  return value
+}
+
+export function focusTargetForField(field: string): string {
+  const normalized = normalizeServerField(field)
+  if (normalized === 'filters') return 'field-filters'
+  return `field-${normalized}`
+}
+
+export function errorsForStep(errors: FieldErrors, step: number): FieldErrors {
+  const result: FieldErrors = {}
+  for (const [field, message] of Object.entries(errors)) {
+    if (stepForField(field) === step) result[field] = message
+  }
+  return result
+}
+
+function isAbsolutePath(value: string): boolean {
+  return ABSOLUTE_PATH_PATTERN.test(value.trim())
+}
+
+function validatePatterns(
+  patterns: string[],
+  kind: 'include' | 'exclude',
+  errors: FieldErrors,
+): void {
+  patterns.forEach((pattern, index) => {
+    const message = patternError(pattern)
+    if (message !== null) {
+      errors[errorFieldForIndex(kind, index)] = message
+    }
+  })
+}
+
+/**
+ * 客户端基础校验。服务端仍是最终权威；这里只覆盖必填、格式与正则可编译，
+ * 让用户不必往返一次服务端就能发现明显问题。
+ */
+export function validateForm(form: TaskForm): ValidationResult {
+  const errors: FieldErrors = {}
+
+  if (form.name.trim() === '') {
+    errors.name = '请输入任务名称'
+  }
+  if (form.id.trim() === '') {
+    errors.id = '请输入任务 ID'
+  } else if (!TASK_ID_PATTERN.test(form.id.trim())) {
+    errors.id = '任务 ID 只能包含字母、数字、下划线、点和短横线，长度 1-64'
+  }
+  if (form.type !== 'full' && form.type !== 'incremental') {
+    errors.type = '请选择任务类型'
+  }
+
+  if (form.target_path.trim() === '') {
+    errors.target_path = '请输入目标目录'
+  } else if (!isAbsolutePath(form.target_path)) {
+    errors.target_path = '目标目录必须是绝对路径，例如 D:\\backup 或 /var/backups'
+  }
+
+  const compression = Number(form.compression_level)
+  if (!Number.isInteger(compression) || compression < 1 || compression > 9) {
+    errors.compression_level = '压缩级别必须是 1-9 的整数'
+  }
+
+  const blocksize = Number(form.blocksize_mb)
+  if (!Number.isFinite(blocksize) || blocksize <= 0) {
+    errors.blocksize = '块大小必须大于 0'
+  }
+  const dblock = Number(form.dblock_mb)
+  if (!Number.isFinite(dblock) || dblock <= 0) {
+    errors.dblock_size = '数据卷大小必须大于 0'
+  }
+
+  if (form.source_path.trim() === '') {
+    errors.source_path = '请输入源目录'
+  } else if (!isAbsolutePath(form.source_path)) {
+    errors.source_path = '源目录必须是绝对路径，例如 L:\\mc\\dfk 或 /srv/data'
+  }
+
+  const depth = Number(form.depth)
+  if (!Number.isInteger(depth) || depth < 0) {
+    errors.depth = '目录深度必须是大于等于 0 的整数'
+  }
+
+  validatePatterns(form.include, 'include', errors)
+  validatePatterns(form.exclude, 'exclude', errors)
+
+  if (form.schedule_mode === 'fixed') {
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(form.schedule_time)) {
+      errors.schedule = '固定时间格式应为 HH:MM，例如 02:00'
+    }
+    if (form.days.length === 0) {
+      errors.schedule_days = '至少选择一个星期'
+    }
+  } else {
+    const interval = Number(form.interval_value)
+    if (!Number.isInteger(interval) || interval <= 0) {
+      errors.schedule = '间隔必须是大于 0 的整数'
+    }
+    if (!['m', 'h', 'd'].includes(form.interval_unit)) {
+      errors.schedule = '间隔单位必须是分钟、小时或天'
+    }
+  }
+
+  const keepCount = Number(form.keep_count)
+  if (!Number.isInteger(keepCount) || keepCount < 0) {
+    errors.keep_count = '保留份数必须是大于等于 0 的整数'
+  }
+  const keepVersions = Number(form.keep_versions)
+  if (!Number.isInteger(keepVersions) || keepVersions < 0) {
+    errors.keep_versions = '保留版本数必须是大于等于 0 的整数'
+  }
+  const keepTime = form.keep_time.trim()
+  if (keepTime !== '' && !KEEP_TIME_PATTERN.test(keepTime)) {
+    errors.keep_time = '保留时间格式应为 Nm、Nh 或 Nd，例如 30d'
+  }
+
+  const fields = Object.keys(errors)
+  const firstStep =
+    fields.length === 0
+      ? 0
+      : fields.reduce((min, field) => Math.min(min, stepForField(field)), 4)
+
+  return { errors, firstStep }
+}

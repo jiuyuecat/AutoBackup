@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"autobackup/internal/state"
+	webassets "autobackup/web"
 )
 
 func newTestServer(t *testing.T, bus *state.Bus) *Server {
@@ -178,6 +180,7 @@ func TestVersion(t *testing.T) {
 
 func TestStaticAssets(t *testing.T) {
 	s := newTestServer(t, nil)
+	jsPath, cssPath := builtAssetPaths(t)
 
 	tests := []struct {
 		name        string
@@ -188,8 +191,8 @@ func TestStaticAssets(t *testing.T) {
 		wantContain string
 	}{
 		{"root", http.MethodGet, "/", http.StatusOK, "text/html; charset=utf-8", "AutoBackup"},
-		{"css", http.MethodGet, "/app.css", http.StatusOK, "text/css; charset=utf-8", "--accent"},
-		{"js", http.MethodGet, "/app.js", http.StatusOK, "text/javascript; charset=utf-8", "EventSource"},
+		{"css", http.MethodGet, cssPath, http.StatusOK, "text/css; charset=utf-8", ""},
+		{"js", http.MethodGet, jsPath, http.StatusOK, "text/javascript; charset=utf-8", ""},
 		{"spa fallback", http.MethodGet, "/tasks/new", http.StatusOK, "text/html; charset=utf-8", "AutoBackup"},
 		{"missing asset", http.MethodGet, "/missing.css", http.StatusNotFound, "", ""},
 	}
@@ -211,7 +214,7 @@ func TestStaticAssets(t *testing.T) {
 	}
 
 	t.Run("cache control", func(t *testing.T) {
-		rec := doRequest(s, http.MethodGet, "/app.js")
+		rec := doRequest(s, http.MethodGet, jsPath)
 		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
 			t.Errorf("Cache-Control = %q", got)
 		}
@@ -228,11 +231,34 @@ func TestStaticAssets(t *testing.T) {
 	})
 
 	t.Run("post", func(t *testing.T) {
-		rec := doRequest(s, http.MethodPost, "/app.js")
+		rec := doRequest(s, http.MethodPost, jsPath)
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Errorf("状态码 = %d，期望 405", rec.Code)
 		}
 	})
+}
+
+// builtAssetPaths 从内嵌的构建产物里找出实际的 JS/CSS 路径，避免测试绑定
+// Vite 的 content hash 文件名。
+func builtAssetPaths(t *testing.T) (jsPath, cssPath string) {
+	t.Helper()
+	for _, spec := range []struct {
+		pattern string
+		target  *string
+	}{
+		{"assets/*.js", &jsPath},
+		{"assets/*.css", &cssPath},
+	} {
+		matches, err := fs.Glob(webassets.Dist(), spec.pattern)
+		if err != nil {
+			t.Fatalf("枚举内嵌前端产物失败: %v", err)
+		}
+		if len(matches) == 0 {
+			t.Fatalf("内嵌前端产物缺少 %s", spec.pattern)
+		}
+		*spec.target = "/" + matches[0]
+	}
+	return jsPath, cssPath
 }
 
 func TestStaticRejectsPathTraversal(t *testing.T) {

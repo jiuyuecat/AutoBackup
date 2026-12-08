@@ -12,7 +12,12 @@ fi
 
 if [ "$skip_web" -eq 0 ] && [ -f web/package.json ]; then
   echo "==> 构建前端"
-  (cd web && npm ci && npm run build)
+  (
+    cd web
+    # 用户级 npm 配置可能指向不可用代理；项目使用镜像直连，构建时清空代理。
+    npm_config_proxy= npm_config_https_proxy= npm ci
+    npm_config_proxy= npm_config_https_proxy= npm run build
+  )
 fi
 
 version="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"

@@ -1,0 +1,17 @@
+import { createRouter, createWebHistory } from 'vue-router'
+import DashboardView from '../views/DashboardView.vue'
+import LogsView from '../views/LogsView.vue'
+import TaskWizardView from '../views/TaskWizardView.vue'
+
+const router = createRouter({
+  history: createWebHistory(),
+  routes: [
+    { path: '/', name: 'dashboard', component: DashboardView },
+    { path: '/tasks/new', name: 'task-new', component: TaskWizardView },
+    { path: '/tasks/:id/edit', name: 'task-edit', component: TaskWizardView },
+    { path: '/logs', name: 'logs', component: LogsView },
+    { path: '/:pathMatch(.*)*', redirect: '/' },
+  ],
+})
+
+export default router

@@ -11,6 +11,9 @@ if (-not $SkipWeb -and (Test-Path "web/package.json")) {
     Write-Host "==> 构建前端"
     Push-Location web
     try {
+        # 用户级 npm 配置可能指向不可用代理；项目使用镜像直连，构建时清空代理。
+        $env:npm_config_proxy = ""
+        $env:npm_config_https_proxy = ""
         npm ci
         if ($LASTEXITCODE -ne 0) { throw "npm ci 失败" }
         npm run build
