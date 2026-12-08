@@ -1,0 +1,160 @@
+package config
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+)
+
+// migration 是一次 schema 变更。版本号必须为正且严格递增；已发布的迁移
+// 不得修改，只能追加新版本。
+type migration struct {
+	version int
+	apply   func(ctx context.Context, tx *sql.Tx) error
+}
+
+var migrations = []migration{
+	{version: 1, apply: migrateV1},
+}
+
+// schemaV1 是 DEVELOPMENT.md 第 5 节定义的应用库结构。
+var schemaV1 = []string{
+	`CREATE TABLE settings (
+		key   TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	)`,
+	`CREATE TABLE tasks (
+		id                TEXT PRIMARY KEY,
+		name              TEXT NOT NULL,
+		type              TEXT NOT NULL CHECK (type IN ('full','incremental')),
+		enabled           INTEGER NOT NULL DEFAULT 1,
+		source_path       TEXT NOT NULL,
+		target_path       TEXT NOT NULL,
+		depth             INTEGER NOT NULL DEFAULT 0,
+		schedule          TEXT NOT NULL,
+		schedule_days     TEXT NOT NULL DEFAULT 'all',
+		compression_level INTEGER NOT NULL DEFAULT 6,
+		auto_delete       INTEGER NOT NULL DEFAULT 0,
+		keep_count        INTEGER NOT NULL DEFAULT 0,
+		keep_versions     INTEGER NOT NULL DEFAULT 0,
+		keep_time         TEXT NOT NULL DEFAULT '',
+		blocksize         INTEGER NOT NULL DEFAULT 1048576,
+		dblock_size       INTEGER NOT NULL DEFAULT 52428800,
+		created_at        TEXT NOT NULL,
+		updated_at        TEXT NOT NULL
+	)`,
+	`CREATE TABLE task_filters (
+		id      INTEGER PRIMARY KEY AUTOINCREMENT,
+		task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+		kind    TEXT NOT NULL CHECK (kind IN ('include','exclude')),
+		pattern TEXT NOT NULL,
+		ord     INTEGER NOT NULL
+	)`,
+	`CREATE TABLE task_state (
+		task_id         TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+		next_run        TEXT,
+		last_run        TEXT,
+		last_status     TEXT,
+		last_elapsed_ms INTEGER,
+		last_error      TEXT
+	)`,
+	`CREATE TABLE run_history (
+		id           TEXT PRIMARY KEY,
+		task_id      TEXT NOT NULL,
+		kind         TEXT NOT NULL,
+		started_at   TEXT NOT NULL,
+		finished_at  TEXT,
+		status       TEXT NOT NULL,
+		files_total  INTEGER NOT NULL DEFAULT 0,
+		files_done   INTEGER NOT NULL DEFAULT 0,
+		bytes_total  INTEGER NOT NULL DEFAULT 0,
+		bytes_done   INTEGER NOT NULL DEFAULT 0,
+		output       TEXT,
+		error        TEXT
+	)`,
+}
+
+func migrateV1(ctx context.Context, tx *sql.Tx) error {
+	for i, stmt := range schemaV1 {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("执行第 %d 条 schema 语句失败: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+func validateMigrations() error {
+	last := 0
+	for i, m := range migrations {
+		if m.version <= last {
+			return fmt.Errorf("数据库迁移定义无效：索引 %d 的版本 %d 未严格递增", i, m.version)
+		}
+		if m.apply == nil {
+			return fmt.Errorf("数据库迁移定义无效：版本 %d 缺少迁移函数", m.version)
+		}
+		last = m.version
+	}
+	return nil
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	if err := validateMigrations(); err != nil {
+		return err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("开始数据库迁移事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version    INTEGER PRIMARY KEY,
+		applied_at TEXT NOT NULL
+	)`); err != nil {
+		return fmt.Errorf("创建 schema_migrations 表失败: %w", err)
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT version FROM schema_migrations`)
+	if err != nil {
+		return fmt.Errorf("读取已应用迁移版本失败: %w", err)
+	}
+	applied := make(map[int]bool, len(migrations))
+	for rows.Next() {
+		var version int
+		if err := rows.Scan(&version); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("读取已应用迁移版本失败: %w", err)
+		}
+		applied[version] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("读取已应用迁移版本失败: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("关闭迁移版本查询失败: %w", err)
+	}
+
+	appliedAt := time.Now().UTC().Format(time.RFC3339)
+	for _, m := range migrations {
+		if applied[m.version] {
+			continue
+		}
+		if err := m.apply(ctx, tx); err != nil {
+			return fmt.Errorf("执行数据库迁移 v%d 失败: %w", m.version, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+			m.version, appliedAt,
+		); err != nil {
+			return fmt.Errorf("记录数据库迁移 v%d 失败: %w", m.version, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交数据库迁移失败: %w", err)
+	}
+	return nil
+}
