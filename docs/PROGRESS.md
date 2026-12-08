@@ -4,9 +4,10 @@
 
 ## 当前状态
 
-- 阶段：**P0–P6 全部完成**（P6 Windows 服务真实安装待管理员测试机复验）
-- 下一步：打 phase-5/phase-6 tag、最终双端构建与发布说明
-- 最近更新：2026-12-08（历史日志、设置/YAML/文件选择器、双端 UI 验收完成；systemd 用户级运行验收通过）
+- 阶段：**P0–P6 全部完成**
+- 发布：tag `phase-0` ~ `phase-6`；最终门禁、21 个包 Linux/WSL 测试、双端构建与浏览器验收通过
+- 待复验：Windows 服务真实安装（管理员测试机）、正式 Linux 发行版的 systemd 部署
+- 最近更新：2026-12-08（最终验收：全量测试/race、Linux 测试矩阵、发布构建、历史日志页）
 
 ## 阶段总览
 
@@ -120,7 +121,8 @@
 | 2026-12-08 | P5-5 Linux 验收使用 WSL Ubuntu 24.04 | 无独立 Linux 桌面；WSL 用户级 systemd 可用 | Windows 浏览器通过 WSL IP 验证任务/设置/恢复/选择器；正式发行版仍建议复验 |
 | 2026-12-08 | P6 systemd 用用户级 transient service 验收 | sudo 需要密码，未安装系统级 unit；systemd-analyze verify 已通过 | transient 启停、SIGTERM 优雅退出、日志关闭时间通过；Windows 服务安装需管理员测试机 |
 | 2026-12-08 | compact 小卷合并触发未实现 | P4 只实现空卷与 25% 浪费阈值；文档已注明 v1 范围 | 不影响当前回收主路径；后续版本可补 |
+| 2026-12-08 | 最终验收完成 | `gofmt/vet/test/test -race` 全通过；21 个包 Linux 测试在 WSL 全通过；`scripts/build.sh` 双端构建成功；历史日志页显示 119 条并支持筛选 | 版本注入 `phase-6`；Windows 服务真实安装与正式 Linux 发行版部署留待目标机器复验 |
 
 ## 下一步
 
-最终门禁与双端构建、phase-5/phase-6 tag、发布说明；Windows 服务安装建议在管理员测试机复验一次。
+项目 v1 功能与文档已完成。后续建议：在管理员 Windows 测试机执行 `scripts/install-service.ps1` 验证服务启停；在正式 Linux 发行版用 systemd 部署并观察一次完整备份/恢复周期。
