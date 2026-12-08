@@ -1,0 +1,491 @@
+// Package restore 把一个增量备份版本恢复到目标目录。
+//
+// 规格见 docs/DEVELOPMENT.md 第 15.2、15.3 节。本包只读取索引库与 dblock
+// 卷，不修改索引库；块内容一律重新计算 SHA256 校验。任何情况下都不得把
+// 数据写到恢复目标目录之外：清单路径先按清单约定校验，再转换成本机路径用
+// filepath.IsLocal 二次确认，并且拒绝经由目标目录中已存在的符号链接写文件。
+//
+// 备份卷的目录来自 config.Task.TargetPath（任务的备份目标），恢复目的地
+// 来自 Options.TargetDir。两者必须区分：恢复到空目录是 P3 的验收条件。
+package restore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
+	"autobackup/internal/logfile"
+	"autobackup/internal/state"
+)
+
+// 冲突策略取值，与 DEVELOPMENT 15.1/15.2 一致。
+const (
+	ConflictOverwrite = "overwrite"
+	ConflictSkip      = "skip"
+	ConflictRename    = "rename"
+)
+
+// restoreTmpPattern 是恢复文件的临时文件前缀，与目标文件同目录，保证
+// 后续 fsutil.AtomicRename 在同一文件系统内完成。
+const restoreTmpPattern = ".autobackup-restore-*.tmp"
+
+// restoreLogInterval 控制逐文件进度日志的节流间隔。
+const restoreLogInterval = 3 * time.Second
+
+// Options 是恢复引擎的配置。
+//
+// IndexDir 是 {data-dir}/index，备份卷目录取 Restore 参数中的
+// config.Task.TargetPath；TargetDir 是恢复目的地，不是备份目标。
+type Options struct {
+	IndexDir  string // {data-dir}/index
+	TaskID    string
+	TargetDir string
+	Conflict  string // overwrite|skip|rename；空=overwrite
+	Log       *logfile.Logger
+	Bus       *state.Bus
+}
+
+// Engine 是增量恢复引擎。只持有配置，不保存单次恢复状态，可被多个任务
+// 复用；Restore 可并发调用（每次调用使用独立的 run 状态）。
+type Engine struct {
+	indexDir  string
+	taskID    string
+	targetDir string
+	conflict  string
+	log       *logfile.Logger
+	bus       *state.Bus
+}
+
+// New 创建恢复引擎。Conflict 为空时按 overwrite 处理；非法值由 Restore
+// 在预检阶段返回错误。
+func New(opts Options) *Engine {
+	conflict := strings.ToLower(strings.TrimSpace(opts.Conflict))
+	if conflict == "" {
+		conflict = ConflictOverwrite
+	}
+	return &Engine{
+		indexDir:  opts.IndexDir,
+		taskID:    opts.TaskID,
+		targetDir: opts.TargetDir,
+		conflict:  conflict,
+		log:       opts.Log,
+		bus:       opts.Bus,
+	}
+}
+
+// Request 描述一次恢复的范围。
+type Request struct {
+	VersionID int64    // fileset ID；0=最新
+	Paths     []string // 相对路径（'/' 分隔）；空=整版本；目录前缀匹配其下全部条目
+}
+
+// Report 汇总一次恢复的结果。
+//
+// Restored/Bytes 只统计成功恢复的普通文件（目录与符号链接不计入，与进度
+// 的“选中文件数”一致）。Skipped 统计因冲突策略、非法路径、大小写冲突而
+// 被跳过的条目；符号链接创建失败按规格只记录 Warnings。Errors 记录导致
+// 文件恢复失败的问题（块缺失、哈希不符、写入失败）；单个文件失败不会中断
+// 其余文件。
+type Report struct {
+	Restored int64
+	Skipped  int64
+	Bytes    int64
+	Warnings []string
+	Errors   []string
+}
+
+// Restore 按版本/路径范围恢复。
+//
+// 预检失败、版本不存在、索引库打不开、目标目录不可写返回 error；ctx 取消
+// 返回 ctx.Err()，已恢复的文件保留，当前临时文件被清理。
+func (e *Engine) Restore(ctx context.Context, req Request, task config.Task) (Report, error) {
+	if ctx == nil {
+		return Report{}, errors.New("context 不能为空")
+	}
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+
+	r, err := e.prepare(ctx, req, task)
+	if err != nil {
+		return Report{}, err
+	}
+	defer r.close()
+
+	return r.run(ctx)
+}
+
+// prepare 完成参数校验、版本解析、目标目录准备与恢复范围筛选。
+func (e *Engine) prepare(ctx context.Context, req Request, task config.Task) (*restoreRun, error) {
+	if err := e.validate(task); err != nil {
+		return nil, err
+	}
+
+	dbPath := filepath.Join(e.indexDir, e.taskID+".db")
+	if _, err := os.Stat(dbPath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("任务 %s 的索引库不存在: %s", e.taskID, dbPath)
+		}
+		return nil, fmt.Errorf("检查索引库失败 %s: %w", dbPath, err)
+	}
+	db, err := index.Open(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	closeDB := func() { _ = db.Close() }
+
+	fileSet, err := e.resolveFileSet(ctx, db, req.VersionID)
+	if err != nil {
+		closeDB()
+		return nil, err
+	}
+
+	all, err := db.ListFileLookupsByFileSet(ctx, fileSet.ID)
+	if err != nil {
+		closeDB()
+		return nil, err
+	}
+
+	root, err := prepareTargetDir(e.targetDir)
+	if err != nil {
+		closeDB()
+		return nil, err
+	}
+
+	volumeDir, err := prepareVolumeDir(task.TargetPath)
+	if err != nil {
+		closeDB()
+		return nil, err
+	}
+
+	selected, warnings := selectFileLookups(all, req.Paths)
+
+	r := &restoreRun{
+		db:       db,
+		fileSet:  fileSet,
+		taskID:   e.taskID,
+		root:     root,
+		conflict: e.conflict,
+		log:      e.log,
+		bus:      e.bus,
+		entries:  selected,
+		report:   Report{Warnings: warnings, Errors: []string{}},
+		seenFold: make(map[string]string),
+		dirRemap: make(map[string]string),
+		checked:  make(map[string]bool),
+		blocks:   newBlockStore(volumeDir),
+	}
+	for _, f := range selected {
+		if f.Type != "file" {
+			continue
+		}
+		r.filesTotal++
+		if f.Size > 0 {
+			r.bytesTotal += f.Size
+		}
+	}
+	if e.log != nil {
+		for _, w := range warnings {
+			e.log.Warn("%s", w)
+		}
+	}
+	return r, nil
+}
+
+// validate 检查恢复参数与任务身份是否一致。
+func (e *Engine) validate(task config.Task) error {
+	if strings.TrimSpace(e.indexDir) == "" {
+		return errors.New("索引目录不能为空")
+	}
+	if strings.TrimSpace(e.taskID) == "" {
+		return errors.New("任务 ID 不能为空")
+	}
+	if strings.TrimSpace(e.targetDir) == "" {
+		return errors.New("恢复目标目录不能为空")
+	}
+	if !isConflictPolicy(e.conflict) {
+		return fmt.Errorf("冲突策略 %q 无效，必须是 overwrite、skip 或 rename", e.conflict)
+	}
+	if strings.TrimSpace(task.TargetPath) == "" {
+		return errors.New("任务的目标目录不能为空，无法定位备份卷")
+	}
+	if task.ID != "" && task.ID != e.taskID {
+		return fmt.Errorf("任务 ID 不一致：配置为 %q，恢复参数为 %q", task.ID, e.taskID)
+	}
+	if task.Type != "" && task.Type != config.TaskTypeIncremental {
+		return fmt.Errorf("任务 %s 的类型是 %q，增量恢复只支持 %q 任务", e.taskID, task.Type, config.TaskTypeIncremental)
+	}
+	return nil
+}
+
+// resolveFileSet 解析目标版本：0 表示最新版本。
+func (e *Engine) resolveFileSet(ctx context.Context, db *index.DB, versionID int64) (*index.FileSet, error) {
+	if versionID == 0 {
+		fileSet, err := db.LatestFileSet(ctx)
+		if errors.Is(err, index.ErrNotFound) {
+			return nil, fmt.Errorf("任务 %s 没有可恢复的版本", e.taskID)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return fileSet, nil
+	}
+
+	fileSet, err := db.GetFileSet(ctx, versionID)
+	if errors.Is(err, index.ErrNotFound) {
+		return nil, fmt.Errorf("版本 %d 不存在", versionID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return fileSet, nil
+}
+
+// prepareTargetDir 创建恢复目标目录并解析其真实路径，后续所有目标路径都
+// 以真实路径为根，避免目标目录本身是符号链接时越界。
+func prepareTargetDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("解析恢复目标目录 %q 失败: %w", dir, err)
+	}
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return "", fmt.Errorf("创建恢复目标目录失败 %s: %w", abs, err)
+	}
+	root, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("解析恢复目标目录真实路径失败 %s: %w", abs, err)
+	}
+	fi, err := os.Stat(root)
+	if err != nil {
+		return "", fmt.Errorf("检查恢复目标目录失败 %s: %w", root, err)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("恢复目标路径不是目录: %s", root)
+	}
+	// 提前确认目标目录可写，把“目标不可写”作为整体错误返回，而不是每个
+	// 文件各记一条错误。
+	probe, err := os.CreateTemp(root, ".autobackup-restore-probe-*")
+	if err != nil {
+		return "", fmt.Errorf("恢复目标目录不可写 %s: %w", root, err)
+	}
+	probePath := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(probePath)
+	return root, nil
+}
+
+// prepareVolumeDir 确认备份目标目录存在且是目录。
+func prepareVolumeDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("解析备份目标目录 %q 失败: %w", dir, err)
+	}
+	fi, err := os.Stat(abs)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("备份目标目录不存在: %s", abs)
+		}
+		return "", fmt.Errorf("检查备份目标目录失败 %s: %w", abs, err)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("备份目标路径不是目录: %s", abs)
+	}
+	return abs, nil
+}
+
+// selectFileLookups 按请求范围筛选版本条目。范围为空表示整版本；否则按
+// 精确匹配或目录前缀匹配。返回选中条目（保持索引库的 path 顺序）与无效
+// 范围的告警。
+func selectFileLookups(all []index.FileLookup, paths []string) ([]index.FileLookup, []string) {
+	if len(paths) == 0 {
+		return all, nil
+	}
+
+	wanted := make([]string, 0, len(paths))
+	warnings := make([]string, 0)
+	for _, p := range paths {
+		norm, err := normalizeRelPath(p)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("恢复范围 %q 无效，已忽略: %v", p, err))
+			continue
+		}
+		wanted = append(wanted, norm)
+	}
+	if len(wanted) == 0 {
+		return nil, warnings
+	}
+
+	selected := make([]index.FileLookup, 0, len(all))
+	matched := make([]bool, len(wanted))
+	for _, f := range all {
+		for i, want := range wanted {
+			if f.Path == want || strings.HasPrefix(f.Path, want+"/") {
+				selected = append(selected, f)
+				matched[i] = true
+				break
+			}
+		}
+	}
+	for i, want := range wanted {
+		if !matched[i] {
+			warnings = append(warnings, fmt.Sprintf("恢复范围 %q 在版本中不存在", want))
+		}
+	}
+	return selected, warnings
+}
+
+// restoreRun 汇总一次恢复的可变状态。单 goroutine 使用。
+type restoreRun struct {
+	db      *index.DB
+	fileSet *index.FileSet
+	taskID  string
+
+	root     string
+	conflict string
+	log      *logfile.Logger
+	bus      *state.Bus
+
+	entries []index.FileLookup
+
+	report Report
+
+	filesTotal int64
+	bytesTotal int64
+	filesDone  int64
+	bytesDone  int64
+	curBytes   int64
+
+	// seenFold 记录已处理的路径（小写折叠），仅大小写不敏感的目标使用。
+	seenFold map[string]string
+	// dirRemap 记录 rename 策略下被改名的目录：原相对路径 -> 实际相对路径。
+	dirRemap map[string]string
+	// checked 缓存已确认存在且不是符号链接的目录。
+	checked map[string]bool
+
+	dirMetas []dirMeta
+
+	blocks *blockStore
+
+	lastLog time.Time
+}
+
+// dirMeta 是待恢复的目录元数据。文件写完后按深度从深到浅应用，避免写文件
+// 改变目录的 mtime。
+type dirMeta struct {
+	path string
+	meta fsutil.Meta
+}
+
+// run 执行恢复：按 path 顺序处理条目（父目录先于子项），最后统一恢复目录
+// 元数据。
+func (r *restoreRun) run(ctx context.Context) (Report, error) {
+	started := time.Now()
+	r.info("[恢复] 版本 %d（%s），选中 %d 个文件，目标 %s",
+		r.fileSet.ID, r.fileSet.Timestamp, r.filesTotal, r.root)
+	r.updateActive("")
+	defer r.clearActive()
+
+	for _, entry := range r.entries {
+		if err := ctx.Err(); err != nil {
+			return r.report, err
+		}
+		if err := r.restoreEntry(ctx, entry); err != nil {
+			return r.report, err
+		}
+	}
+
+	r.applyDirMetas()
+
+	elapsed := time.Since(started)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	r.info("[%s] 恢复完成 — %d files, 用时 %s, %s",
+		r.taskID, r.report.Restored, formatElapsed(elapsed), r.root)
+	return r.report, nil
+}
+
+// close 释放索引库与打开的 dblock 句柄。
+func (r *restoreRun) close() {
+	if r.blocks != nil {
+		r.blocks.close()
+	}
+	if r.db != nil {
+		if err := r.db.Close(); err != nil && r.log != nil {
+			r.log.Warn("关闭索引库失败: %v", err)
+		}
+	}
+}
+
+// info 写 INFO 日志；Log 为 nil 时忽略。
+func (r *restoreRun) info(format string, args ...any) {
+	if r.log != nil {
+		r.log.Info(format, args...)
+	}
+}
+
+// warnf 记录一条警告并写 WARN 日志。
+func (r *restoreRun) warnf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	r.report.Warnings = append(r.report.Warnings, msg)
+	if r.log != nil {
+		r.log.Warn("%s", msg)
+	}
+}
+
+// errorf 记录一条文件级错误并写 ERROR 日志。
+func (r *restoreRun) errorf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	r.report.Errors = append(r.report.Errors, msg)
+	if r.log != nil {
+		r.log.Error("%s", msg)
+	}
+}
+
+// skipWarn 计入跳过并记录警告（非法路径、大小写冲突等）。
+func (r *restoreRun) skipWarn(format string, args ...any) {
+	r.report.Skipped++
+	r.warnf(format, args...)
+}
+
+// skipQuiet 计入跳过但只写 INFO 日志（用户选择的冲突策略，不是异常）。
+func (r *restoreRun) skipQuiet(format string, args ...any) {
+	r.report.Skipped++
+	if r.log != nil {
+		r.log.Info(format, args...)
+	}
+}
+
+// logEntry 节流记录逐文件进度日志。
+func (r *restoreRun) logEntry(path string) {
+	if r.log == nil {
+		return
+	}
+	now := time.Now()
+	if !r.lastLog.IsZero() && now.Sub(r.lastLog) < restoreLogInterval {
+		return
+	}
+	r.lastLog = now
+	r.log.Info("[恢复] %s", path)
+}
+
+// formatElapsed 与全量引擎一致：>=1h 用 h、>=1m 用 m，否则用 s，两位小数。
+func formatElapsed(d time.Duration) string {
+	seconds := d.Seconds()
+	switch {
+	case seconds >= 3600:
+		return fmt.Sprintf("%.2fh", seconds/3600)
+	case seconds >= 60:
+		return fmt.Sprintf("%.2fm", seconds/60)
+	default:
+		return fmt.Sprintf("%.2fs", seconds)
+	}
+}
