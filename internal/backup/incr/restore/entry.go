@@ -131,7 +131,11 @@ func (r *restoreRun) restoreFile(ctx context.Context, rel, dest string, entry in
 // 的 SHA256。返回写入的字节数。
 func (r *restoreRun) writeFileContent(ctx context.Context, entry index.FileLookup, w io.Writer) (int64, error) {
 	if entry.BlocksetID == 0 {
-		r.warnf("文件 %s 缺少块序列（blockset_id 为空），已创建空文件", entry.Path)
+		// 空文件在索引库中没有 blockset（blockset_id=NULL），属于正常情况；
+		// 只有“大小非 0 却没有 blockset”才是数据异常。
+		if entry.Size > 0 {
+			r.warnf("文件 %s 的大小为 %d 但缺少块序列，已创建空文件", entry.Path, entry.Size)
+		}
 		return 0, nil
 	}
 

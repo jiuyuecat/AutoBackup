@@ -344,7 +344,7 @@ CREATE TABLE indexblocklink (
 
 说明：
 
-- `blockset_id` 为 `NULL` 表示目录/符号链接/空文件；空文件仍按长度 0 建 `blockset`，便于统一。
+- `blockset_id` 为 `NULL` 表示目录/符号链接/空文件；空文件不建 blockset、不写块引用，恢复时创建空文件。
 - `filelookup.meta_json` 保存平台元数据的规范化 JSON；`mtime_ns` 单独成列用于排序/展示，变更检测以 `meta_hash` 为准。
 - 块是全局去重单位；`block(hash,size)` 唯一。
 - blocklist 块也是普通块，存在 `block` 表里；`blocklisthash` 只记录文件 blockset 与 blocklist 块的顺序关系。
