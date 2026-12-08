@@ -47,8 +47,8 @@ func TestSettingsGetDefaults(t *testing.T) {
 		t.Fatal("ok 应为 true")
 	}
 	want := map[string]string{
-		"web.host":         "127.0.0.1",
-		"web.port":         "8765",
+		"web.host":         "0.0.0.0",
+		"web.port":         "8200",
 		"web.open_browser": "true",
 		"log.level":        "info",
 		"mode":             "serial",
@@ -212,7 +212,7 @@ func TestSettingsUpdateRejectsInvalid(t *testing.T) {
 		t.Fatalf("混合非法请求状态码 = %d", rec.Code)
 	}
 	rec = doRequest(srv, http.MethodGet, "/api/settings")
-	if got := decodeSettings(t, rec).Settings["web.port"]; got != "8765" {
+	if got := decodeSettings(t, rec).Settings["web.port"]; got != "8200" {
 		t.Errorf("非法请求写入了 web.port = %q", got)
 	}
 }

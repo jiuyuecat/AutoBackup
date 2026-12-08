@@ -63,8 +63,8 @@ const MODES = [
 ]
 
 const form = reactive<SettingsForm>({
-  host: '127.0.0.1',
-  port: 8765,
+  host: '0.0.0.0',
+  port: 8200,
   logLevel: 'info',
   mode: 'serial',
   parallelMax: 4,
@@ -92,8 +92,8 @@ function parseInteger(value: string | undefined, fallback: number): number {
 
 function formFromSettings(settings: Record<string, string>): SettingsForm {
   return {
-    host: settings['web.host'] ?? '127.0.0.1',
-    port: parseInteger(settings['web.port'], 8765),
+    host: settings['web.host'] ?? '0.0.0.0',
+    port: parseInteger(settings['web.port'], 8200),
     logLevel: settings['log.level'] ?? 'info',
     mode: settings['mode'] ?? 'serial',
     parallelMax: parseInteger(settings['parallel.max'], 4),
@@ -396,7 +396,7 @@ onBeforeUnmount(() => {
             v-model="form.host"
             type="text"
             class="text-input"
-            placeholder="127.0.0.1"
+            placeholder="0.0.0.0"
             :disabled="loading || saving"
           />
           <div class="hint">0.0.0.0 监听所有 IPv4 地址；:: 监听所有 IPv6。</div>

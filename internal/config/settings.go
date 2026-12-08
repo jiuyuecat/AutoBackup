@@ -12,8 +12,8 @@ var defaultSettings = []struct {
 	key   string
 	value string
 }{
-	{key: "web.host", value: "127.0.0.1"},
-	{key: "web.port", value: "8765"},
+	{key: "web.host", value: "0.0.0.0"},
+	{key: "web.port", value: "8200"},
 	{key: "web.open_browser", value: "true"},
 	{key: "log.level", value: "info"},
 	{key: "mode", value: "serial"},

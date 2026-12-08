@@ -13,11 +13,20 @@
 - 数据目录默认是可执行文件同级目录；生产环境建议用 `--data-dir` 指定独立目录。
 - 数据目录包含：`backupd.db`（任务/设置/运行历史）、`index/`（增量索引库）、`locks/`、`logs/`、`backupd.lock`（单实例锁）。
 - 备份目标目录保存全量 zip 或增量的 `dblock`/`dindex`/`dlist` 卷；增量任务另需数据目录下的 `index/{taskid}.db`。
-- 默认只监听 `127.0.0.1:8765`。用 `--listen 0.0.0.0:8765` 才对外监听，公网部署请自行加反向代理与认证（v1 无登录系统）。
+- 默认监听 `0.0.0.0:8200`：局域网可用 `http://<主机IP>:8200/`，本机可用 `http://127.0.0.1:8200/`。
+- 没有独立配置文件：任务与设置存 SQLite。`--listen` 可临时覆盖监听地址/端口；WebUI 设置页也可修改 `web.host` / `web.port`，重启后生效。
+- v1 没有登录认证。默认监听所有网卡，只在本机使用时建议 `--listen=127.0.0.1:8200`，或只允许可信来源访问防火墙端口。
 
 ```bash
-./autobackup_linux_amd64 --data-dir=/var/lib/autobackup --listen=127.0.0.1:8765
-autobackup_windows_amd64.exe --data-dir=C:\ProgramData\AutoBackup --listen=127.0.0.1:8765
+# 使用默认 0.0.0.0:8200
+./autobackup_linux_amd64 --data-dir=/var/lib/autobackup
+# 仅本机
+./autobackup_linux_amd64 --data-dir=/var/lib/autobackup --listen=127.0.0.1:8200
+# 自定义端口
+./autobackup_linux_amd64 --data-dir=/var/lib/autobackup --listen=0.0.0.0:9000
+
+autobackup_windows_amd64.exe --data-dir=C:\ProgramData\AutoBackup
+autobackup_windows_amd64.exe --data-dir=C:\ProgramData\AutoBackup --listen=127.0.0.1:8200
 ```
 
 `--version` 输出版本、提交、构建时间与平台。
@@ -34,7 +43,7 @@ autobackup_windows_amd64.exe --data-dir=C:\ProgramData\AutoBackup --listen=127.0
 .\autobackup_windows_amd64.exe --data-dir="C:\ProgramData\AutoBackup"
 ```
 
-4. 启动日志会输出访问地址（如 `http://127.0.0.1:8765/`）；程序不会自动打开浏览器，请手动访问。
+4. 启动日志会输出访问地址（默认 `http://<主机IP>:8200/`，本机可用 `http://127.0.0.1:8200/`）；程序不会自动打开浏览器，请手动访问。
 
 ### 2.2 安装为 Windows 服务
 
@@ -153,7 +162,7 @@ sudo systemctl daemon-reload
 常见问题：
 
 - **启动提示“已被另一个实例使用”**：同一数据目录已有进程运行；确认旧进程退出或换 `--data-dir`。
-- **端口被占用**：`--listen` 换端口，或在设置页修改 `web.port` 后重启。
+- **端口被占用**：`--listen` 换端口，或在设置页修改 `web.port` 后重启；默认端口为 `8200`。
 - **Windows 服务启动失败 1053**：确认二进制是接入服务支持后的版本，且服务名 `AutoBackup`；查看 Windows 事件查看器与数据目录日志。
 - **Linux 备份目标不可写**：检查挂载点、`autobackup` 用户权限与 systemd 的 `ReadWritePaths`（若启用了 `ProtectSystem`）。
 - **日志为空/权限错误**：数据目录必须可写；日志文件按启动分钟创建。

@@ -234,8 +234,8 @@ CREATE TABLE run_history (
 
 | key | 默认值 | 说明 |
 |---|---|---|
-| `web.host` | `127.0.0.1` | 监听地址 |
-| `web.port` | `8765` | 端口 |
+| `web.host` | `0.0.0.0` | 监听地址（默认所有网卡） |
+| `web.port` | `8200` | 端口 |
 | `web.open_browser` | `true` | 保留兼容；v1 不自动打开浏览器，启动日志输出 WebUI 访问地址 |
 | `log.level` | `info` | trace/debug/info/warn/error |
 | `mode` | `serial` | serial/parallel；hybrid 视为 serial |

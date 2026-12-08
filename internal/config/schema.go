@@ -16,6 +16,7 @@ type migration struct {
 
 var migrations = []migration{
 	{version: 1, apply: migrateV1},
+	{version: 2, apply: migrateV2},
 }
 
 // schemaV1 是 DEVELOPMENT.md 第 5 节定义的应用库结构。
@@ -79,6 +80,22 @@ func migrateV1(ctx context.Context, tx *sql.Tx) error {
 	for i, stmt := range schemaV1 {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("执行第 %d 条 schema 语句失败: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+// migrateV2 把旧版本的默认监听地址/端口迁移为新的默认值：
+// 127.0.0.1:8765 → 0.0.0.0:8200。只更新仍等于旧默认值的行，
+// 已显式改成其他值的用户设置保持不变。
+func migrateV2(ctx context.Context, tx *sql.Tx) error {
+	statements := []string{
+		`UPDATE settings SET value = '0.0.0.0' WHERE key = 'web.host' AND value = '127.0.0.1'`,
+		`UPDATE settings SET value = '8200' WHERE key = 'web.port' AND value = '8765'`,
+	}
+	for i, stmt := range statements {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("执行第 %d 条 v2 迁移语句失败: %w", i+1, err)
 		}
 	}
 	return nil

@@ -27,7 +27,7 @@ func TestListenAddress(t *testing.T) {
 		{
 			name:     "空设置使用默认值",
 			settings: map[string]string{},
-			want:     "127.0.0.1:8765",
+			want:     "0.0.0.0:8200",
 		},
 		{
 			name:     "端口非法",
@@ -61,10 +61,10 @@ func TestListenAddress(t *testing.T) {
 
 func TestDisplayAddr(t *testing.T) {
 	tests := map[string]string{
-		"0.0.0.0:8765": "127.0.0.1:8765",
-		":8765":        "127.0.0.1:8765",
+		"0.0.0.0:8200": "127.0.0.1:8200",
+		":8200":        "127.0.0.1:8200",
 		"127.0.0.1:1":  "127.0.0.1:1",
-		"[::]:8765":    "[::1]:8765",
+		"[::]:8200":    "[::1]:8200",
 	}
 	for in, want := range tests {
 		if got := displayAddr(in); got != want {
