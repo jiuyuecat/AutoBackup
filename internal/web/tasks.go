@@ -179,6 +179,13 @@ func (s *Server) handleTaskPath(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeError(w, r, http.StatusNotFound, "接口不存在")
 		}
+	case 4:
+		id, collection, vid, action := parts[0], parts[1], parts[2], parts[3]
+		if id == "" || vid == "" || collection != "versions" || action != "delete" {
+			writeError(w, r, http.StatusNotFound, "接口不存在")
+			return
+		}
+		s.taskVersionDelete(w, r, id, vid)
 	default:
 		writeError(w, r, http.StatusNotFound, "接口不存在")
 	}

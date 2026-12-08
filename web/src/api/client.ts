@@ -346,8 +346,15 @@ export async function listFiles(
   return { files, total: Number.isFinite(total) && total >= 0 ? total : files.length }
 }
 
-export async function startRestore(taskId: string, payload: RestoreRequest): Promise<string> {
-  const data = await request<{ ok: true; job_id?: unknown }>(
+/** 删除一个增量版本；最新版本由服务端拒绝（HTTP 409）。 */
+export async function deleteVersion(taskId: string, versionId: number): Promise<void> {
+  await request<{ ok: true }>(
+    `/tasks/${encodeURIComponent(taskId)}/versions/${encodeURIComponent(String(versionId))}/delete`,
+    { method: 'POST' },
+  )
+}
+
+export async function startRestore(taskId: string, payload: RestoreRequest): Promise<string> {  const data = await request<{ ok: true; job_id?: unknown }>(
     `/tasks/${encodeURIComponent(taskId)}/restore`,
     { method: 'POST', body: payload },
   )

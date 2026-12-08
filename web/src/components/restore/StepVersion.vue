@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { RestoreVersion } from '../../api/types'
+import type { IncrementalVersion, RestoreVersion } from '../../api/types'
 import { formatBytes } from '../../utils/format'
 import { versionKeyOf, versionTitle } from '../../utils/restore'
 
@@ -9,15 +9,19 @@ const props = defineProps<{
   selectedKey: string
   loading: boolean
   error: string
+  actionError: string
+  deletingId: number | null
 }>()
 
 const emit = defineEmits<{
   (event: 'update:selectedKey', value: string): void
   (event: 'retry'): void
+  (event: 'delete', version: IncrementalVersion): void
 }>()
 
 const isFull = computed(() => props.versions[0]?.kind === 'full')
 const hasVersions = computed(() => props.versions.length > 0)
+const deleteBusy = computed(() => props.deletingId !== null)
 
 function select(version: RestoreVersion): void {
   emit('update:selectedKey', versionKeyOf(version))
@@ -25,6 +29,15 @@ function select(version: RestoreVersion): void {
 
 function onRadio(version: RestoreVersion): void {
   select(version)
+}
+
+function requestDelete(version: RestoreVersion): void {
+  if (version.kind !== 'incremental' || deleteBusy.value) return
+  emit('delete', version)
+}
+
+function isDeleting(version: RestoreVersion): boolean {
+  return version.kind === 'incremental' && props.deletingId === version.id
 }
 </script>
 
@@ -34,6 +47,7 @@ function onRadio(version: RestoreVersion): void {
       版本列表加载失败：{{ error }}
       <button type="button" class="link-btn" @click="emit('retry')">重试</button>
     </div>
+    <div v-if="actionError" class="inline-banner" role="alert">{{ actionError }}</div>
 
     <div v-if="loading" class="empty">正在加载版本列表…</div>
     <div v-else-if="!hasVersions" class="empty">
@@ -55,6 +69,7 @@ function onRadio(version: RestoreVersion): void {
             <th scope="col">文件数</th>
             <th scope="col">总大小</th>
             <th scope="col">来源系统</th>
+            <th class="col-action" scope="col">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -90,6 +105,21 @@ function onRadio(version: RestoreVersion): void {
               <td class="cell-nowrap">{{ version.file_count }} 个</td>
               <td class="cell-nowrap">{{ formatBytes(version.total_size) }}</td>
               <td class="cell-nowrap">{{ version.source_os || '—' }}</td>
+              <td class="col-action">
+                <span v-if="index === 0" title="最新版本不能删除">
+                  <button type="button" class="btn btn-ghost btn-sm" disabled>删除</button>
+                </span>
+                <button
+                  v-else
+                  type="button"
+                  class="btn btn-danger btn-sm"
+                  :disabled="deleteBusy"
+                  :title="deleteBusy ? '正在删除其它版本' : '删除此版本'"
+                  @click.stop="requestDelete(version)"
+                >
+                  {{ isDeleting(version) ? '删除中…' : '删除' }}
+                </button>
+              </td>
             </template>
           </tr>
         </tbody>

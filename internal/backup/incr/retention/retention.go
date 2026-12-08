@@ -28,6 +28,13 @@ import (
 	"autobackup/internal/logfile"
 )
 
+// ErrLatestVersion 表示拒绝删除最新版本。
+//
+// 最新版本是默认恢复目标（Restore.Request.VersionID 为 0 时解析到它），
+// 删除后 WebUI 的“最新版本”语义会突然跳变，因此默认拒绝；需要强制删除
+// 时由调用方先显式选择新的默认恢复点（后续版本再提供参数）。
+var ErrLatestVersion = errors.New("不能删除最新版本")
+
 // keepTimePattern 与 P1-2 的任务校验一致：正整数 + m/h/d。
 var keepTimePattern = regexp.MustCompile(`^([0-9]+)[mhd]$`)
 
@@ -193,16 +200,83 @@ func Apply(ctx context.Context, db *index.DB, task config.Task, targetDir string
 	for _, id := range deleteIDs {
 		targets[id] = struct{}{}
 	}
+	victims := make([]index.FileSet, 0, len(deleteIDs))
+	for _, set := range sets {
+		if _, ok := targets[set.ID]; ok {
+			victims = append(victims, set)
+		}
+	}
+	return deleteVersions(ctx, db, task, targetDir, victims, "保留清理", log)
+}
+
+// DeleteVersion 删除单个增量版本及其不再被引用的 filelookup/blockset/block，
+// 并删除对应 dlist 文件。
+//
+// 最新版本默认拒绝删除（ErrLatestVersion），因为它仍是默认恢复目标。
+// 版本不存在返回 ErrNotFound。删除在单个事务中完成；dlist 文件在提交后
+// 删除，失败只记 warning。重复调用返回 ErrNotFound。
+func DeleteVersion(ctx context.Context, db *index.DB, task config.Task, targetDir string, versionID int64, log *logfile.Logger, now func() time.Time) (Report, error) {
+	var report Report
+	if ctx == nil {
+		return report, errors.New("context 不能为空")
+	}
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+	if db == nil {
+		return report, errors.New("删除版本失败：索引数据库不能为空")
+	}
+	if strings.TrimSpace(task.ID) == "" {
+		return report, errors.New("删除版本失败：任务 ID 不能为空")
+	}
+	if strings.TrimSpace(targetDir) == "" {
+		return report, errors.New("删除版本失败：目标目录不能为空")
+	}
+	if versionID <= 0 {
+		return report, fmt.Errorf("删除版本失败：版本 ID %d 必须大于 0", versionID)
+	}
+	// now 只为与 Apply 保持相同的调用契约；单版本删除不需要保留策略时间。
+	if now == nil {
+		now = time.Now
+	}
+
+	version, err := db.GetFileSet(ctx, versionID)
+	if err != nil {
+		if errors.Is(err, index.ErrNotFound) {
+			return report, fmt.Errorf("版本 %d: %w", versionID, index.ErrNotFound)
+		}
+		return report, fmt.Errorf("[%s] 读取版本 %d 失败: %w", task.ID, versionID, err)
+	}
+	latest, err := db.LatestFileSet(ctx)
+	if err != nil && !errors.Is(err, index.ErrNotFound) {
+		return report, fmt.Errorf("[%s] 读取最新版本失败: %w", task.ID, err)
+	}
+	if err == nil && latest.ID == versionID {
+		return report, fmt.Errorf("[%s] 版本 %d: %w", task.ID, versionID, ErrLatestVersion)
+	}
+
+	return deleteVersions(ctx, db, task, targetDir, []index.FileSet{*version}, "删除版本", log)
+}
+
+// deleteVersions 在单个事务中删除 victims 指定的版本，并清理因此不再被
+// 引用的数据。label 仅用于日志前缀，不改变删除语义。
+//
+// 仍被其它版本引用的 filelookup/blockset/block 与 dlist 卷记录一律保留。
+func deleteVersions(ctx context.Context, db *index.DB, task config.Task, targetDir string, victims []index.FileSet, label string, log *logfile.Logger) (Report, error) {
+	var report Report
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
 
 	type dlistFile struct {
 		name string
 	}
-	dlistFiles := make([]dlistFile, 0, len(deleteIDs))
-	deletedVersions := make([]int64, 0, len(deleteIDs))
+	dlistFiles := make([]dlistFile, 0, len(victims))
+	deletedVersions := make([]int64, 0, len(victims))
 
 	tx, err := db.Begin(ctx)
 	if err != nil {
-		return report, fmt.Errorf("[%s] 开始保留清理事务失败: %w", task.ID, err)
+		return report, fmt.Errorf("[%s] 开始%s事务失败: %w", task.ID, label, err)
 	}
 	committed := false
 	defer func() {
@@ -211,10 +285,7 @@ func Apply(ctx context.Context, db *index.DB, task config.Task, targetDir string
 		}
 	}()
 
-	for _, set := range sets {
-		if _, ok := targets[set.ID]; !ok {
-			continue
-		}
+	for _, set := range victims {
 		if err := ctx.Err(); err != nil {
 			return Report{}, err
 		}
@@ -292,7 +363,7 @@ func Apply(ctx context.Context, db *index.DB, task config.Task, targetDir string
 	}
 
 	if err := tx.Commit(); err != nil {
-		return Report{}, fmt.Errorf("[%s] 提交保留清理事务失败: %w", task.ID, err)
+		return Report{}, fmt.Errorf("[%s] 提交%s事务失败: %w", task.ID, label, err)
 	}
 	committed = true
 
@@ -309,13 +380,13 @@ func Apply(ctx context.Context, db *index.DB, task config.Task, targetDir string
 	}
 
 	if log != nil {
-		log.Info("[%s] 保留清理: 删除 %d 个版本、%d 个文件记录、%d 个块序列、%d 个块",
-			task.ID, len(report.DeletedVersions), report.DeletedFiles,
+		log.Info("[%s] %s: 删除 %d 个版本、%d 个文件记录、%d 个块序列、%d 个块",
+			task.ID, label, len(report.DeletedVersions), report.DeletedFiles,
 			report.DeletedBlocksets, report.DeletedBlocks)
 	}
 	for _, warning := range report.Warnings {
 		if log != nil {
-			log.Warn("[%s] 保留清理: %s", task.ID, warning)
+			log.Warn("[%s] %s: %s", task.ID, label, warning)
 		}
 	}
 	return report, nil

@@ -506,6 +506,11 @@ code {
   text-align: center !important;
 }
 
+.col-action {
+  width: 88px;
+  text-align: right !important;
+}
+
 .col-actions {
   width: 196px;
 }

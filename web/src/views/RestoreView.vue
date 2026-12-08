@@ -3,18 +3,21 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ApiError,
   cancelRestore,
+  deleteVersion,
   getRestoreJob,
   listTasks,
   listVersions,
   startRestore,
 } from '../api/client'
 import type {
+  IncrementalVersion,
   RestoreConflict,
   RestoreJob,
   RestoreRequest,
   RestoreVersion,
   TaskDTO,
 } from '../api/types'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import StepConfirm from '../components/restore/StepConfirm.vue'
 import StepContent from '../components/restore/StepContent.vue'
 import StepTarget from '../components/restore/StepTarget.vue'
@@ -25,6 +28,7 @@ import {
   isAbsoluteRestorePath,
   isTerminalJobStatus,
   versionKeyOf,
+  versionTitle,
 } from '../utils/restore'
 
 const steps = [
@@ -44,6 +48,10 @@ const versions = ref<RestoreVersion[]>([])
 const versionsLoading = ref(false)
 const versionError = ref('')
 const versionKey = ref('')
+
+const deleteTarget = ref<IncrementalVersion | null>(null)
+const deleting = ref(false)
+const deleteError = ref('')
 
 const step = ref(0)
 const stepError = ref('')
@@ -72,8 +80,18 @@ const jobActive = computed(() => {
   if (job.value === null) return true
   return !isTerminalJobStatus(job.value.status)
 })
-const navigationLocked = computed(() => jobId.value !== '' || submitting.value)
+const navigationLocked = computed(
+  () => jobId.value !== '' || submitting.value || deleting.value,
+)
 const pendingJob = computed(() => jobId.value !== '' && job.value === null)
+const deletingVersionId = computed(() =>
+  deleting.value && deleteTarget.value !== null ? deleteTarget.value.id : null,
+)
+const deleteMessage = computed(() => {
+  const target = deleteTarget.value
+  if (target === null) return ''
+  return `确定删除版本 ${versionTitle(target)}？该版本独占且不再被其它版本引用的数据块会被清理，操作不可撤销。`
+})
 
 function scrollTop(): void {
   window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -105,18 +123,57 @@ async function loadVersions(): Promise<void> {
     versionsLoading.value = false
     return
   }
+  const previousKey = versionKey.value
   versionsLoading.value = true
   versionError.value = ''
   try {
     const list = await listVersions(id)
     if (token !== versionRequest || taskId.value !== id) return
     versions.value = list
-    // 服务端按最新在前返回；默认选中第一项。
-    versionKey.value = list.length > 0 ? versionKeyOf(list[0]) : ''
+    // 保留当前选择（刷新后仍存在时），否则回退到最新版本。
+    if (previousKey !== '' && list.some((item) => versionKeyOf(item) === previousKey)) {
+      versionKey.value = previousKey
+    } else {
+      versionKey.value = list.length > 0 ? versionKeyOf(list[0]) : ''
+    }
   } catch (err) {
     if (token === versionRequest) versionError.value = messageOf(err)
   } finally {
     if (token === versionRequest) versionsLoading.value = false
+  }
+}
+
+function requestDelete(version: RestoreVersion): void {
+  if (deleting.value || version.kind !== 'incremental') return
+  deleteError.value = ''
+  deleteTarget.value = version
+}
+
+function cancelDelete(): void {
+  if (deleting.value) return
+  deleteTarget.value = null
+}
+
+async function confirmDelete(): Promise<void> {
+  const target = deleteTarget.value
+  if (target === null || deleting.value) return
+  const id = taskId.value
+  if (id === '') {
+    deleteTarget.value = null
+    return
+  }
+  deleting.value = true
+  deleteError.value = ''
+  try {
+    await deleteVersion(id, target.id)
+    // 保持删除目标直到列表刷新完成，期间所有删除按钮保持禁用。
+    await loadVersions()
+    deleteTarget.value = null
+  } catch (err) {
+    deleteTarget.value = null
+    deleteError.value = `删除版本失败：${messageOf(err)}`
+  } finally {
+    deleting.value = false
   }
 }
 
@@ -203,6 +260,8 @@ watch(taskId, (value, previous) => {
   versions.value = []
   versionKey.value = ''
   versionError.value = ''
+  deleteTarget.value = null
+  deleteError.value = ''
   scope.value = 'all'
   selectedPaths.value = []
   if (value !== '') void loadVersions()
@@ -337,6 +396,9 @@ function resetWizard(): void {
   versions.value = []
   versionKey.value = ''
   versionError.value = ''
+  deleteTarget.value = null
+  deleting.value = false
+  deleteError.value = ''
   targetDir.value = ''
   conflict.value = 'overwrite'
   scope.value = 'all'
@@ -406,7 +468,10 @@ onBeforeUnmount(() => {
         :versions="versions"
         :loading="versionsLoading"
         :error="versionError"
+        :action-error="deleteError"
+        :deleting-id="deletingVersionId"
         @retry="loadVersions"
+        @delete="requestDelete"
       />
       <StepContent
         v-else-if="step === 2 && selectedVersion"
@@ -483,5 +548,16 @@ onBeforeUnmount(() => {
         </template>
       </div>
     </div>
+
+    <ConfirmDialog
+      :open="deleteTarget !== null"
+      title="删除版本"
+      :message="deleteMessage"
+      confirm-text="删除"
+      danger
+      :busy="deleting"
+      @confirm="confirmDelete"
+      @cancel="cancelDelete"
+    />
   </div>
 </template>
