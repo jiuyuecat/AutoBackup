@@ -50,7 +50,7 @@
 
 | 层 | 选型 | 说明 |
 |---|---|---|
-| 语言 | Go 1.25+ | Windows amd64 + Linux amd64 |
+| 语言 | Go 1.26+ | Windows amd64 + Linux amd64 |
 | SQLite | `modernc.org/sqlite` | 纯 Go，无 cgo |
 | 压缩 | 标准库 `archive/zip` + `compress/flate` | zip deflate，级别 6 默认 |
 | 哈希 | 标准库 `crypto/sha256` | 块哈希、文件哈希 |

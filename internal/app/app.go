@@ -4,6 +4,22 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
+	"autobackup/internal/logfile"
+	"autobackup/internal/scheduler"
+	"autobackup/internal/state"
+	"autobackup/internal/version"
+	"autobackup/internal/web"
 )
 
 // Options 是命令行传入的运行参数。
@@ -16,5 +32,255 @@ type Options struct {
 
 // Run 启动应用并阻塞到 ctx 取消或发生致命错误。
 func Run(ctx context.Context, opts Options) error {
-	return errors.New("应用装配尚未实现（P0-5/P0-8 集成阶段完成）")
+	if strings.TrimSpace(opts.DataDir) == "" {
+		return errors.New("数据目录不能为空")
+	}
+	dataDir, err := filepath.Abs(opts.DataDir)
+	if err != nil {
+		return fmt.Errorf("解析数据目录 %q 失败: %w", opts.DataDir, err)
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return fmt.Errorf("创建数据目录 %q 失败: %w", dataDir, err)
+	}
+
+	lock, err := fsutil.NewLock(filepath.Join(dataDir, "backupd.lock"))
+	if err != nil {
+		return fmt.Errorf("准备单实例锁失败: %w", err)
+	}
+	defer func() { _ = lock.Close() }()
+	if err := lock.Lock(); err != nil {
+		if errors.Is(err, fsutil.ErrLocked) {
+			return fmt.Errorf("数据目录 %q 已被另一个 AutoBackup 实例使用", dataDir)
+		}
+		return fmt.Errorf("获取单实例锁失败: %w", err)
+	}
+
+	store, err := config.Open(filepath.Join(dataDir, "backupd.db"))
+	if err != nil {
+		return fmt.Errorf("打开应用数据库失败: %w", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	settings, err := store.GetSettings(ctx)
+	if err != nil {
+		return fmt.Errorf("读取设置失败: %w", err)
+	}
+	bus := state.New(0)
+
+	logger, err := logfile.Open(logfile.Options{
+		Dir:   filepath.Join(dataDir, "logs"),
+		Level: settings["log.level"],
+		Sink:  bus,
+	})
+	if err != nil {
+		return fmt.Errorf("初始化日志失败: %w", err)
+	}
+	defer func() { _ = logger.Close() }()
+
+	mode := normalizeMode(settings["mode"])
+	maxParallel := parsePositiveInt(settings["parallel.max"], 4)
+
+	logger.Info("AutoBackup %s 启动 | 数据目录 %s | 模式 %s", version.Version, dataDir, mode)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	runner := newDemoRunner(bus, logger)
+	sched := scheduler.New(scheduler.Options{
+		Store:       store,
+		Log:         logger,
+		Runner:      runner,
+		Mode:        mode,
+		MaxParallel: maxParallel,
+	})
+	if err := sched.Start(runCtx); err != nil {
+		return fmt.Errorf("启动调度器失败: %w", err)
+	}
+
+	syncDone := make(chan struct{})
+	go func() {
+		defer close(syncDone)
+		syncTaskViews(runCtx, store, sched, bus, logger)
+	}()
+
+	addr, err := listenAddress(opts.Listen, settings)
+	if err != nil {
+		cancel()
+		sched.Wait()
+		<-syncDone
+		return err
+	}
+
+	handler := web.New(web.Options{Bus: bus, Version: version.Version}).Handler()
+	runErr := serveHTTP(runCtx, logger, handler, addr)
+
+	// 先取消内部上下文，确保调度器与同步协程都退出后再返回，
+	// 避免日志关闭后仍有协程写入。
+	cancel()
+	sched.Wait()
+	<-syncDone
+	return runErr
+}
+
+// serveHTTP 启动 HTTP 监听并阻塞到 ctx 取消或监听失败。
+func serveHTTP(ctx context.Context, logger *logfile.Logger, handler http.Handler, addr string) error {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.ListenAndServe() }()
+
+	logger.Info("WebUI http://%s/", displayAddr(addr))
+
+	select {
+	case <-ctx.Done():
+		logger.Info("收到退出信号，正在关闭 WebUI")
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Warn("WebUI 关闭超时，强制结束: %v", err)
+			_ = srv.Close()
+		}
+		return nil
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return fmt.Errorf("HTTP 服务启动失败（%s）: %w", addr, err)
+	}
+}
+
+// syncTaskViews 周期性把任务配置、任务状态与调度器状态汇总为 UI 视图。
+func syncTaskViews(ctx context.Context, store *config.Store, sched *scheduler.Scheduler, bus *state.Bus, logger *logfile.Logger) {
+	sync := func() {
+		tasks, err := store.ListTasks(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Warn("同步任务列表失败: %v", err)
+			}
+			return
+		}
+		views := make([]state.TaskView, 0, len(tasks))
+		for _, task := range tasks {
+			ts, err := store.GetTaskState(ctx, task.ID)
+			if err != nil && !errors.Is(err, config.ErrNotFound) {
+				if ctx.Err() == nil {
+					logger.Warn("读取任务 %s 状态失败: %v", task.ID, err)
+				}
+				continue
+			}
+			view := state.TaskView{
+				ID:       task.ID,
+				Name:     task.Name,
+				Type:     task.Type,
+				Schedule: task.Schedule,
+				Source:   task.SourcePath,
+				Status:   sched.Status(task.ID),
+				LastRun:  formatLocalTime(ts.LastRun),
+			}
+			if next, ok := sched.NextRun(task.ID); ok {
+				view.NextRun = formatDisplayTime(next)
+			} else {
+				view.NextRun = formatLocalTime(ts.NextRun)
+			}
+			if ts.LastElapsedMS > 0 {
+				view.LastElapsed = formatElapsed(ts.LastElapsedMS)
+			}
+			views = append(views, view)
+		}
+		bus.SetTasks(views)
+	}
+
+	sync()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sync()
+		}
+	}
+}
+
+// listenAddress 返回监听地址：命令行 --listen 优先，否则用 web.host/web.port。
+func listenAddress(override string, settings map[string]string) (string, error) {
+	if override != "" {
+		return override, nil
+	}
+	host := strings.TrimSpace(settings["web.host"])
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	port := strings.TrimSpace(settings["web.port"])
+	if port == "" {
+		port = "8765"
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("设置中的 web.port %q 无效", port)
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+// displayAddr 把通配监听地址换成便于点击的本地地址。
+func displayAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::", "[::]":
+		host = "::1"
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func normalizeMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "parallel":
+		return "parallel"
+	case "hybrid":
+		return "hybrid"
+	default:
+		return "serial"
+	}
+}
+
+func parsePositiveInt(value string, fallback int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+func formatLocalTime(value string) string {
+	if value == "" {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return value
+	}
+	return formatDisplayTime(t)
+}
+
+// formatDisplayTime 按参考实现的界面格式输出本地时间：月日不补零、小时不补零、
+// 分钟两位补零，例如 2026.12.8 3:05。
+func formatDisplayTime(t time.Time) string {
+	t = t.Local()
+	return fmt.Sprintf("%d.%d.%d %d:%02d", t.Year(), int(t.Month()), t.Day(), t.Hour(), t.Minute())
+}
+
+func formatElapsed(ms int64) string {
+	d := time.Duration(ms) * time.Millisecond
+	if d >= time.Minute {
+		return fmt.Sprintf("%.1fm", d.Minutes())
+	}
+	return fmt.Sprintf("%.1fs", d.Seconds())
 }
