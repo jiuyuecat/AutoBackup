@@ -22,7 +22,7 @@
 
 ## 当前状态
 
-P0–P6 已完成并打 tag（`phase-0` ~ `phase-6`）。最终全量测试、race、21 个包 Linux/WSL 测试、双端构建与浏览器验收均通过；Windows 服务真实安装与正式 Linux 发行版部署建议在目标机器复验一次。
+P0–P6 已完成并打 tag（`phase-0` ~ `phase-6`）。最终全量测试、race、21 个包 Linux/WSL 测试、双端构建与浏览器验收均通过；Windows 服务已在本机管理员 UAC 下完成安装/启动/停止/卸载验收，正式 Linux 发行版的 systemd 部署建议在目标机复验一次。
 详细设计与阶段计划见：
 
 - [开发规格与阶段计划](docs/DEVELOPMENT.md)
