@@ -1,10 +1,19 @@
 <script setup lang="ts">
+import { ref } from 'vue'
+import FsPicker from '../FsPicker.vue'
 import type { FieldErrors, TaskForm } from './form'
 
-defineProps<{
+const props = defineProps<{
   form: TaskForm
   errors: FieldErrors
 }>()
+
+const pickerOpen = ref(false)
+
+function applyTarget(path: string): void {
+  props.form.target_path = path
+  pickerOpen.value = false
+}
 
 const compressionOptions = [
   { value: 1, label: '1 · 最快，压缩率最低' },
@@ -23,16 +32,19 @@ const compressionOptions = [
   <div class="step-body">
     <div class="field" :class="{ invalid: errors.target_path }">
       <label class="field-label" for="field-target_path">备份目标目录</label>
-      <input
-        id="field-target_path"
-        v-model="form.target_path"
-        type="text"
-        class="text-input"
-        placeholder="例如：D:\backup 或 /var/backups/autobackup"
-        :aria-invalid="Boolean(errors.target_path)"
-      />
+      <div class="path-input">
+        <input
+          id="field-target_path"
+          v-model="form.target_path"
+          type="text"
+          class="text-input"
+          placeholder="例如：D:\backup 或 /var/backups/autobackup"
+          :aria-invalid="Boolean(errors.target_path)"
+        />
+        <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
+      </div>
       <div v-if="errors.target_path" class="field-error">{{ errors.target_path }}</div>
-      <div v-else class="hint">备份文件写入此目录，必须是已存在的绝对路径。</div>
+      <div v-else class="hint">备份文件写入此目录，必须是绝对路径；不存在时任务运行时自动创建。</div>
     </div>
 
     <div class="form-grid">
@@ -90,5 +102,13 @@ const compressionOptions = [
     <div v-else class="hint panel-note">
       全量任务不使用块大小与数据卷参数；当前表单会保留默认值并在保存时一并提交。
     </div>
+
+    <FsPicker
+      :open="pickerOpen"
+      title="选择备份目标目录"
+      :initial-path="form.target_path"
+      @select="applyTarget"
+      @close="pickerOpen = false"
+    />
   </div>
 </template>

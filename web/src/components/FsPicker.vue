@@ -1,0 +1,323 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { listFs } from '../api/client'
+import type { FsEntry, FsListing } from '../api/types'
+import { messageOf } from '../stores/app'
+
+const props = withDefaults(
+  defineProps<{
+    open: boolean
+    title?: string
+    initialPath?: string
+  }>(),
+  {
+    title: '选择目录',
+    initialPath: '',
+  },
+)
+
+const emit = defineEmits<{
+  (event: 'select', path: string): void
+  (event: 'close'): void
+}>()
+
+const roots = ref<string[]>([])
+const currentPath = ref('')
+const parentPath = ref('')
+const entries = ref<FsEntry[]>([])
+const selectedPath = ref('')
+const loading = ref(false)
+const error = ref('')
+
+// 丢弃过期响应，避免快速点击时旧目录覆盖新目录。
+let requestSeq = 0
+
+const canGoUp = computed(() => !loading.value && parentPath.value !== '')
+
+function applyListing(listing: FsListing): void {
+  roots.value = listing.roots
+  currentPath.value = listing.path
+  parentPath.value = listing.parent
+  entries.value = listing.entries
+  selectedPath.value = ''
+}
+
+async function navigate(path: string): Promise<void> {
+  const seq = ++requestSeq
+  loading.value = true
+  error.value = ''
+  try {
+    const listing = await listFs(path)
+    if (seq !== requestSeq) return
+    applyListing(listing)
+  } catch (err) {
+    if (seq !== requestSeq) return
+    error.value = messageOf(err)
+  } finally {
+    if (seq === requestSeq) loading.value = false
+  }
+}
+
+async function openPicker(): Promise<void> {
+  const start = props.initialPath.trim()
+  if (start === '') {
+    await navigate('')
+    return
+  }
+  const seq = ++requestSeq
+  loading.value = true
+  error.value = ''
+  try {
+    const listing = await listFs(start)
+    if (seq !== requestSeq) return
+    applyListing(listing)
+  } catch (err) {
+    if (seq !== requestSeq) return
+    // 起始路径不可用（不存在、无权限或不是目录）时退回根列表。
+    error.value = `无法打开 ${start}：${messageOf(err)}`
+    try {
+      const listing = await listFs('')
+      if (seq !== requestSeq) return
+      applyListing(listing)
+    } catch {
+      // 保留起始路径错误。
+    }
+  } finally {
+    if (seq === requestSeq) loading.value = false
+  }
+}
+
+function goUp(): void {
+  if (!canGoUp.value) return
+  void navigate(parentPath.value)
+}
+
+function enterEntry(entry: FsEntry): void {
+  void navigate(entry.path)
+}
+
+function selectCurrent(): void {
+  if (loading.value || currentPath.value === '') return
+  emit('select', currentPath.value)
+  emit('close')
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (!props.open) return
+  if (event.key === 'Escape') emit('close')
+}
+
+watch(
+  () => props.open,
+  (open) => {
+    if (open) void openPicker()
+  },
+  { immediate: true },
+)
+
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+</script>
+
+<template>
+  <Teleport to="body">
+    <div v-if="open" class="modal-backdrop" @click.self="emit('close')">
+      <div class="modal fs-picker" role="dialog" aria-modal="true" :aria-label="title">
+        <div class="fs-picker-head">
+          <h3 class="modal-title">{{ title }}</h3>
+          <button type="button" class="link-btn" @click="emit('close')">关闭</button>
+        </div>
+
+        <div class="fs-roots" role="group" aria-label="磁盘与根目录">
+          <button
+            v-for="root in roots"
+            :key="root"
+            type="button"
+            class="fs-root"
+            :class="{ active: currentPath === root }"
+            @click="navigate(root)"
+          >
+            {{ root }}
+          </button>
+          <span v-if="roots.length === 0" class="hint">没有可用的根目录</span>
+        </div>
+
+        <div class="fs-pathbar">
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            :disabled="!canGoUp"
+            @click="goUp"
+          >
+            上级目录
+          </button>
+          <input
+            class="text-input fs-path"
+            type="text"
+            readonly
+            :value="currentPath"
+            placeholder="请选择磁盘或根目录"
+            aria-label="当前目录"
+          />
+        </div>
+
+        <div class="fs-list" role="listbox" aria-label="子目录列表">
+          <div v-if="loading" class="empty">加载中…</div>
+          <div v-else-if="entries.length === 0" class="empty">
+            {{ currentPath === '' ? '请选择磁盘或根目录' : '此目录下没有子目录' }}
+          </div>
+          <template v-else>
+            <button
+              v-for="entry in entries"
+              :key="entry.path"
+              type="button"
+              class="fs-entry"
+              role="option"
+              :aria-selected="selectedPath === entry.path"
+              :class="{ selected: selectedPath === entry.path }"
+              @click="selectedPath = entry.path"
+              @dblclick="enterEntry(entry)"
+            >
+              <span class="fs-folder" aria-hidden="true"></span>
+              <span class="fs-name">{{ entry.name }}</span>
+            </button>
+          </template>
+        </div>
+
+        <div v-if="error" class="inline-banner" role="alert">{{ error }}</div>
+
+        <div class="fs-hint hint">
+          单击选中目录，双击进入；也可以选择当前目录后回填。
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" @click="emit('close')">取消</button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="loading || currentPath === ''"
+            @click="selectCurrent"
+          >
+            选择当前目录
+          </button>
+        </div>
+      </div>
+    </div>
+  </Teleport>
+</template>
+
+<style scoped>
+.fs-picker {
+  width: min(680px, 100%);
+  max-height: min(78vh, 760px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fs-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.fs-picker-head .modal-title {
+  margin: 0;
+}
+
+.fs-roots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fs-root {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-family: "Consolas", "Cascadia Code", "Menlo", monospace;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.fs-root:hover {
+  border-color: var(--accent);
+  color: var(--accent-2);
+}
+
+.fs-root.active {
+  border-color: var(--accent);
+  background: #1f6feb22;
+  color: var(--accent-2);
+}
+
+.fs-pathbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fs-path {
+  flex: 1;
+  font-family: "Consolas", "Cascadia Code", "Menlo", monospace;
+  font-size: 12px;
+}
+
+.fs-list {
+  flex: 1;
+  min-height: 180px;
+  max-height: 44vh;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #0d1117;
+}
+
+.fs-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fs-entry:hover {
+  background: var(--panel-2);
+}
+
+.fs-entry.selected {
+  background: #1f6feb22;
+  color: var(--accent-2);
+}
+
+.fs-folder {
+  flex-shrink: 0;
+  width: 12px;
+  height: 10px;
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  background: #1f6feb33;
+  box-shadow: -3px -3px 0 -2px var(--accent);
+}
+
+.fs-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fs-hint {
+  margin: 0;
+}
+</style>

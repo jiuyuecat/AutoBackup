@@ -87,6 +87,14 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleRestorePath(w, r)
 	case r.URL.Path == "/api/logs":
 		s.handleLogs(w, r)
+	case r.URL.Path == "/api/settings":
+		s.handleSettings(w, r)
+	case r.URL.Path == "/api/config/export":
+		s.handleConfigExport(w, r)
+	case r.URL.Path == "/api/config/import":
+		s.handleConfigImport(w, r)
+	case r.URL.Path == "/api/fs/list":
+		s.handleFSList(w, r)
 	case r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/"):
 		writeError(w, r, http.StatusNotFound, "not found")
 	default:

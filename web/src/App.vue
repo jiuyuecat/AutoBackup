@@ -8,13 +8,16 @@ import {
   stopLiveUpdates,
   useAppStore,
 } from './stores/app'
+import { refreshLabels, useLabels } from './stores/labels'
 
 const store = useAppStore()
+const labels = useLabels()
 const route = useRoute()
 
 const isTasks = computed(() => route.path === '/' || route.path.startsWith('/tasks'))
 const isRestore = computed(() => route.path.startsWith('/restore'))
 const isLogs = computed(() => route.path.startsWith('/logs'))
+const isSettings = computed(() => route.path.startsWith('/settings'))
 
 const taskCount = computed(() => {
   if (store.tasksError === '' && store.tasks.length > 0) return store.tasks.length
@@ -38,6 +41,7 @@ const footerMessage = computed(() => store.snapshot.message || '就绪')
 
 onMounted(() => {
   startLiveUpdates()
+  void refreshLabels()
 })
 
 onBeforeUnmount(() => {
@@ -48,14 +52,23 @@ onBeforeUnmount(() => {
 <template>
   <header class="topbar">
     <RouterLink to="/" class="brand">
-      <span class="brand-title">AutoBackup</span>
-      <span class="brand-sub">自动备份 · Windows / Linux · 本地存储</span>
+      <span class="brand-title">{{ labels.brand_title }}</span>
+      <span class="brand-sub">{{ labels.brand_sub }}</span>
     </RouterLink>
 
     <nav class="nav" aria-label="主导航">
-      <RouterLink to="/" class="nav-link" :class="{ active: isTasks }">任务</RouterLink>
-      <RouterLink to="/restore" class="nav-link" :class="{ active: isRestore }">恢复</RouterLink>
-      <RouterLink to="/logs" class="nav-link" :class="{ active: isLogs }">日志</RouterLink>
+      <RouterLink to="/" class="nav-link" :class="{ active: isTasks }">
+        {{ labels.nav_tasks }}
+      </RouterLink>
+      <RouterLink to="/restore" class="nav-link" :class="{ active: isRestore }">
+        {{ labels.nav_restore }}
+      </RouterLink>
+      <RouterLink to="/logs" class="nav-link" :class="{ active: isLogs }">
+        {{ labels.nav_logs }}
+      </RouterLink>
+      <RouterLink to="/settings" class="nav-link" :class="{ active: isSettings }">
+        {{ labels.nav_settings }}
+      </RouterLink>
     </nav>
 
     <div class="meta">

@@ -1171,6 +1171,22 @@ select.text-input {
   flex-shrink: 0;
 }
 
+/* 路径输入 + 浏览按钮 */
+.path-input {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.path-input .text-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.path-input .btn {
+  flex-shrink: 0;
+}
+
 .day-row {
   display: flex;
   flex-wrap: wrap;

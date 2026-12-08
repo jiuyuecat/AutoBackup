@@ -1,5 +1,10 @@
 import type {
   BatchResult,
+  ConfigImportAction,
+  ConfigImportItem,
+  ConfigImportResult,
+  FsEntry,
+  FsListing,
   RestoreFileEntry,
   RestoreFilePage,
   RestoreJob,
@@ -7,6 +12,8 @@ import type {
   RestoreRequest,
   RestoreVersion,
   RunRecord,
+  SettingsMap,
+  SettingsUpdateResult,
   StateSnapshot,
   TaskDTO,
   TaskPayload,
@@ -33,6 +40,9 @@ export class ApiError extends Error {
 interface RequestOptions {
   method?: string
   body?: unknown
+  /** rawBody 用于发送 JSON 之外的原始请求体（如 YAML 导入）。 */
+  rawBody?: string
+  contentType?: string
   signal?: AbortSignal
 }
 
@@ -44,16 +54,27 @@ interface ErrorBody {
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const hasBody = options.body !== undefined
+  const hasRawBody = options.rawBody !== undefined
+  const hasBody = options.body !== undefined || hasRawBody
   let response: Response
   try {
     response = await fetch(`/api${path}`, {
       method: options.method ?? 'GET',
       headers: {
         Accept: 'application/json',
-        ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+        ...(hasBody
+          ? {
+              'Content-Type': hasRawBody
+                ? (options.contentType ?? 'application/yaml; charset=utf-8')
+                : 'application/json',
+            }
+          : {}),
       },
-      body: hasBody ? JSON.stringify(options.body) : undefined,
+      body: hasRawBody
+        ? options.rawBody
+        : options.body !== undefined
+          ? JSON.stringify(options.body)
+          : undefined,
       cache: 'no-store',
       signal: options.signal,
     })
@@ -384,4 +405,129 @@ export async function cancelRestore(jobId: string): Promise<void> {
 export async function fetchVersion(): Promise<string> {
   const data = await request<{ ok: true; version?: string }>('/version')
   return data.version ?? ''
+}
+
+// ---- 设置 ----
+
+function normalizeSettings(raw: unknown): SettingsMap {
+  const record = asRecord(raw)
+  const out: SettingsMap = {}
+  for (const [key, value] of Object.entries(record)) {
+    if (typeof value === 'string') {
+      out[key] = value
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
+      out[key] = String(value)
+    }
+  }
+  return out
+}
+
+export async function getSettings(signal?: AbortSignal): Promise<SettingsMap> {
+  const data = await request<{ ok: true; settings?: unknown }>('/settings', { signal })
+  return normalizeSettings(data.settings)
+}
+
+export async function updateSettings(
+  settings: Record<string, string>,
+): Promise<SettingsUpdateResult> {
+  const data = await request<{
+    ok: true
+    settings?: unknown
+    restart_required?: unknown
+  }>('/settings', { method: 'PUT', body: { settings } })
+  return {
+    settings: normalizeSettings(data.settings),
+    restartRequired: data.restart_required === true,
+  }
+}
+
+// ---- 任务配置 YAML 导入导出 ----
+
+function normalizeImportResult(raw: unknown): ConfigImportResult {
+  const record = asRecord(raw)
+  const imported: ConfigImportItem[] = Array.isArray(record.imported)
+    ? record.imported.flatMap((item) => {
+        const entry = asRecord(item)
+        const id = textField(entry, 'id')
+        if (id === '') return []
+        const action: ConfigImportAction = entry.action === 'updated' ? 'updated' : 'created'
+        return [{ id, action }]
+      })
+    : []
+  const errors = Array.isArray(record.errors)
+    ? record.errors.flatMap((item) => {
+        const entry = asRecord(item)
+        const error = textField(entry, 'error')
+        if (error === '') return []
+        return [{ id: textField(entry, 'id'), error }]
+      })
+    : []
+  return { imported, errors }
+}
+
+/** 下载任务导出文件；返回原始 Blob，由调用方触发浏览器保存。 */
+export async function exportConfig(): Promise<Blob> {
+  let response: Response
+  try {
+    response = await fetch('/api/config/export', {
+      headers: { Accept: 'application/yaml' },
+      cache: 'no-store',
+    })
+  } catch {
+    throw new ApiError('无法连接到服务，请确认 AutoBackup 正在运行。', 0)
+  }
+  if (!response.ok) {
+    let message = `导出失败（HTTP ${response.status}）`
+    try {
+      const text = await response.text()
+      const parsed = JSON.parse(text) as { error?: unknown }
+      if (typeof parsed.error === 'string' && parsed.error !== '') message = parsed.error
+    } catch {
+      // 保留默认错误文本。
+    }
+    throw new ApiError(message, response.status)
+  }
+  return response.blob()
+}
+
+export async function importConfig(text: string): Promise<ConfigImportResult> {
+  const data = await request<{ ok: true; imported?: unknown; errors?: unknown }>(
+    '/config/import',
+    { method: 'POST', rawBody: text },
+  )
+  return normalizeImportResult(data)
+}
+
+// ---- 目录浏览 ----
+
+function normalizeFsEntries(raw: unknown): FsEntry[] {
+  if (!Array.isArray(raw)) return []
+  const entries: FsEntry[] = []
+  for (const item of raw) {
+    const record = asRecord(item)
+    const name = textField(record, 'name')
+    const path = textField(record, 'path')
+    if (name === '' || path === '') continue
+    entries.push({ name, path, is_dir: record.is_dir !== false })
+  }
+  return entries
+}
+
+export async function listFs(path = '', signal?: AbortSignal): Promise<FsListing> {
+  const query = path === '' ? '' : `?path=${encodeURIComponent(path)}`
+  const data = await request<{
+    ok: true
+    roots?: unknown
+    path?: unknown
+    parent?: unknown
+    entries?: unknown
+  }>(`/fs/list${query}`, { signal })
+  return {
+    roots: Array.isArray(data.roots)
+      ? data.roots.filter((item): item is string => typeof item === 'string')
+      : [],
+    path: typeof data.path === 'string' ? data.path : '',
+    parent: typeof data.parent === 'string' ? data.parent : '',
+    entries: normalizeFsEntries(data.entries),
+  }
 }

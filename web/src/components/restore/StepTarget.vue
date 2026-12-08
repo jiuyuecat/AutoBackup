@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import type { RestoreConflict } from '../../api/types'
+import FsPicker from '../FsPicker.vue'
 
 defineProps<{
   modelValue: string
@@ -12,6 +14,13 @@ const emit = defineEmits<{
   (event: 'update:modelValue', value: string): void
   (event: 'update:conflict', value: RestoreConflict): void
 }>()
+
+const pickerOpen = ref(false)
+
+function applyTarget(path: string): void {
+  emit('update:modelValue', path)
+  pickerOpen.value = false
+}
 
 const conflictOptions: { value: RestoreConflict; title: string; desc: string }[] = [
   { value: 'overwrite', title: '覆盖', desc: '目标目录已有同名文件时直接替换。' },
@@ -29,15 +38,18 @@ function onInput(event: Event): void {
   <div class="step-body">
     <div class="field" :class="{ invalid: error }">
       <label class="field-label" for="field-restore-target">恢复目标目录</label>
-      <input
-        id="field-restore-target"
-        type="text"
-        class="text-input"
-        :value="modelValue"
-        placeholder="例如：D:\restore 或 /srv/restore"
-        :aria-invalid="Boolean(error)"
-        @input="onInput"
-      />
+      <div class="path-input">
+        <input
+          id="field-restore-target"
+          type="text"
+          class="text-input"
+          :value="modelValue"
+          placeholder="例如：D:\restore 或 /srv/restore"
+          :aria-invalid="Boolean(error)"
+          @input="onInput"
+        />
+        <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
+      </div>
       <div v-if="error" class="field-error">{{ error }}</div>
       <div v-else class="hint">
         必须是绝对路径：Windows 盘符（如 D:\restore）或 / 开头（如 /srv/restore）。
@@ -73,5 +85,13 @@ function onInput(event: Event): void {
       </div>
       <div class="hint">策略只作用于恢复目标目录内已存在的文件。</div>
     </div>
+
+    <FsPicker
+      :open="pickerOpen"
+      title="选择恢复目标目录"
+      :initial-path="modelValue"
+      @select="applyTarget"
+      @close="pickerOpen = false"
+    />
   </div>
 </template>

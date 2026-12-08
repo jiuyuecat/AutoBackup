@@ -210,3 +210,44 @@ export interface RestoreJob {
   started_at: string
   finished_at: string
 }
+
+// ---- 设置、YAML 导入导出与目录浏览（docs/DEVELOPMENT.md 第 14.3 节） ----
+
+/** GET/PUT /api/settings 的设置映射；值统一为字符串。 */
+export type SettingsMap = Record<string, string>
+
+export interface SettingsUpdateResult {
+  settings: SettingsMap
+  restartRequired: boolean
+}
+
+/** GET /api/fs/list 的子目录条目；后端只返回目录。 */
+export interface FsEntry {
+  name: string
+  path: string
+  is_dir: boolean
+}
+
+export interface FsListing {
+  roots: string[]
+  path: string
+  parent: string
+  entries: FsEntry[]
+}
+
+export type ConfigImportAction = 'created' | 'updated'
+
+export interface ConfigImportItem {
+  id: string
+  action: ConfigImportAction
+}
+
+export interface ConfigImportError {
+  id: string
+  error: string
+}
+
+export interface ConfigImportResult {
+  imported: ConfigImportItem[]
+  errors: ConfigImportError[]
+}

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import FsPicker from '../FsPicker.vue'
 import PatternChips from '../PatternChips.vue'
 import type { FieldErrors, TaskForm } from './form'
 
@@ -7,6 +8,13 @@ const props = defineProps<{
   form: TaskForm
   errors: FieldErrors
 }>()
+
+const pickerOpen = ref(false)
+
+function applySource(path: string): void {
+  props.form.source_path = path
+  pickerOpen.value = false
+}
 
 const includeErrors = computed(() => collectErrors('include'))
 const excludeErrors = computed(() => collectErrors('exclude'))
@@ -35,14 +43,17 @@ function setExclude(value: string[]): void {
   <div class="step-body">
     <div class="field" :class="{ invalid: errors.source_path }">
       <label class="field-label" for="field-source_path">源目录</label>
-      <input
-        id="field-source_path"
-        v-model="form.source_path"
-        type="text"
-        class="text-input"
-        placeholder="例如：L:\mc\dfk 或 /srv/data"
-        :aria-invalid="Boolean(errors.source_path)"
-      />
+      <div class="path-input">
+        <input
+          id="field-source_path"
+          v-model="form.source_path"
+          type="text"
+          class="text-input"
+          placeholder="例如：L:\mc\dfk 或 /srv/data"
+          :aria-invalid="Boolean(errors.source_path)"
+        />
+        <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
+      </div>
       <div v-if="errors.source_path" class="field-error">{{ errors.source_path }}</div>
       <div v-else class="hint">要备份的目录，必须是绝对路径。</div>
     </div>
@@ -87,5 +98,13 @@ function setExclude(value: string[]): void {
         @update:model-value="setExclude"
       />
     </div>
+
+    <FsPicker
+      :open="pickerOpen"
+      title="选择源目录"
+      :initial-path="form.source_path"
+      @select="applySource"
+      @close="pickerOpen = false"
+    />
   </div>
 </template>
