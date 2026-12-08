@@ -59,8 +59,8 @@
 
 ## P4 保留、删除与 compact
 
-- [ ] P4-1 `keep_versions` / `keep_time` 计算与版本删除
-- [ ] P4-2 浪费空间统计、compact、卷替换
+- [x] P4-1 `keep_versions` / `keep_time` 计算与版本删除
+- [x] P4-2 浪费空间统计、compact、卷替换
 - [ ] P4-3 版本列表/删除 API 与 UI
 - [ ] P4-4 从 dlist + dindex 重建索引
 - [ ] P4-5 测试：删除后旧版本可恢复、compact 回收空间、中断安全、重建正确
