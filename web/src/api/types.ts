@@ -86,6 +86,23 @@ export interface LogEntry {
   time: string
   level: string
   msg: string
+  /** 历史日志文件名的日期（YYYY-MM-DD）；SSE 实时日志没有该字段。 */
+  date?: string
+}
+
+/** GET /api/logs 的查询参数；limit 默认 500，最大 1000。 */
+export interface LogQuery {
+  task?: string
+  level?: string
+  limit?: number
+  offset?: number
+}
+
+/** GET /api/logs 的响应；offset 从最新往旧分页，logs 按时间正序。 */
+export interface LogPage {
+  logs: LogEntry[]
+  total: number
+  has_more: boolean
 }
 
 export interface StateSnapshot {

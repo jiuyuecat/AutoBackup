@@ -5,6 +5,9 @@ import type {
   ConfigImportResult,
   FsEntry,
   FsListing,
+  LogEntry,
+  LogPage,
+  LogQuery,
   RestoreFileEntry,
   RestoreFilePage,
   RestoreJob,
@@ -208,6 +211,49 @@ export async function listRuns(id: string, limit = 50): Promise<RunRecord[]> {
     `/tasks/${encodeURIComponent(id)}/runs?limit=${encodeURIComponent(String(limit))}`,
   )
   return asArray<RunRecord>(data.runs)
+}
+
+function normalizeLogEntry(raw: unknown): LogEntry | null {
+  const record = asRecord(raw)
+  const time = textField(record, 'time')
+  const msg = textField(record, 'msg')
+  if (time === '' && msg === '') return null
+  const level = textField(record, 'level') || 'info'
+  const date = textField(record, 'date')
+  return { time, level, msg, ...(date !== '' ? { date } : {}) }
+}
+
+/**
+ * 读取历史日志。offset 以最新条目为 0 向旧分页，返回的 logs 按时间正序；
+ * total/has_more 描述服务端扫描窗口内的匹配结果。
+ */
+export async function fetchLogs(
+  query: LogQuery = {},
+  signal?: AbortSignal,
+): Promise<LogPage> {
+  const params = new URLSearchParams()
+  if (query.task !== undefined && query.task !== '') params.set('task', query.task)
+  if (query.level !== undefined && query.level !== '') params.set('level', query.level)
+  if (query.limit !== undefined) params.set('limit', String(query.limit))
+  if (query.offset !== undefined) params.set('offset', String(query.offset))
+  const suffix = params.toString()
+  const data = await request<{
+    ok: true
+    logs?: unknown
+    total?: unknown
+    has_more?: unknown
+  }>(`/logs${suffix === '' ? '' : `?${suffix}`}`, { signal })
+  const logs = Array.isArray(data.logs)
+    ? data.logs
+        .map((item) => normalizeLogEntry(item))
+        .filter((item): item is LogEntry => item !== null)
+    : []
+  const total = Number(data.total)
+  return {
+    logs,
+    total: Number.isFinite(total) && total >= 0 ? total : logs.length,
+    has_more: data.has_more === true,
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

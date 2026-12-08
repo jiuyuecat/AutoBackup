@@ -811,8 +811,17 @@ code {
   word-break: break-word;
 }
 
+.log-line-dated {
+  grid-template-columns: 84px 66px 52px minmax(0, 1fr);
+}
+
+.log-date {
+  color: var(--muted);
+}
+
 .log-time {
   color: var(--muted);
+  white-space: nowrap;
 }
 
 .log-level {
@@ -843,6 +852,10 @@ code {
 
 .log-empty {
   margin-top: 6px;
+}
+
+.log-more-hint {
+  margin: 8px 0 0;
 }
 
 /* 向导 */
@@ -1714,6 +1727,10 @@ select.text-input {
 
   .log-line {
     grid-template-columns: 54px 44px minmax(0, 1fr);
+  }
+
+  .log-line-dated {
+    grid-template-columns: 72px 54px 44px minmax(0, 1fr);
   }
 
   .restore-summary {

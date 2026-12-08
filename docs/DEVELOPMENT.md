@@ -596,7 +596,7 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 
 - 某个 dblock 的存活块数为 0；
 - 总浪费空间比例 ≥ `threshold`（默认 25%），且至少 2 个 dblock 有浪费；
-- 小卷（压缩后 < `dblock_size/5`）总大小 > `dblock_size`，或数量 > 20。
+- 小卷（压缩后 < `dblock_size/5`）总大小 > `dblock_size`，或数量 > 20（v1 暂未实现，留待后续版本）。
 
 执行：
 
@@ -659,7 +659,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 - 正文：`[HH:MM:SS] [LEVEL] msg`，立即 flush。
 - 尾部：`# 关闭时间 2026-12-08 12:30:00`。
 - 级别：`TRACE/DEBUG/INFO/WARN/ERROR`，由 `log.level` 控制。
-- 内存环形缓冲 500 行，供 WebUI SSE 推送；历史日志从 `run_history` 读取。
+- 内存环形缓冲 500 行，供 WebUI SSE 推送；历史日志从 `logs/*.log` 读取（最近 10 个文件 / 2MB / 5000 行窗口，分页返回）。
 - 备份日志内容：
   - 全量：见第 8 节。
   - 增量：`[扫描]`、`[切块]`、`[去重]`、`[写卷]`、`[保留]`、`[压缩]`、`[恢复]`。
@@ -711,12 +711,12 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | POST | `/api/tasks/{id}/restore` | 启动恢复任务 |
 | GET | `/api/restore/{jobid}` | 恢复进度 |
 | POST | `/api/tasks/{id}/versions/{vid}/delete` | 删除版本（P4） |
-| GET | `/api/logs` | 历史日志（task/level/limit） |
+| GET | `/api/logs` | 历史日志（task/level/limit/offset，返回 date/total/has_more） |
 | GET | `/api/settings` | 全局设置 |
-| PUT | `/api/settings` | 更新设置 |
+| PUT | `/api/settings` | 更新设置（返回 restart_required） |
 | GET | `/api/config/export` | 导出任务为 YAML |
 | POST | `/api/config/import` | 从 YAML 导入任务（手动触发） |
-| POST | `/api/fs/list` | 目录浏览（Windows 盘符 / Linux 根目录，由 `fsutil` 提供） |
+| GET/POST | `/api/fs/list` | 目录浏览（Windows 盘符 / Linux 根目录，由 `fsutil` 提供） |
 
 `/api/state` 载荷：
 

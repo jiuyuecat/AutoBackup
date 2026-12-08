@@ -776,7 +776,6 @@ func TestTaskAPIsWithoutDependencies(t *testing.T) {
 		{http.MethodPost, "/api/tasks/run"},
 		{http.MethodPost, "/api/tasks/cancel"},
 		{http.MethodGet, "/api/tasks/alpha/runs"},
-		{http.MethodGet, "/api/logs"},
 	}
 	for _, tc := range cases {
 		rec := doJSONRequest(t, s, tc.method, tc.target, nil)
@@ -806,6 +805,11 @@ func TestTaskAPIsWithoutDependencies(t *testing.T) {
 	if rec := doRequest(s, http.MethodGet, "/api/state"); rec.Code != http.StatusOK {
 		t.Errorf("/api/state 状态码 = %d，期望 200", rec.Code)
 	}
+	// 历史日志只依赖 DataDir；未配置时返回空结果而不是 503。
+	rec := doJSONRequest(t, s, http.MethodGet, "/api/logs", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"logs":[]`) {
+		t.Errorf("无 DataDir 时 /api/logs = %d %s，期望 200 空日志", rec.Code, rec.Body.String())
+	}
 
 	// 只有 Store、没有 Sched：任务读写可用，运行/取消返回 503。
 	store, err := config.Open(filepath.Join(t.TempDir(), "backupd.db"))
@@ -814,7 +818,7 @@ func TestTaskAPIsWithoutDependencies(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	storeOnly := New(Options{Bus: state.New(10), Store: store})
-	rec := doJSONRequest(t, storeOnly, http.MethodPost, "/api/tasks",
+	rec = doJSONRequest(t, storeOnly, http.MethodPost, "/api/tasks",
 		sampleTask("no-sched", t.TempDir(), t.TempDir()))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("无调度器时创建任务状态码 = %d，响应 %s", rec.Code, rec.Body.String())

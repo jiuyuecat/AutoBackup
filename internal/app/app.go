@@ -152,6 +152,7 @@ func Run(ctx context.Context, opts Options) error {
 		Store:   store,
 		Sched:   sched,
 		Restore: restoreMgr,
+		DataDir: dataDir,
 	}).Handler()
 	runErr := serveHTTP(runCtx, logger, handler, addr)
 

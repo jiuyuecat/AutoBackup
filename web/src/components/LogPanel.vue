@@ -24,11 +24,15 @@ const visibleEntries = computed(() => {
   return props.entries
 })
 
+const hasDate = computed(() =>
+  visibleEntries.value.some((entry) => typeof entry.date === 'string' && entry.date !== ''),
+)
+
 const tailKey = computed(() => {
   const list = visibleEntries.value
   if (list.length === 0) return ''
   const last = list[list.length - 1]
-  return `${list.length}|${last.time}|${last.level}|${last.msg}`
+  return `${last.time}|${last.level}|${last.msg}`
 })
 
 function normalizeLevel(level: string | null | undefined): string {
@@ -57,6 +61,26 @@ watch(tailKey, () => {
 onMounted(() => {
   void nextTick(scrollToBottom)
 })
+
+interface ScrollAnchor {
+  scrollTop: number
+  scrollHeight: number
+}
+
+/** 记录当前滚动位置，供插入更早日志后恢复视口。 */
+function captureScroll(): ScrollAnchor | null {
+  const el = bodyRef.value
+  if (el === null) return null
+  return { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight }
+}
+
+function restoreScroll(anchor: ScrollAnchor | null): void {
+  const el = bodyRef.value
+  if (el === null || anchor === null) return
+  el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight)
+}
+
+defineExpose({ captureScroll, restoreScroll })
 </script>
 
 <template>
@@ -82,7 +106,8 @@ onMounted(() => {
       role="log"
       aria-live="off"
     >
-      <div v-for="(entry, index) in visibleEntries" :key="index" class="log-line">
+      <div v-for="(entry, index) in visibleEntries" :key="index" class="log-line" :class="{ 'log-line-dated': hasDate }">
+        <span v-if="hasDate" class="log-date">{{ entry.date ?? '' }}</span>
         <span class="log-time">{{ entry.time }}</span>
         <span class="log-level" :class="`lvl-${normalizeLevel(entry.level)}`">
           {{ String(entry.level || 'INFO').toUpperCase() }}

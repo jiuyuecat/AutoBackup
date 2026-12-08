@@ -19,7 +19,8 @@ const (
 	maxBodyBytes = 1 << 20
 	// 运行历史与日志查询的默认/最大条数。
 	defaultRunsLimit = 50
-	defaultLogsLimit = 100
+	defaultLogsLimit = 500
+	maxLogsLimit     = 1000
 	maxQueryLimit    = 500
 )
 
@@ -93,16 +94,20 @@ type runsBody struct {
 	Runs []runDTO `json:"runs"`
 }
 
-// logEntry 是 /api/logs 的单条记录，沿用 /api/state 的字段名。
+// logEntry 是 /api/logs 的单条记录，沿用 /api/state 的字段名；date 是
+// 日志文件名的日期（YYYY-MM-DD），实时日志没有该字段时不输出。
 type logEntry struct {
 	Time  string `json:"time"`
 	Level string `json:"level"`
 	Msg   string `json:"msg"`
+	Date  string `json:"date,omitempty"`
 }
 
 type logsBody struct {
-	OK   bool       `json:"ok"`
-	Logs []logEntry `json:"logs"`
+	OK      bool       `json:"ok"`
+	Logs    []logEntry `json:"logs"`
+	Total   int        `json:"total"`
+	HasMore bool       `json:"has_more"`
 }
 
 type batchRequest struct {

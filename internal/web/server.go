@@ -34,6 +34,9 @@ type Options struct {
 	Sched *scheduler.Scheduler
 	// Restore 提供版本浏览与恢复作业管理；为 nil 时恢复相关 API 返回 503。
 	Restore *restorejob.Manager
+	// DataDir 是 {data-dir}，历史日志从这里读取 logs/*.log；为空时回退
+	// Restore.DataDir()，两者都为空时 /api/logs 返回空结果。
+	DataDir string
 }
 
 // Server 持有状态总线、前端资源、版本信息与任务访问入口。
@@ -44,6 +47,7 @@ type Server struct {
 	store   *config.Store
 	sched   *scheduler.Scheduler
 	restore *restorejob.Manager
+	dataDir string
 }
 
 // New 构造 Server；不会启动监听。
@@ -63,6 +67,7 @@ func New(opts Options) *Server {
 		store:   opts.Store,
 		sched:   opts.Sched,
 		restore: opts.Restore,
+		dataDir: opts.DataDir,
 	}
 }
 
