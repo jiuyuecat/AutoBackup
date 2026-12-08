@@ -1,0 +1,234 @@
+package verify
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"autobackup/internal/backup/incr/core"
+	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/volume"
+	"autobackup/internal/config"
+)
+
+func TestRunValidVersion(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{})
+
+	report, err := Run(context.Background(), Options{
+		Task:      env.task,
+		IndexPath: env.indexPath,
+	})
+	if err != nil {
+		t.Fatalf("Run 返回错误: %v", err)
+	}
+	if len(report.Errors) != 0 {
+		t.Fatalf("合法版本不应有错误: %v", report.Errors)
+	}
+	if len(report.Warnings) != 0 {
+		t.Fatalf("合法版本不应有警告: %v", report.Warnings)
+	}
+	if report.FilesChecked != 6 {
+		t.Fatalf("FilesChecked = %d，期望 6", report.FilesChecked)
+	}
+	if report.VolumesChecked != 3 {
+		t.Fatalf("VolumesChecked = %d，期望 3", report.VolumesChecked)
+	}
+	if report.BlocksChecked != env.totalBlocks {
+		t.Fatalf("BlocksChecked = %d，期望 %d", report.BlocksChecked, env.totalBlocks)
+	}
+
+	// VersionID 指定版本与最新版本应得到相同结果。
+	report, err = Run(context.Background(), Options{
+		Task:      env.task,
+		IndexPath: env.indexPath,
+		VersionID: env.filesetID,
+	})
+	if err != nil {
+		t.Fatalf("指定 VersionID 后 Run 返回错误: %v", err)
+	}
+	if len(report.Errors) != 0 || len(report.Warnings) != 0 {
+		t.Fatalf("指定合法版本不应有问题: errors=%v warnings=%v",
+			report.Errors, report.Warnings)
+	}
+}
+
+func TestRunUsesIndexDir(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{})
+
+	report, err := Run(context.Background(), Options{
+		Task:     env.task,
+		IndexDir: filepath.Dir(env.indexPath),
+	})
+	if err != nil {
+		t.Fatalf("Run 返回错误: %v", err)
+	}
+	if len(report.Errors) != 0 || len(report.Warnings) != 0 {
+		t.Fatalf("IndexDir 解析不应产生问题: errors=%v warnings=%v",
+			report.Errors, report.Warnings)
+	}
+}
+
+func TestRunMissingDBlock(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{})
+	if err := os.Remove(env.dblock.Path); err != nil {
+		t.Fatalf("删除数据卷失败: %v", err)
+	}
+
+	report, err := Run(context.Background(), Options{Task: env.task, IndexPath: env.indexPath})
+	if err != nil {
+		t.Fatalf("Run 返回错误: %v", err)
+	}
+	if len(report.Errors) == 0 {
+		t.Fatal("数据卷缺失应产生错误")
+	}
+	if !verifyContains(report.Errors, "缺失") {
+		t.Fatalf("错误中没有缺失提示: %v", report.Errors)
+	}
+}
+
+func TestRunTamperedBlockContent(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{})
+	name := env.dataBlocks[0].Hash
+	entries := verifyReadZipEntries(t, env.dblock.Path)
+	data := entries[name]
+	data[0] ^= 0xFF
+	verifyTamperDBlockEntry(t, env.dblock.Path, name, data)
+
+	report, err := Run(context.Background(), Options{Task: env.task, IndexPath: env.indexPath})
+	if err != nil {
+		t.Fatalf("Run 返回错误: %v", err)
+	}
+	if !verifyContains(report.Errors, "内容哈希") {
+		t.Fatalf("篡改块内容应产生内容哈希错误: %v", report.Errors)
+	}
+}
+
+func TestRunBlockHashMismatch(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{})
+	oldName := env.dataBlocks[0].Hash
+	newName := core.HashBase64([]byte("renamed block"))
+	verifyRenameDBlockEntry(t, env.dblock.Path, oldName, newName)
+
+	report, err := Run(context.Background(), Options{Task: env.task, IndexPath: env.indexPath})
+	if err != nil {
+		t.Fatalf("Run 返回错误: %v", err)
+	}
+	if !verifyContains(report.Errors, "未记录的块条目") &&
+		!verifyContains(report.Errors, "缺少") {
+		t.Fatalf("替换块表哈希应产生条目/缺失错误: %v", report.Errors)
+	}
+}
+
+func TestRunTamperedDListCounts(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{})
+	verifyTamperDList(t, env.dlist.Path, func(info *volume.FileSetInfo) {
+		info.FileCount++
+		info.TotalSize += 10
+	})
+
+	report, err := Run(context.Background(), Options{Task: env.task, IndexPath: env.indexPath})
+	if err != nil {
+		t.Fatalf("Run 返回错误: %v", err)
+	}
+	if !verifyContains(report.Errors, "file_count") {
+		t.Fatalf("篡改 file_count 应产生错误: %v", report.Errors)
+	}
+	if !verifyContains(report.Errors, "total_size") {
+		t.Fatalf("篡改 total_size 应产生错误: %v", report.Errors)
+	}
+}
+
+func TestRunOrphanBlock(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{
+		extraBlocks: [][]byte{[]byte("orphan block not referenced by any blockset")},
+	})
+
+	report, err := Run(context.Background(), Options{Task: env.task, IndexPath: env.indexPath})
+	if err != nil {
+		t.Fatalf("Run 返回错误: %v", err)
+	}
+	if len(report.Errors) != 0 {
+		t.Fatalf("孤儿块不应产生错误: %v", report.Errors)
+	}
+	if !verifyContains(report.Warnings, "未引用") {
+		t.Fatalf("应报告孤儿块警告: %v", report.Warnings)
+	}
+	if report.BlocksChecked != env.totalBlocks {
+		t.Fatalf("BlocksChecked = %d，期望 %d（含孤儿块）",
+			report.BlocksChecked, env.totalBlocks)
+	}
+}
+
+func TestRunExtraVolumeFile(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{})
+	extraName := env.task.ID + "_b" + strings.Repeat("0", 32) + ".dblock.zip"
+	extraPath := filepath.Join(env.target, extraName)
+	data, err := os.ReadFile(env.dblock.Path)
+	if err != nil {
+		t.Fatalf("读取数据卷失败: %v", err)
+	}
+	if err := os.WriteFile(extraPath, data, 0o644); err != nil {
+		t.Fatalf("写入额外卷文件失败: %v", err)
+	}
+
+	report, err := Run(context.Background(), Options{Task: env.task, IndexPath: env.indexPath})
+	if err != nil {
+		t.Fatalf("Run 返回错误: %v", err)
+	}
+	if len(report.Errors) != 0 {
+		t.Fatalf("额外卷文件不应产生错误: %v", report.Errors)
+	}
+	if !verifyContains(report.Warnings, "未记录") {
+		t.Fatalf("应报告未记录的卷文件: %v", report.Warnings)
+	}
+	if _, err := os.Stat(extraPath); err != nil {
+		t.Fatalf("校验不应删除额外卷文件: %v", err)
+	}
+}
+
+func TestRunNoVersions(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatalf("创建目标目录失败: %v", err)
+	}
+	indexPath := filepath.Join(root, "index", verifyTestTaskID+".db")
+	db, err := index.Open(indexPath)
+	if err != nil {
+		t.Fatalf("创建索引库失败: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("关闭索引库失败: %v", err)
+	}
+
+	report, err := Run(context.Background(), Options{
+		Task:      config.Task{ID: verifyTestTaskID, TargetPath: target},
+		IndexPath: indexPath,
+	})
+	if err != nil {
+		t.Fatalf("没有版本时 Run 不应返回错误: %v", err)
+	}
+	if report.VolumesChecked != 0 || report.BlocksChecked != 0 || report.FilesChecked != 0 {
+		t.Fatalf("没有版本时计数应为 0: %+v", report)
+	}
+	if len(report.Errors) != 0 || len(report.Warnings) != 0 {
+		t.Fatalf("没有版本时不应有问题: %+v", report)
+	}
+}
+
+func TestRunCanceledContext(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	report, err := Run(ctx, Options{Task: env.task, IndexPath: env.indexPath})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消后应返回 context.Canceled，实际: %v", err)
+	}
+	if len(report.Errors) != 0 || len(report.Warnings) != 0 {
+		t.Fatalf("取消后不应继续收集问题: %+v", report)
+	}
+}
