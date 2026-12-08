@@ -91,8 +91,9 @@ internal/
       retention.go         版本删除
       compact.go           compact
       rebuild.go           从卷重建索引
-      reconcile.go         启动对账
-      restore.go           增量恢复
+      reconcile/           启动对账
+      verify/              卷与索引一致性校验
+      restore/             增量恢复
   logfile/                 文件日志、内存环形缓冲
   state/                   共享状态、SSE 广播
   web/                     HTTP 路由、API、embed

@@ -100,6 +100,7 @@
 | 2026-12-08 | P1-3 引入 Vue 3 + Vite | 符合 3.1 锁定技术栈；本机 npm 全局代理不可用 | 构建脚本清空 npm 代理，web/.npmrc 锁定 npmmirror；dist 已提交 |
 | 2026-12-08 | 增量模块拆为 core/index/volume/scan/chunk 子包 | 同一 Go 包内多文件并行开发会互相阻塞编译；子包边界清晰、可独立测试 | DEVELOPMENT 3.2 目录说明已更新；pipeline 留在 incr 包编排 |
 | 2026-12-08 | `remotevolume.state` 增加 `missing` | 第 12 节要求“DB 有记录、磁盘缺失 → state=missing”，原 CHECK 未包含 | DEVELOPMENT 第 6 节已更新；P2-1 schema 按 5 种状态实现 |
+| 2026-12-08 | P2-5/P2-6 与 P3-1/P3-2/P2-7 并行 | P2 卷/索引格式已提交稳定；恢复与校验只消费已定格式，独立子包无文件冲突 | 提前推进 P3 恢复与卷校验；P2 关键路径不拆 pipeline，避免强耦合返工 |
 
 ## 下一步
 
