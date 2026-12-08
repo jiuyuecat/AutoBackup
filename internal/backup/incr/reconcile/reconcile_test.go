@@ -1,0 +1,739 @@
+package reconcile
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/config"
+	"autobackup/internal/logfile"
+)
+
+// ------------------------------- helpers ---------------------------------
+
+func reconcileNewDB(t *testing.T) *index.DB {
+	t.Helper()
+	db, err := index.Open(filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatalf("打开测试索引库失败: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("关闭测试索引库失败: %v", err)
+		}
+	})
+	return db
+}
+
+func reconcileTask(id, target string) config.Task {
+	return config.Task{ID: id, Name: id, Type: "incremental", TargetPath: target}
+}
+
+func reconcileWriteFile(t *testing.T, dir, name string, data []byte) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("写入测试文件 %s 失败: %v", path, err)
+	}
+	return path
+}
+
+func reconcileInsertVolume(t *testing.T, db *index.DB, name, volumeType, state string, size int64) *index.RemoteVolume {
+	t.Helper()
+	v := &index.RemoteVolume{
+		Name:      name,
+		Type:      volumeType,
+		State:     state,
+		Size:      size,
+		Hash:      "hash-" + name,
+		CreatedAt: "2026-12-08T00:00:00Z",
+	}
+	if err := db.InsertVolume(context.Background(), v); err != nil {
+		t.Fatalf("插入测试卷 %q 失败: %v", name, err)
+	}
+	return v
+}
+
+func reconcileInsertBlock(t *testing.T, db *index.DB, hash string, size, volumeID int64) *index.Block {
+	t.Helper()
+	b := &index.Block{Hash: hash, Size: size, VolumeID: volumeID}
+	if err := db.InsertBlock(context.Background(), b); err != nil {
+		t.Fatalf("插入测试块 %q 失败: %v", hash, err)
+	}
+	return b
+}
+
+func reconcileBlockVolumeName(taskID, hex32 string) string {
+	return taskID + "_b" + hex32 + ".dblock.zip"
+}
+
+func reconcileIndexVolumeName(taskID, hex32 string) string {
+	return taskID + "_i" + hex32 + ".dindex.zip"
+}
+
+func reconcileListVolumeName(taskID string) string {
+	return taskID + "_20261208_030000.dlist.zip"
+}
+
+func reconcileContains(list []string, want string) bool {
+	for _, item := range list {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
+
+func reconcileWarningContains(warnings []string, substr string) bool {
+	for _, warning := range warnings {
+		if strings.Contains(warning, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func reconcileVolumeState(t *testing.T, db *index.DB, name string) string {
+	t.Helper()
+	v, err := db.GetVolumeByName(context.Background(), name)
+	if err != nil {
+		t.Fatalf("读取测试卷 %q 失败: %v", name, err)
+	}
+	return v.State
+}
+
+// ------------------------------- tests -----------------------------------
+
+func TestRunKeepsConsistentVolume(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("a", 32))
+	path := reconcileWriteFile(t, target, name, []byte("consistent-volume"))
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("读取测试卷大小失败: %v", err)
+	}
+	reconcileInsertVolume(t, db, name, typeBlocks, stateUploaded, info.Size())
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if len(report.Missing) != 0 {
+		t.Errorf("Missing = %v，期望为空", report.Missing)
+	}
+	if len(report.Extra) != 0 {
+		t.Errorf("Extra = %v，期望为空", report.Extra)
+	}
+	if len(report.Warnings) != 0 {
+		t.Errorf("Warnings = %v，期望为空", report.Warnings)
+	}
+	if report.TemporaryRemoved != 0 {
+		t.Errorf("TemporaryRemoved = %d，期望 0", report.TemporaryRemoved)
+	}
+	if report.OrphanBlocks != 0 {
+		t.Errorf("OrphanBlocks = %d，期望 0", report.OrphanBlocks)
+	}
+	if state := reconcileVolumeState(t, db, name); state != stateUploaded {
+		t.Errorf("卷状态 = %q，期望 %q", state, stateUploaded)
+	}
+}
+
+func TestRunMarksMissingVolume(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("b", 32))
+	reconcileInsertVolume(t, db, name, typeBlocks, stateUploaded, 100)
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if !reconcileContains(report.Missing, name) {
+		t.Errorf("Missing = %v，期望包含 %q", report.Missing, name)
+	}
+	if len(report.Extra) != 0 {
+		t.Errorf("Extra = %v，期望为空", report.Extra)
+	}
+	if state := reconcileVolumeState(t, db, name); state != stateMissing {
+		t.Errorf("卷状态 = %q，期望 %q", state, stateMissing)
+	}
+
+	// 第二次运行：卷仍缺失，状态稳定，不应重复产生 warning。
+	report2, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("第二次对账失败: %v", err)
+	}
+	if !reconcileContains(report2.Missing, name) {
+		t.Errorf("第二次 Missing = %v，期望包含 %q", report2.Missing, name)
+	}
+	if len(report2.Warnings) != 0 {
+		t.Errorf("第二次 Warnings = %v，已 missing 的卷不应重复记 warning", report2.Warnings)
+	}
+	if state := reconcileVolumeState(t, db, name); state != stateMissing {
+		t.Errorf("第二次卷状态 = %q，期望 %q", state, stateMissing)
+	}
+}
+
+func TestRunReportsExtraVolumeAndKeepsFile(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	name := reconcileListVolumeName(task.ID)
+	path := reconcileWriteFile(t, target, name, []byte("interrupted-run"))
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if !reconcileContains(report.Extra, name) {
+		t.Errorf("Extra = %v，期望包含 %q", report.Extra, name)
+	}
+	if len(report.Missing) != 0 {
+		t.Errorf("Missing = %v，期望为空", report.Missing)
+	}
+	if !reconcileWarningContains(report.Warnings, name) {
+		t.Errorf("Warnings = %v，期望包含多余卷 %q 的说明", report.Warnings, name)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("多余卷文件不应被删除: %v", err)
+	}
+
+	// 再次运行结果稳定，文件仍然保留。
+	report2, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("第二次对账失败: %v", err)
+	}
+	if !reconcileContains(report2.Extra, name) {
+		t.Errorf("第二次 Extra = %v，期望包含 %q", report2.Extra, name)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("第二次对账后多余卷文件不应被删除: %v", err)
+	}
+}
+
+func TestRunCleansOnlyStrictVolumeNames(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	invalid := []string{
+		"task01_b" + strings.Repeat("A", 32) + ".dblock.zip",  // 大写 hex
+		"task01_b" + strings.Repeat("a", 31) + ".dblock.zip",  // 长度不足
+		"task01_2026120_030000.dlist.zip",                     // 日期位数不足
+		"task01_20261208_03000.dlist.zip",                     // 秒位数不足
+		"task010_b" + strings.Repeat("a", 32) + ".dblock.zip", // 其他任务
+		"notes.txt",
+	}
+	for _, name := range invalid {
+		reconcileWriteFile(t, target, name, []byte("ignored"))
+	}
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if len(report.Extra) != 0 {
+		t.Errorf("Extra = %v，不符合命名规则的文件不应计入", report.Extra)
+	}
+	if len(report.Warnings) != 0 {
+		t.Errorf("Warnings = %v，期望为空", report.Warnings)
+	}
+}
+
+func TestRunRemovesTemporaryVolumeBlocksAndFile(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+	ctx := context.Background()
+
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("c", 32))
+	path := reconcileWriteFile(t, target, name, []byte("partial-volume"))
+	vol := reconcileInsertVolume(t, db, name, typeBlocks, stateTemporary, int64(len("partial-volume")))
+	block := reconcileInsertBlock(t, db, "temporary-block", 8, vol.ID)
+
+	report, err := Run(ctx, Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if report.TemporaryRemoved != 1 {
+		t.Errorf("TemporaryRemoved = %d，期望 1", report.TemporaryRemoved)
+	}
+	if report.OrphanBlocks != 0 {
+		t.Errorf("OrphanBlocks = %d，期望 0", report.OrphanBlocks)
+	}
+	if len(report.Missing) != 0 || len(report.Extra) != 0 {
+		t.Errorf("Missing = %v, Extra = %v，期望均为空", report.Missing, report.Extra)
+	}
+	if _, err := db.GetVolumeByName(ctx, name); !errors.Is(err, index.ErrNotFound) {
+		t.Errorf("temporary 卷记录仍存在，错误 = %v", err)
+	}
+	if _, err := db.GetBlock(ctx, block.ID); !errors.Is(err, index.ErrNotFound) {
+		t.Errorf("temporary 卷的块记录仍存在，错误 = %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("temporary 卷文件仍存在，stat 错误 = %v", err)
+	}
+
+	// 幂等：第二次运行没有可清理的 temporary 卷。
+	report2, err := Run(ctx, Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("第二次对账失败: %v", err)
+	}
+	if report2.TemporaryRemoved != 0 {
+		t.Errorf("第二次 TemporaryRemoved = %d，期望 0", report2.TemporaryRemoved)
+	}
+}
+
+func TestRunKeepsTemporaryVolumeWithReferencedBlock(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+	ctx := context.Background()
+
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("0", 32))
+	path := reconcileWriteFile(t, target, name, []byte("referenced-block-volume"))
+	vol := reconcileInsertVolume(t, db, name, typeBlocks, stateTemporary, int64(len("referenced-block-volume")))
+	block := reconcileInsertBlock(t, db, "referenced-temp-block", 8, vol.ID)
+
+	bs := &index.BlockSet{Length: 8, FullHash: "full-referenced-temp"}
+	if err := db.InsertBlockSet(ctx, bs); err != nil {
+		t.Fatalf("插入 blockset 失败: %v", err)
+	}
+	if err := db.InsertBlockSetEntry(ctx, bs.ID, 0, block.ID); err != nil {
+		t.Fatalf("插入 blocksetentry 失败: %v", err)
+	}
+
+	report, err := Run(ctx, Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if report.TemporaryRemoved != 0 {
+		t.Errorf("TemporaryRemoved = %d，块被 blocksetentry 引用时应为 0", report.TemporaryRemoved)
+	}
+	if !reconcileWarningContains(report.Warnings, "仍被版本引用") {
+		t.Errorf("Warnings = %v，期望包含块被版本引用的说明", report.Warnings)
+	}
+	if state := reconcileVolumeState(t, db, name); state != stateTemporary {
+		t.Errorf("卷状态 = %q，期望 %q", state, stateTemporary)
+	}
+	if _, err := db.GetBlock(ctx, block.ID); err != nil {
+		t.Errorf("被引用的块不应删除: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("记录保留时卷文件也应保留: %v", err)
+	}
+}
+
+func TestRunRemovesTemporaryVolumeWithIndexLink(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+	ctx := context.Background()
+
+	tempName := reconcileBlockVolumeName(task.ID, strings.Repeat("d", 32))
+	tempPath := reconcileWriteFile(t, target, tempName, []byte("referenced-temp"))
+	tempVol := reconcileInsertVolume(t, db, tempName, typeBlocks, stateTemporary, int64(len("referenced-temp")))
+
+	indexName := reconcileIndexVolumeName(task.ID, strings.Repeat("e", 32))
+	indexPath := reconcileWriteFile(t, target, indexName, []byte("index-volume"))
+	indexInfo, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatalf("读取索引卷大小失败: %v", err)
+	}
+	indexVol := reconcileInsertVolume(t, db, indexName, typeIndex, stateUploaded, indexInfo.Size())
+
+	if err := db.InsertIndexBlockLink(ctx, indexVol.ID, tempVol.ID); err != nil {
+		t.Fatalf("写入 indexblocklink 失败: %v", err)
+	}
+
+	report, err := Run(ctx, Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if report.TemporaryRemoved != 1 {
+		t.Errorf("TemporaryRemoved = %d，temporary 卷及其 link 应被清理", report.TemporaryRemoved)
+	}
+	if _, err := db.GetVolumeByName(ctx, tempName); !errors.Is(err, index.ErrNotFound) {
+		t.Errorf("temporary 卷记录应删除，实际 err=%v", err)
+	}
+	if _, err := os.Stat(tempPath); !os.IsNotExist(err) {
+		t.Errorf("temporary 卷文件应删除，实际 err=%v", err)
+	}
+	links, err := db.ListIndexBlockLinks(ctx, indexVol.ID)
+	if err != nil {
+		t.Fatalf("读取剩余关联失败: %v", err)
+	}
+	if len(links) != 0 {
+		t.Errorf("关联应随 temporary 卷删除，实际 %+v", links)
+	}
+	if _, err := db.GetVolumeByName(ctx, indexName); err != nil {
+		t.Errorf("已上传的索引卷不应删除: %v", err)
+	}
+}
+
+func TestRunRemovesTemporaryIndexVolumeWithLink(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+	ctx := context.Background()
+
+	tempName := reconcileIndexVolumeName(task.ID, strings.Repeat("f", 32))
+	tempPath := reconcileWriteFile(t, target, tempName, []byte("temp-index"))
+	tempVol := reconcileInsertVolume(t, db, tempName, typeIndex, stateTemporary, int64(len("temp-index")))
+
+	blockName := reconcileBlockVolumeName(task.ID, strings.Repeat("1", 32))
+	blockPath := reconcileWriteFile(t, target, blockName, []byte("block-volume"))
+	blockInfo, err := os.Stat(blockPath)
+	if err != nil {
+		t.Fatalf("读取块卷大小失败: %v", err)
+	}
+	blockVol := reconcileInsertVolume(t, db, blockName, typeBlocks, stateUploaded, blockInfo.Size())
+
+	if err := db.InsertIndexBlockLink(ctx, tempVol.ID, blockVol.ID); err != nil {
+		t.Fatalf("写入 indexblocklink 失败: %v", err)
+	}
+
+	report, err := Run(ctx, Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if report.TemporaryRemoved != 1 {
+		t.Errorf("TemporaryRemoved = %d，temporary 索引卷及其 link 应被清理", report.TemporaryRemoved)
+	}
+	if _, err := db.GetVolumeByName(ctx, tempName); !errors.Is(err, index.ErrNotFound) {
+		t.Errorf("temporary 索引卷记录应删除，实际 err=%v", err)
+	}
+	if _, err := os.Stat(tempPath); !os.IsNotExist(err) {
+		t.Errorf("temporary 索引卷文件应删除，实际 err=%v", err)
+	}
+	links, err := db.ListIndexBlockLinks(ctx, tempVol.ID)
+	if err != nil {
+		t.Fatalf("读取剩余关联失败: %v", err)
+	}
+	if len(links) != 0 {
+		t.Errorf("关联应随 temporary 卷删除，实际 %+v", links)
+	}
+	if _, err := db.GetVolumeByName(ctx, blockName); err != nil {
+		t.Errorf("已上传的块卷不应删除: %v", err)
+	}
+}
+
+func TestRunCleansOnlyOwnTemporaryFiles(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	tmpDir := filepath.Join(target, ".tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		t.Fatalf("创建 .tmp 目录失败: %v", err)
+	}
+	ownPath := reconcileWriteFile(t, tmpDir, "task01_dblock.tmp-123", []byte("own"))
+	otherPath := reconcileWriteFile(t, tmpDir, "other_dblock.tmp-123", []byte("other"))
+	noTmpPath := reconcileWriteFile(t, tmpDir, "task01_keep.txt", []byte("keep"))
+	prefixTrapPath := reconcileWriteFile(t, tmpDir, "task010_dblock.tmp-1", []byte("trap"))
+	subDir := filepath.Join(tmpDir, "task01_sub.tmp-1")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatalf("创建子目录失败: %v", err)
+	}
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if len(report.Warnings) != 0 {
+		t.Errorf("Warnings = %v，期望为空", report.Warnings)
+	}
+	if _, err := os.Stat(ownPath); !os.IsNotExist(err) {
+		t.Errorf("本任务残留临时文件应被删除，stat 错误 = %v", err)
+	}
+	for _, path := range []string{otherPath, noTmpPath, prefixTrapPath} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("不应删除文件 %s: %v", path, err)
+		}
+	}
+	if info, err := os.Stat(subDir); err != nil || !info.IsDir() {
+		t.Errorf("不应删除目录 %s: %v", subDir, err)
+	}
+}
+
+func TestRunCleansOnlyUnreferencedBlocks(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+	ctx := context.Background()
+
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("2", 32))
+	path := reconcileWriteFile(t, target, name, []byte("block-volume"))
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("读取块卷大小失败: %v", err)
+	}
+	vol := reconcileInsertVolume(t, db, name, typeBlocks, stateUploaded, info.Size())
+
+	orphan := reconcileInsertBlock(t, db, "orphan-hash", 5, vol.ID)
+	referenced := reconcileInsertBlock(t, db, "referenced-hash", 5, vol.ID)
+	listBlock := reconcileInsertBlock(t, db, "blocklist-hash", 5, vol.ID)
+
+	referencedSet := &index.BlockSet{Length: 5, FullHash: "full-referenced"}
+	if err := db.InsertBlockSet(ctx, referencedSet); err != nil {
+		t.Fatalf("插入 blockset 失败: %v", err)
+	}
+	if err := db.InsertBlockSetEntry(ctx, referencedSet.ID, 0, referenced.ID); err != nil {
+		t.Fatalf("插入 blocksetentry 失败: %v", err)
+	}
+
+	listSet := &index.BlockSet{Length: 5, FullHash: "full-blocklist"}
+	if err := db.InsertBlockSet(ctx, listSet); err != nil {
+		t.Fatalf("插入 blocklist 的 blockset 失败: %v", err)
+	}
+	if err := db.InsertBlockListHash(ctx, listSet.ID, 0, listBlock.Hash); err != nil {
+		t.Fatalf("插入 blocklisthash 失败: %v", err)
+	}
+
+	report, err := Run(ctx, Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if report.OrphanBlocks != 1 {
+		t.Errorf("OrphanBlocks = %d，期望 1", report.OrphanBlocks)
+	}
+	if _, err := db.GetBlock(ctx, orphan.ID); !errors.Is(err, index.ErrNotFound) {
+		t.Errorf("孤立块仍存在，错误 = %v", err)
+	}
+	for _, b := range []*index.Block{referenced, listBlock} {
+		if _, err := db.GetBlock(ctx, b.ID); err != nil {
+			t.Errorf("被引用的块 %q 不应删除: %v", b.Hash, err)
+		}
+	}
+
+	// deletedblock 已有记录：再次插入同一 (hash,size,volume_id) 应冲突。
+	err = db.InsertDeletedBlock(ctx, &index.DeletedBlock{
+		Hash: orphan.Hash, Size: orphan.Size, VolumeID: orphan.VolumeID,
+	})
+	if err == nil {
+		t.Fatal("孤立块应已写入 deletedblock，重复插入应返回唯一约束错误")
+	}
+	if !isUniqueConstraint(err) {
+		t.Errorf("重复插入 deletedblock 的错误 = %v，期望唯一约束冲突", err)
+	}
+
+	// 幂等：第二次运行不再有孤立块。
+	report2, err := Run(ctx, Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("第二次对账失败: %v", err)
+	}
+	if report2.OrphanBlocks != 0 {
+		t.Errorf("第二次 OrphanBlocks = %d，期望 0", report2.OrphanBlocks)
+	}
+}
+
+func TestRunIsIdempotentAcrossAllSteps(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+	ctx := context.Background()
+
+	normalName := reconcileBlockVolumeName(task.ID, strings.Repeat("3", 32))
+	normalPath := reconcileWriteFile(t, target, normalName, []byte("normal"))
+	normalInfo, err := os.Stat(normalPath)
+	if err != nil {
+		t.Fatalf("读取正常卷大小失败: %v", err)
+	}
+	normalVol := reconcileInsertVolume(t, db, normalName, typeBlocks, stateUploaded, normalInfo.Size())
+	reconcileInsertBlock(t, db, "orphan-on-normal", 3, normalVol.ID)
+
+	missingName := reconcileIndexVolumeName(task.ID, strings.Repeat("4", 32))
+	reconcileInsertVolume(t, db, missingName, typeIndex, stateUploaded, 0)
+
+	extraName := reconcileListVolumeName(task.ID)
+	extraPath := reconcileWriteFile(t, target, extraName, []byte("extra"))
+
+	tempName := reconcileBlockVolumeName(task.ID, strings.Repeat("5", 32))
+	reconcileWriteFile(t, target, tempName, []byte("temp"))
+	tempVol := reconcileInsertVolume(t, db, tempName, typeBlocks, stateTemporary, int64(len("temp")))
+	reconcileInsertBlock(t, db, "temp-block", 4, tempVol.ID)
+
+	report, err := Run(ctx, Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("第一次对账失败: %v", err)
+	}
+	if report.TemporaryRemoved != 1 {
+		t.Errorf("第一次 TemporaryRemoved = %d，期望 1", report.TemporaryRemoved)
+	}
+	if report.OrphanBlocks != 1 {
+		t.Errorf("第一次 OrphanBlocks = %d，期望 1", report.OrphanBlocks)
+	}
+	if !reconcileContains(report.Missing, missingName) {
+		t.Errorf("第一次 Missing = %v，期望包含 %q", report.Missing, missingName)
+	}
+	if !reconcileContains(report.Extra, extraName) {
+		t.Errorf("第一次 Extra = %v，期望包含 %q", report.Extra, extraName)
+	}
+
+	report2, err := Run(ctx, Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("第二次对账失败: %v", err)
+	}
+	if report2.TemporaryRemoved != 0 {
+		t.Errorf("第二次 TemporaryRemoved = %d，期望 0", report2.TemporaryRemoved)
+	}
+	if report2.OrphanBlocks != 0 {
+		t.Errorf("第二次 OrphanBlocks = %d，期望 0", report2.OrphanBlocks)
+	}
+	if !reconcileContains(report2.Missing, missingName) {
+		t.Errorf("第二次 Missing = %v，期望仍包含 %q", report2.Missing, missingName)
+	}
+	if !reconcileContains(report2.Extra, extraName) {
+		t.Errorf("第二次 Extra = %v，期望仍包含 %q", report2.Extra, extraName)
+	}
+	if reconcileContains(report2.Missing, normalName) {
+		t.Errorf("正常卷 %q 不应进入 Missing", normalName)
+	}
+	if _, err := os.Stat(extraPath); err != nil {
+		t.Errorf("多余卷文件应保留: %v", err)
+	}
+	if state := reconcileVolumeState(t, db, missingName); state != stateMissing {
+		t.Errorf("缺失卷状态 = %q，期望 %q", state, stateMissing)
+	}
+}
+
+func TestRunWarnsOnVolumeSizeMismatch(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("6", 32))
+	reconcileWriteFile(t, target, name, []byte("abc"))
+	reconcileInsertVolume(t, db, name, typeBlocks, stateUploaded, 9999)
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if len(report.Missing) != 0 || len(report.Extra) != 0 {
+		t.Errorf("Missing = %v, Extra = %v，期望均为空", report.Missing, report.Extra)
+	}
+	if !reconcileWarningContains(report.Warnings, "大小不一致") {
+		t.Errorf("Warnings = %v，期望包含大小不一致说明", report.Warnings)
+	}
+	if state := reconcileVolumeState(t, db, name); state != stateUploaded {
+		t.Errorf("大小不一致不应改变状态，实际 = %q", state)
+	}
+}
+
+func TestRunSkipsMissingTargetWithoutMarkingVolumes(t *testing.T) {
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", filepath.Join(t.TempDir(), "not-exist"))
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("7", 32))
+	reconcileInsertVolume(t, db, name, typeBlocks, stateUploaded, 0)
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("目标目录不存在时不应报错: %v", err)
+	}
+	if len(report.Missing) != 0 {
+		t.Errorf("Missing = %v，目标目录不可用时不应标记缺失", report.Missing)
+	}
+	if !reconcileWarningContains(report.Warnings, "不存在") {
+		t.Errorf("Warnings = %v，期望包含目标目录不存在说明", report.Warnings)
+	}
+	if state := reconcileVolumeState(t, db, name); state != stateUploaded {
+		t.Errorf("卷状态 = %q，期望保持 %q", state, stateUploaded)
+	}
+}
+
+func TestRunHonorsCanceledContext(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	report, err := Run(ctx, Options{Task: task, DB: db})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("错误 = %v，期望 context.Canceled", err)
+	}
+	if report.TemporaryRemoved != 0 || report.OrphanBlocks != 0 ||
+		len(report.Missing) != 0 || len(report.Extra) != 0 || len(report.Warnings) != 0 {
+		t.Errorf("取消时 Report 应为空，实际 = %+v", report)
+	}
+}
+
+func TestRunRejectsInvalidOptions(t *testing.T) {
+	if _, err := Run(context.Background(), Options{}); err == nil {
+		t.Fatal("空 Options 应返回错误")
+	}
+	db := reconcileNewDB(t)
+	if _, err := Run(context.Background(), Options{DB: db}); err == nil {
+		t.Fatal("空任务 ID 应返回错误")
+	}
+	if _, err := Run(context.Background(), Options{Task: reconcileTask("task01", t.TempDir())}); err == nil {
+		t.Fatal("nil 索引库应返回错误")
+	}
+}
+
+func TestRunLogsMissingAsErrorAndExtraAsWarn(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	missingName := reconcileBlockVolumeName(task.ID, strings.Repeat("8", 32))
+	reconcileInsertVolume(t, db, missingName, typeBlocks, stateUploaded, 0)
+	extraName := reconcileIndexVolumeName(task.ID, strings.Repeat("9", 32))
+	reconcileWriteFile(t, target, extraName, []byte("extra"))
+
+	logDir := t.TempDir()
+	logger, err := logfile.Open(logfile.Options{Dir: logDir, Level: "info"})
+	if err != nil {
+		t.Fatalf("打开测试日志失败: %v", err)
+	}
+	defer func() { _ = logger.Close() }()
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db, Log: logger})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if len(report.Missing) != 1 || len(report.Extra) != 1 {
+		t.Fatalf("Report = %+v，期望 1 个 Missing 与 1 个 Extra", report)
+	}
+
+	if err := logger.Close(); err != nil {
+		t.Fatalf("关闭测试日志失败: %v", err)
+	}
+
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		t.Fatalf("读取日志目录失败: %v", err)
+	}
+	var logPath string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".log") {
+			logPath = filepath.Join(logDir, entry.Name())
+			break
+		}
+	}
+	if logPath == "" {
+		t.Fatal("未找到日志文件")
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("读取日志文件失败: %v", err)
+	}
+	text := string(data)
+	for _, want := range []string{"[task01]", "ERROR", "WARN", missingName, extraName} {
+		if !strings.Contains(text, want) {
+			t.Errorf("日志缺少 %q:\n%s", want, text)
+		}
+	}
+}
