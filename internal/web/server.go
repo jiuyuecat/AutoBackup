@@ -1,7 +1,9 @@
-// Package web 提供 WebUI 的 HTTP 服务：状态快照、SSE 事件流与静态前端资源。
+// Package web 提供 WebUI 的 HTTP 服务：状态快照、SSE 事件流、任务与运行历史
+// API 以及静态前端资源。
 //
-// 该包只依赖 internal/state 与内嵌的前端产物，不装配应用生命周期；由
-// internal/app 在启动 HTTP 监听时把 Handler 挂到 net/http.Server 上。
+// 该包只依赖 internal/config、internal/scheduler、internal/state 与内嵌的前端
+// 产物，不装配应用生命周期；由 internal/app 在启动 HTTP 监听时把 Handler 挂到
+// net/http.Server 上。
 package web
 
 import (
@@ -11,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 
+	"autobackup/internal/config"
+	"autobackup/internal/scheduler"
 	"autobackup/internal/state"
 	webassets "autobackup/web"
 )
@@ -23,13 +27,19 @@ type Options struct {
 	Assets fs.FS
 	// Version 由 /api/version 返回，可为空。
 	Version string
+	// Store 提供任务、任务状态与运行历史；为 nil 时任务相关 API 返回 503。
+	Store *config.Store
+	// Sched 提供任务运行状态、手动入队与取消；为 nil 时运行/取消 API 返回 503。
+	Sched *scheduler.Scheduler
 }
 
-// Server 持有状态总线、前端资源与版本信息。
+// Server 持有状态总线、前端资源、版本信息与任务访问入口。
 type Server struct {
 	bus     *state.Bus
 	assets  fs.FS
 	version string
+	store   *config.Store
+	sched   *scheduler.Scheduler
 }
 
 // New 构造 Server；不会启动监听。
@@ -42,7 +52,13 @@ func New(opts Options) *Server {
 	if assets == nil {
 		assets = webassets.Dist()
 	}
-	return &Server{bus: bus, assets: assets, version: opts.Version}
+	return &Server{
+		bus:     bus,
+		assets:  assets,
+		version: opts.Version,
+		store:   opts.Store,
+		sched:   opts.Sched,
+	}
 }
 
 // Handler 返回可直接挂到 http.Server 的路由处理器。
@@ -58,6 +74,12 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleEvents(w, r)
 	case r.URL.Path == "/api/version":
 		s.handleVersion(w, r)
+	case r.URL.Path == "/api/tasks":
+		s.handleTasks(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/tasks/"):
+		s.handleTaskPath(w, r)
+	case r.URL.Path == "/api/logs":
+		s.handleLogs(w, r)
 	case r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/"):
 		writeError(w, r, http.StatusNotFound, "not found")
 	default:
