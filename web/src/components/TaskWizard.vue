@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ApiError, createTask, getTask, updateTask } from '../api/client'
 import type { TaskDTO } from '../api/types'
@@ -98,6 +98,18 @@ function goStep(index: number): void {
   errors.value = {}
   errorText.value = ''
 }
+
+// 用户修改表单后清除旧校验提示，避免已经填好的字段仍显示上一次的错误。
+watch(
+  form,
+  () => {
+    if (loading.value) return
+    if (Object.keys(errors.value).length === 0 && errorText.value === '') return
+    errors.value = {}
+    errorText.value = ''
+  },
+  { deep: true },
+)
 
 function cancel(): void {
   if (saving.value) return
