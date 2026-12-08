@@ -41,9 +41,9 @@
 
 ## P2 增量引擎核心
 
-- [ ] P2-1 索引库 schema 与 DAO（第 6 节全部表）
+- [x] P2-1 索引库 schema 与 DAO（第 6 节全部表）
 - [ ] P2-2 dblock/dindex/dlist 读写、manifest、卷命名
-- [ ] P2-3 扫描/过滤/深度/变化检测/平台元数据/meta_hash
+- [x] P2-3 扫描/过滤/深度/变化检测/平台元数据/meta_hash
 - [ ] P2-4 切块、SHA256、blocklist、文件级/块级去重
 - [ ] P2-5 增量编排：预检→扫描→处理→封卷→dlist→提交
 - [ ] P2-6 取消/失败清理、启动对账
