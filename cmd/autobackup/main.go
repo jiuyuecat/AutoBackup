@@ -8,8 +8,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"autobackup/internal/app"
+	"autobackup/internal/service"
 	"autobackup/internal/version"
 )
 
@@ -73,8 +75,14 @@ func run() error {
 	}
 	dataDir = abs
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
+	opts := app.Options{DataDir: dataDir, Listen: listen}
+	runApp := func(ctx context.Context) error { return app.Run(ctx, opts) }
 
-	return app.Run(ctx, app.Options{DataDir: dataDir, Listen: listen})
+	// Windows 服务由 SCM 管理生命周期；普通进程监听 Ctrl+C 与 SIGTERM。
+	if service.IsWindowsService() {
+		return service.Run("AutoBackup", runApp)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runApp(ctx)
 }

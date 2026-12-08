@@ -1,0 +1,18 @@
+[Unit]
+Description=AutoBackup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/autobackup --data-dir=/var/lib/autobackup
+WorkingDirectory=/var/lib/autobackup
+User=autobackup
+Group=autobackup
+Restart=on-failure
+RestartSec=5
+# main 已捕获 SIGTERM 与 SIGINT，systemd 默认发送 SIGTERM 即可优雅退出。
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

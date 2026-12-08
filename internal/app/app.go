@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -79,6 +80,14 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("初始化日志失败: %w", err)
 	}
 	defer func() { _ = logger.Close() }()
+	// 主 goroutine 的崩溃写入日志后再退出；logger.Close 会在 panic 展开时
+	// 继续执行，保证日志尾部完整。
+	defer func() {
+		if rec := recover(); rec != nil {
+			logger.Error("应用崩溃: %v\n%s", rec, debug.Stack())
+			panic(rec)
+		}
+	}()
 
 	mode := normalizeMode(settings["mode"])
 	maxParallel := parsePositiveInt(settings["parallel.max"], 4)
