@@ -75,11 +75,12 @@ func run() error {
 	}
 	dataDir = abs
 
-	opts := app.Options{DataDir: dataDir, Listen: listen}
+	isService := service.IsWindowsService()
+	opts := app.Options{DataDir: dataDir, Listen: listen, Console: !isService}
 	runApp := func(ctx context.Context) error { return app.Run(ctx, opts) }
 
 	// Windows 服务由 SCM 管理生命周期；普通进程监听 Ctrl+C 与 SIGTERM。
-	if service.IsWindowsService() {
+	if isService {
 		return service.Run("AutoBackup", runApp)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

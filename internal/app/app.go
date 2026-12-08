@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -32,6 +33,9 @@ type Options struct {
 	DataDir string
 	// Listen 非空时覆盖数据库中的 web.host/web.port。
 	Listen string
+	// Console 为 true 时把日志同时输出到标准输出，并在启动后按设置自动打开浏览器。
+	// Windows 服务模式必须为 false，避免写无效控制台。
+	Console bool
 }
 
 // Run 启动应用并阻塞到 ctx 取消或发生致命错误。
@@ -71,10 +75,15 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	bus := state.New(0)
 
+	var console io.Writer
+	if opts.Console {
+		console = os.Stdout
+	}
 	logger, err := logfile.Open(logfile.Options{
-		Dir:   filepath.Join(dataDir, "logs"),
-		Level: settings["log.level"],
-		Sink:  bus,
+		Dir:     filepath.Join(dataDir, "logs"),
+		Level:   settings["log.level"],
+		Sink:    bus,
+		Console: console,
 	})
 	if err != nil {
 		return fmt.Errorf("初始化日志失败: %w", err)
@@ -93,6 +102,9 @@ func Run(ctx context.Context, opts Options) error {
 	maxParallel := parsePositiveInt(settings["parallel.max"], 4)
 
 	logger.Info("AutoBackup %s 启动 | 数据目录 %s | 模式 %s", version.Version, dataDir, mode)
+	if opts.Console {
+		logger.Info("控制台日志已启用；按 Ctrl+C 停止服务")
+	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -175,7 +187,11 @@ func serveHTTP(ctx context.Context, logger *logfile.Logger, handler http.Handler
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
 
-	logger.Info("WebUI http://%s/", displayAddr(addr))
+	logger.Info("WebUI 已启动，请用浏览器访问: http://%s/", displayAddr(addr))
+	if host, port, splitErr := net.SplitHostPort(addr); splitErr == nil &&
+		(host == "" || host == "0.0.0.0" || host == "::") {
+		logger.Info("WebUI 监听所有网卡，局域网可用 http://<本机IP>:%s/ 访问", port)
+	}
 
 	select {
 	case <-ctx.Done():

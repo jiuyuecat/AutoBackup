@@ -8,7 +8,7 @@
 - 发布：tag `phase-0` ~ `phase-6`；最终门禁、21 个包 Linux/WSL 测试、双端构建与浏览器验收通过
 - 已验收：Windows 服务真实安装/启动/停止/卸载（UAC 提权，临时服务已卸载）；systemd 用户级 transient 启停与 SIGTERM 优雅退出
 - 待复验：正式 Linux 发行版的 systemd 部署
-- 最近更新：2026-12-08（WebUI 按 Duplicati 风格重构：左侧主菜单、任务展开操作、设置分类导航、About 页）
+- 最近更新：2026-12-08（控制台输出启动日志与 WebUI 地址；移除自动打开浏览器与界面副标题）
 
 ## 阶段总览
 
@@ -125,6 +125,7 @@
 | 2026-12-08 | 最终验收完成 | `gofmt/vet/test/test -race` 全通过；21 个包 Linux 测试在 WSL 全通过；`scripts/build.sh` 双端构建成功；历史日志页显示 119 条并支持筛选 | 版本注入 `phase-6`；Windows 服务真实安装与正式 Linux 发行版部署留待目标机器复验 |
 | 2026-12-08 | Windows 服务 SCM 端到端验收通过 | UAC 提权运行临时验收脚本：安装 `AutoBackup` 服务→Running→`/api/state` 可访问→Stop 后日志含 `# 关闭时间`→卸载后服务不存在 | 数据目录 `tmp/svc-data` 已清理；未留系统服务；正式 Linux 发行版 systemd 仍建议目标机复验 |
 | 2026-12-08 | WebUI 改为 Duplicati 风格 | 用户要求左侧一列主菜单与 Duplicati 任务展开交互；功能/API 不变 | 全局 sidebar + 可展开任务列表 + 设置分类导航 + About 页；真实浏览器验收首页/向导/恢复/日志/设置/关于 |
+| 2026-12-08 | v1 不自动打开浏览器 | 用户要求；Windows/Linux 统一在控制台与日志输出 WebUI 访问地址 | 设置键 `web.open_browser` 保留兼容但不再生效；设置页移除该选项；双击 exe 可在终端看到访问地址 |
 
 ## 下一步
 

@@ -34,7 +34,7 @@ autobackup_windows_amd64.exe --data-dir=C:\ProgramData\AutoBackup --listen=127.0
 .\autobackup_windows_amd64.exe --data-dir="C:\ProgramData\AutoBackup"
 ```
 
-4. 浏览器打开 `http://127.0.0.1:8765/`。
+4. 启动日志会输出访问地址（如 `http://127.0.0.1:8765/`）；程序不会自动打开浏览器，请手动访问。
 
 ### 2.2 安装为 Windows 服务
 

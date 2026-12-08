@@ -60,7 +60,7 @@ systemd 部署建议 `--data-dir=/var/lib/autobackup`；Windows 服务建议 `C:
 # Windows: bin\autobackup_windows_amd64.exe --data-dir="C:\ProgramData\AutoBackup"
 ```
 
-浏览器打开 `http://127.0.0.1:8765/`，在任务向导中创建第一个备份任务。
+启动后终端会输出 WebUI 访问地址（如 `http://127.0.0.1:8765/`）；程序不会自动打开浏览器，请手动访问。在任务向导中创建第一个备份任务。
 服务安装与升级见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
 ## 目录结构

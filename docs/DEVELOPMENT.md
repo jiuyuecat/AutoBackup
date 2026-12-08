@@ -236,7 +236,7 @@ CREATE TABLE run_history (
 |---|---|---|
 | `web.host` | `127.0.0.1` | 监听地址 |
 | `web.port` | `8765` | 端口 |
-| `web.open_browser` | `true` | 启动后打开浏览器 |
+| `web.open_browser` | `true` | 保留兼容；v1 不自动打开浏览器，启动日志输出 WebUI 访问地址 |
 | `log.level` | `info` | trace/debug/info/warn/error |
 | `mode` | `serial` | serial/parallel；hybrid 视为 serial |
 | `parallel.max` | `4` | parallel 模式最大并发任务数 |

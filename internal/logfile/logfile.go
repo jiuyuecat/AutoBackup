@@ -38,6 +38,9 @@ type Options struct {
 	Now func() time.Time
 	// Sink 可为 nil；非 nil 时每条通过过滤的日志都会送入。
 	Sink Sink
+	// Console 非 nil 时把通过过滤的日志同时写到该 Writer（通常为 os.Stdout），
+	// 让双击运行的终端能看到启动与运行状态；服务模式应传 nil。
+	Console io.Writer
 }
 
 // 级别阈值，值越大越严重。
@@ -64,12 +67,13 @@ const (
 
 // Logger 是进程级文件日志。所有方法并发安全，Close 幂等。
 type Logger struct {
-	mu     sync.Mutex
-	file   *os.File
-	now    func() time.Time
-	min    int
-	sink   Sink
-	closed bool
+	mu      sync.Mutex
+	file    *os.File
+	now     func() time.Time
+	min     int
+	sink    Sink
+	console io.Writer
+	closed  bool
 }
 
 // Open 创建日志目录与本次运行的日志文件，并写入文件头。
@@ -99,10 +103,11 @@ func Open(opts Options) (*Logger, error) {
 	}
 
 	return &Logger{
-		file: file,
-		now:  now,
-		min:  parseLevel(opts.Level),
-		sink: opts.Sink,
+		file:    file,
+		now:     now,
+		min:     parseLevel(opts.Level),
+		sink:    opts.Sink,
+		console: opts.Console,
 	}, nil
 }
 
@@ -200,6 +205,10 @@ func (l *Logger) log(level int, format string, args ...any) {
 	timeStr := l.now().Format(timeLayout)
 	line := fmt.Sprintf("[%s] [%s] %s\n", timeStr, levelLabels[level], msg)
 	_, _ = io.WriteString(l.file, line)
+	if l.console != nil {
+		// 控制台写失败（例如窗口已关闭）不影响文件日志。
+		_, _ = io.WriteString(l.console, line)
+	}
 
 	if l.sink != nil {
 		l.sink.AddLog(timeStr, levelNames[level], msg)
