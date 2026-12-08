@@ -7,8 +7,6 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -262,16 +260,13 @@ func builtAssetPaths(t *testing.T) (jsPath, cssPath string) {
 }
 
 func TestStaticRejectsPathTraversal(t *testing.T) {
-	// 把仓库根作为 Assets，确保拒绝穿过根目录的路径，而不是依赖 dist 中没有 go.mod。
-	root, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatalf("解析仓库根目录失败: %v", err)
+	// 用内存文件系统模拟仓库根（含 go.mod），不依赖测试启动目录，
+	// 这样普通测试、交叉编译后的 Linux 测试二进制都能稳定运行。
+	assets := fstest.MapFS{
+		"index.html": &fstest.MapFile{Data: []byte("<!doctype html><title>AutoBackup</title>")},
+		"go.mod":     &fstest.MapFile{Data: []byte("module autobackup\n")},
 	}
-	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
-		t.Fatalf("测试前置条件失败: %v", err)
-	}
-
-	s := New(Options{Bus: state.New(10), Assets: os.DirFS(root)})
+	s := New(Options{Bus: state.New(10), Assets: assets})
 	for _, target := range []string{"/../go.mod", "/%2e%2e/go.mod", "/..%2Fgo.mod"} {
 		rec := doRequest(s, http.MethodGet, target)
 		if rec.Code != http.StatusNotFound {

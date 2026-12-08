@@ -96,7 +96,7 @@
 | 2026-12-08 | 全量 zip 条目 mtime 写本地时间 | Go 的 zip.SetModTime 会强制转 UTC，解压工具按本地时间解释会偏移时区 | 改用 FileHeader.Modified 本地时间并加断言 |
 | 2026-12-08 | 全量目标目录不存在时自动创建 | 参考实现 mkdir(parents=True)，且任务 API 允许目标不存在 | DEVELOPMENT 8.1/12 已更新；Cleanup 对不存在目标跳过 |
 | 2026-12-08 | 间隔型任务创建后立即运行 | DEVELOPMENT 11.1 规定；因此创建后手动再运行会产生同秒 `_2` 文件 | UI 向导默认固定时间，避免误触发 |
-| 2026-12-08 | P1-5 Linux 实机未跑 | 当前只有 Windows 实机；Linux 用交叉编译 + Linux build-tag 测试编译验证 | 记录为遗留风险，P6/CI 阶段补 Linux 实机验收 |
+| 2026-12-08 | P1-5 Linux 实机验收 | 通过 WSL Ubuntu 24.04 运行交叉编译的 Linux 测试二进制；除 P2-5/app 外的包全部通过 | P2-5/app 完成后补跑；正式 Linux 发行版仍建议 CI/实机复验 |
 | 2026-12-08 | P1-3 引入 Vue 3 + Vite | 符合 3.1 锁定技术栈；本机 npm 全局代理不可用 | 构建脚本清空 npm 代理，web/.npmrc 锁定 npmmirror；dist 已提交 |
 | 2026-12-08 | 增量模块拆为 core/index/volume/scan/chunk 子包 | 同一 Go 包内多文件并行开发会互相阻塞编译；子包边界清晰、可独立测试 | DEVELOPMENT 3.2 目录说明已更新；pipeline 留在 incr 包编排 |
 | 2026-12-08 | `remotevolume.state` 增加 `missing` | 第 12 节要求“DB 有记录、磁盘缺失 → state=missing”，原 CHECK 未包含 | DEVELOPMENT 第 6 节已更新；P2-1 schema 按 5 种状态实现 |
