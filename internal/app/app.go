@@ -18,6 +18,7 @@ import (
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
+	"autobackup/internal/restorejob"
 	"autobackup/internal/scheduler"
 	"autobackup/internal/state"
 	"autobackup/internal/version"
@@ -96,7 +97,7 @@ func Run(ctx context.Context, opts Options) error {
 	})
 	cleanupFullTasks(runCtx, store, engine, logger)
 	reconcileIncrementalTasks(runCtx, store, dataDir, logger)
-	runner := newBackupRunner(store, engine, pipeline, logger)
+	runner := newBackupRunner(store, engine, pipeline, filepath.Join(dataDir, "index"), logger)
 	sched := scheduler.New(scheduler.Options{
 		Store:       store,
 		Log:         logger,
@@ -108,6 +109,19 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("启动调度器失败: %w", err)
 	}
 
+	restoreMgr := restorejob.New(restorejob.Options{
+		DataDir: dataDir,
+		Store:   store,
+		Sched:   sched,
+		Log:     logger,
+		Bus:     bus,
+	})
+	if err := restoreMgr.Start(runCtx); err != nil {
+		cancel()
+		sched.Wait()
+		return fmt.Errorf("启动恢复管理器失败: %w", err)
+	}
+
 	syncDone := make(chan struct{})
 	go func() {
 		defer close(syncDone)
@@ -117,6 +131,7 @@ func Run(ctx context.Context, opts Options) error {
 	addr, err := listenAddress(opts.Listen, settings)
 	if err != nil {
 		cancel()
+		restoreMgr.Wait()
 		sched.Wait()
 		<-syncDone
 		return err
@@ -127,12 +142,14 @@ func Run(ctx context.Context, opts Options) error {
 		Version: version.Version,
 		Store:   store,
 		Sched:   sched,
+		Restore: restoreMgr,
 	}).Handler()
 	runErr := serveHTTP(runCtx, logger, handler, addr)
 
-	// 先取消内部上下文，确保调度器与同步协程都退出后再返回，
+	// 先取消内部上下文，确保恢复/调度/同步协程都退出后再返回，
 	// 避免日志关闭后仍有协程写入。
 	cancel()
+	restoreMgr.Wait()
 	sched.Wait()
 	<-syncDone
 	return runErr

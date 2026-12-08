@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"autobackup/internal/backup/full"
 	"autobackup/internal/backup/incr"
+	"autobackup/internal/backup/incr/compact"
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/backup/incr/reconcile"
+	"autobackup/internal/backup/incr/retention"
 	"autobackup/internal/config"
 	"autobackup/internal/logfile"
 )
@@ -27,11 +30,12 @@ type backupRunner struct {
 	store    *config.Store
 	engine   *full.Engine
 	pipeline *incr.Pipeline
+	indexDir string
 	log      *logfile.Logger
 }
 
-func newBackupRunner(store *config.Store, engine *full.Engine, pipeline *incr.Pipeline, log *logfile.Logger) *backupRunner {
-	return &backupRunner{store: store, engine: engine, pipeline: pipeline, log: log}
+func newBackupRunner(store *config.Store, engine *full.Engine, pipeline *incr.Pipeline, indexDir string, log *logfile.Logger) *backupRunner {
+	return &backupRunner{store: store, engine: engine, pipeline: pipeline, indexDir: indexDir, log: log}
 }
 
 // RunTask 执行一次备份并写入运行历史；运行历史的写入失败不影响备份结果。
@@ -67,6 +71,11 @@ func (r *backupRunner) RunTask(ctx context.Context, task config.Task) error {
 			output = "版本 " + result.Timestamp
 		} else {
 			noChange = true
+		}
+		if err == nil {
+			// 规格 9.5：每次运行结束执行 retention 与按需 compact；
+			// 维护失败只记日志，不影响已完成的备份。
+			r.applyIncrementalMaintenance(ctx, task)
 		}
 	default:
 		runErr = fmt.Errorf("任务 %s 的类型 %q 不受支持", task.ID, task.Type)
@@ -160,6 +169,46 @@ func reconcileIncrementalTasks(ctx context.Context, store *config.Store, dataDir
 		if closeErr != nil {
 			log.Warn("[%s] 关闭索引库失败: %v", task.ID, closeErr)
 		}
+	}
+}
+
+// applyIncrementalMaintenance 在增量备份成功后执行保留清理与按需 compact。
+// 单独打开索引库：pipeline 已关闭自己的连接，单连接模式下不能复用。
+func (r *backupRunner) applyIncrementalMaintenance(ctx context.Context, task config.Task) {
+	if strings.TrimSpace(r.indexDir) == "" {
+		return
+	}
+	db, err := index.Open(filepath.Join(r.indexDir, task.ID+".db"))
+	if err != nil {
+		if ctx.Err() == nil {
+			r.log.Warn("[%s] 打开索引库执行保留清理失败: %v", task.ID, err)
+		}
+		return
+	}
+	defer func() { _ = db.Close() }()
+
+	if task.KeepVersions > 0 || strings.TrimSpace(task.KeepTime) != "" {
+		report, err := retention.Apply(ctx, db, task, task.TargetPath, r.log, time.Now)
+		if err != nil {
+			if ctx.Err() == nil {
+				r.log.Warn("[%s] 保留清理失败: %v", task.ID, err)
+			}
+			return
+		}
+		if len(report.DeletedVersions) > 0 {
+			r.log.Info("[%s] 保留清理删除 %d 个旧版本", task.ID, len(report.DeletedVersions))
+		}
+	}
+
+	report, err := compact.Run(ctx, db, task, task.TargetPath, r.log, time.Now)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.log.Warn("[%s] compact 失败: %v", task.ID, err)
+		}
+		return
+	}
+	if report.DeletedVolumes > 0 {
+		r.log.Info("[%s] compact 回收 %d 个卷，释放 %d 字节", task.ID, report.DeletedVolumes, report.ReclaimedBytes)
 	}
 }
 
