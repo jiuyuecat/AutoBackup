@@ -98,10 +98,7 @@ func Run(ctx context.Context, opts Options) error {
 		}
 	}()
 
-	mode := normalizeMode(settings["mode"])
-	maxParallel := parsePositiveInt(settings["parallel.max"], 4)
-
-	logger.Info("AutoBackup %s 启动 | 数据目录 %s | 模式 %s", version.Version, dataDir, mode)
+	logger.Info("AutoBackup %s 启动 | 数据目录 %s", version.Version, dataDir)
 	if opts.Console {
 		logger.Info("控制台日志已启用；按 Ctrl+C 停止服务")
 	}
@@ -120,11 +117,9 @@ func Run(ctx context.Context, opts Options) error {
 	reconcileIncrementalTasks(runCtx, store, dataDir, logger)
 	runner := newBackupRunner(store, engine, pipeline, filepath.Join(dataDir, "index"), logger)
 	sched := scheduler.New(scheduler.Options{
-		Store:       store,
-		Log:         logger,
-		Runner:      runner,
-		Mode:        mode,
-		MaxParallel: maxParallel,
+		Store:  store,
+		Log:    logger,
+		Runner: runner,
 	})
 	if err := sched.Start(runCtx); err != nil {
 		return fmt.Errorf("启动调度器失败: %w", err)
@@ -297,25 +292,6 @@ func displayAddr(addr string) string {
 		host = "::1"
 	}
 	return net.JoinHostPort(host, port)
-}
-
-func normalizeMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "parallel":
-		return "parallel"
-	case "hybrid":
-		return "hybrid"
-	default:
-		return "serial"
-	}
-}
-
-func parsePositiveInt(value string, fallback int) int {
-	n, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || n <= 0 {
-		return fallback
-	}
-	return n
 }
 
 func formatLocalTime(value string) string {

@@ -19,7 +19,6 @@
 - 加密（AES 等）、远端后端（S3/FTP/WebDAV 等）、VSS 快照、USN journal。
 - 跨任务块去重、增量链跨机器迁移、断点续传。
 - 移动端适配、多用户/权限系统。
-- `hybrid` 的“多读单写”：配置值接受，行为等同 `serial`。
 - Windows ACL、Unix xattr/ACL、硬链接、稀疏文件、Unix socket/FIFO/设备文件。
 - macOS 构建；后续需要时再加。
 
@@ -43,6 +42,7 @@
 | 9 | 双端支持 Windows amd64 与 Linux amd64；纯 Go 交叉编译，产出两个可执行文件 |
 | 10 | 跨系统恢复双向尽力支持：Windows 备份可在 Linux 恢复，反之亦然；权限/属性按目标系统映射，非法文件名/大小写冲突跳过并汇总报告 |
 | 11 | Linux 保存 mode + uid/gid；root 运行时恢复属主与权限，非 root 只恢复 mode 并告警 |
+| 12 | 备份任务默认无上限并发：到点/手动任务各自独立执行；不提供串行/并行上限设置；同一任务不得并发 |
 
 ## 3. 技术栈与目录结构
 
@@ -238,12 +238,10 @@ CREATE TABLE run_history (
 | `web.port` | `8200` | 端口 |
 | `web.open_browser` | `true` | 保留兼容；v1 不自动打开浏览器，启动日志输出 WebUI 访问地址 |
 | `log.level` | `info` | trace/debug/info/warn/error |
-| `mode` | `serial` | serial/parallel；hybrid 视为 serial |
-| `parallel.max` | `4` | parallel 模式最大并发任务数 |
 
 时间统一存 RFC3339 UTC 字符串；展示时转本地时间。
 
-迁移 v2 把旧默认监听 `127.0.0.1:8765` 更新为 `0.0.0.0:8200`；迁移 v3 删除已下线的 `msg` / `ui.labels` 设置键。
+迁移 v2 把旧默认监听 `127.0.0.1:8765` 更新为 `0.0.0.0:8200`；迁移 v3 删除已下线的 `msg` / `ui.labels` 设置键；迁移 v4 删除已下线的 `mode` / `parallel.max` 设置键。
 
 ## 6. 索引数据库（data/index/{taskid}.db）
 
@@ -619,13 +617,11 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 ### 11.2 队列
 
-- 全局队列，任务按入队顺序执行。
-- `mode=serial`：1 个 worker。
-- `mode=parallel`：最多 `parallel.max`（默认 4）个 worker；同一任务永不并发。
-- `mode=hybrid`：按 `serial` 处理，配置保留。
+- 全局队列，任务按入队顺序派发；每个任务在独立 goroutine 中执行，不设并发上限。
+- 同一任务永不并发；任务锁继续防止跨进程重复运行。
 - 手动运行：若任务未在队列/运行中，入队；否则忽略。
 - 取消：运行中设置 `context.CancelFunc`；排队中从队列原子移除。
-- 恢复任务优先于备份任务入队。
+- 恢复任务优先于备份任务入队；恢复前暂停调度并等待运行中的备份结束。
 
 ### 11.3 防重复
 
@@ -676,7 +672,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | `/tasks/:id/edit` | 编辑任务 | 同一向导，预填现有配置 |
 | `/restore` | 恢复 | 任务 → 版本 → 文件树 → 目标 → 执行 |
 | `/logs` | 日志 | 全局/按任务、级别过滤、实时追加 |
-| `/settings` | 设置 | Web、日志、任务执行、导入/导出 |
+| `/settings` | 设置 | Web、日志、导入/导出 |
 | `/about` | 关于 | 版本、构建信息、链接 |
 
 ### 14.2 任务向导（5 步）

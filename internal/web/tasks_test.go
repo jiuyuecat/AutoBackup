@@ -76,7 +76,6 @@ func newTaskEnv(t *testing.T) *taskEnv {
 	sched := scheduler.New(scheduler.Options{
 		Store:  store,
 		Runner: runner,
-		Mode:   "serial",
 		Tick:   10 * time.Millisecond,
 		Reload: 10 * time.Millisecond,
 	})
@@ -629,19 +628,19 @@ func TestTaskRunCancelAndDeleteConflict(t *testing.T) {
 	if rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks/beta/run", nil); rec.Code != http.StatusOK {
 		t.Fatalf("运行 beta 状态码 = %d，响应 %s", rec.Code, rec.Body.String())
 	}
-	if !waitFor(3*time.Second, func() bool { return env.sched.Status("beta") == "queued" }) {
-		t.Fatal("beta 未进入排队状态")
+	if !waitFor(3*time.Second, func() bool { return env.sched.Status("beta") == "running" }) {
+		t.Fatal("beta 未进入运行状态")
 	}
 	rec = doJSONRequest(t, env.server, http.MethodGet, "/api/tasks/beta", nil)
-	if got := decodeTaskBody(t, rec).Status; got != "queued" {
-		t.Errorf("beta 状态 = %q，期望 queued", got)
+	if got := decodeTaskBody(t, rec).Status; got != "running" {
+		t.Errorf("beta 状态 = %q，期望 running", got)
 	}
 	if rec := doJSONRequest(t, env.server, http.MethodDelete, "/api/tasks/beta", nil); rec.Code != http.StatusConflict {
-		t.Errorf("删除排队任务状态码 = %d，期望 409", rec.Code)
+		t.Errorf("删除运行中任务状态码 = %d，期望 409", rec.Code)
 	}
 
 	if rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks/beta/cancel", nil); rec.Code != http.StatusOK {
-		t.Fatalf("取消排队任务状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+		t.Fatalf("取消运行中任务状态码 = %d，响应 %s", rec.Code, rec.Body.String())
 	}
 	if got := env.sched.Status("beta"); got != "idle" {
 		t.Errorf("取消后 beta 状态 = %q，期望 idle", got)

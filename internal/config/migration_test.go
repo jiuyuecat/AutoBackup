@@ -84,3 +84,43 @@ func TestMigrateV3RemovesRetiredSettings(t *testing.T) {
 		}
 	}
 }
+
+// TestMigrateV4RemovesRetiredSettings 模拟旧库仍保存运行模式与并行上限的情况，
+// 重新打开后应删除 mode 与 parallel.max。
+func TestMigrateV4RemovesRetiredSettings(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "backupd.db")
+
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	if err := store.SetSetting(ctx, "mode", "parallel"); err != nil {
+		t.Fatalf("写入旧 mode 失败: %v", err)
+	}
+	if err := store.SetSetting(ctx, "parallel.max", "8"); err != nil {
+		t.Fatalf("写入旧 parallel.max 失败: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 4`); err != nil {
+		t.Fatalf("删除 v4 迁移记录失败: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close 失败: %v", err)
+	}
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("重新 Open 失败: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+
+	settings, err := reopened.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSettings 失败: %v", err)
+	}
+	for _, key := range []string{"mode", "parallel.max"} {
+		if _, present := settings[key]; present {
+			t.Fatalf("下线设置 %q 仍然存在", key)
+		}
+	}
+}

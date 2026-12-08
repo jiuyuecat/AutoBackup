@@ -8,8 +8,6 @@ interface SettingsForm {
   host: string
   port: number
   logLevel: string
-  mode: string
-  parallelMax: number
 }
 
 interface ViewBanner {
@@ -25,18 +23,10 @@ const LOG_LEVELS = [
   { value: 'error', label: 'error · 仅错误' },
 ]
 
-const MODES = [
-  { value: 'serial', label: 'serial · 串行执行' },
-  { value: 'parallel', label: 'parallel · 并行执行' },
-  { value: 'hybrid', label: 'hybrid · 兼容（等同 serial）' },
-]
-
 const form = reactive<SettingsForm>({
   host: '0.0.0.0',
   port: 8200,
   logLevel: 'info',
-  mode: 'serial',
-  parallelMax: 4,
 })
 
 const loading = ref(true)
@@ -62,8 +52,6 @@ function formFromSettings(settings: Record<string, string>): SettingsForm {
     host: settings['web.host'] ?? '0.0.0.0',
     port: parseInteger(settings['web.port'], 8200),
     logLevel: settings['log.level'] ?? 'info',
-    mode: settings['mode'] ?? 'serial',
-    parallelMax: parseInteger(settings['parallel.max'], 4),
   }
 }
 
@@ -73,8 +61,6 @@ function toPayload(value: SettingsForm): Record<string, string> {
     'web.host': value.host.trim(),
     'web.port': String(value.port),
     'log.level': value.logLevel,
-    'mode': value.mode,
-    'parallel.max': String(value.parallelMax),
   }
 }
 
@@ -111,10 +97,6 @@ function validateForm(): string {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return '端口必须是 1-65535 的整数。'
   }
-  const parallel = Number(form.parallelMax)
-  if (!Number.isInteger(parallel) || parallel < 1 || parallel > 16) {
-    return '并行任务数必须是 1-16 的整数。'
-  }
   return ''
 }
 
@@ -140,7 +122,7 @@ async function save(): Promise<void> {
     banner.value = result.restartRequired
       ? {
           kind: 'success',
-          text: '设置已保存。Web、日志或任务执行设置需要重启 AutoBackup 后生效。',
+          text: '设置已保存。Web 或日志设置需要重启 AutoBackup 后生效。',
         }
       : { kind: 'success', text: '设置已保存。' }
   } catch (err) {
@@ -283,7 +265,7 @@ onMounted(() => {
 
     <div class="settings-sections">
       <div class="panel-note">
-        Web、日志与任务执行设置需要重启 AutoBackup 后生效。
+        Web 与日志设置需要重启 AutoBackup 后生效。
       </div>
 
         <section id="settings-web" class="card settings-card">
@@ -337,42 +319,6 @@ onMounted(() => {
             </option>
           </select>
           <div class="hint">修改后需要重启；历史日志文件不受影响。</div>
-        </div>
-      </div>
-    </section>
-
-        <section id="settings-schedule" class="card settings-card">
-          <div class="card-h">
-            <h2>任务执行</h2>
-          </div>
-      <p class="hint">控制备份任务如何并发运行，与每个任务的计划时间无关。</p>
-      <div class="form-grid">
-        <div class="field">
-          <label class="field-label" for="settings-mode">运行模式</label>
-          <select
-            id="settings-mode"
-            v-model="form.mode"
-            class="text-input"
-            :disabled="loading || saving"
-          >
-            <option v-for="mode in MODES" :key="mode.value" :value="mode.value">
-              {{ mode.label }}
-            </option>
-          </select>
-          <div class="hint">hybrid 为兼容值，行为等同 serial。</div>
-        </div>
-        <div class="field">
-          <label class="field-label" for="settings-parallel">并行任务数上限</label>
-          <input
-            id="settings-parallel"
-            v-model.number="form.parallelMax"
-            type="number"
-            class="text-input"
-            min="1"
-            max="16"
-            :disabled="loading || saving"
-          />
-          <div class="hint">1-16，仅 parallel 模式生效；修改后需要重启。</div>
         </div>
       </div>
     </section>

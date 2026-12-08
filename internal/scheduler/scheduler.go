@@ -1,4 +1,4 @@
-// Package scheduler 实现备份任务的计划解析、全局队列与串行/并行执行。
+// Package scheduler 实现备份任务的计划解析、全局队列与并发执行。
 //
 // 调度器只维护 idle/queued/running 状态机与触发逻辑，不实现备份本身：
 // 调用方通过 Runner 注入执行器。任务配置与 task_state 持久化在
@@ -33,9 +33,8 @@ const (
 )
 
 const (
-	defaultMaxParallel = 4
-	defaultTick        = time.Second
-	defaultReload      = 30 * time.Second
+	defaultTick   = time.Second
+	defaultReload = 30 * time.Second
 	// 固定时间任务错过的容差；超过后顺延到下一次，避免启动时补跑过旧的任务。
 	catchUpWindow     = 10 * time.Minute
 	stateWriteTimeout = 5 * time.Second
@@ -49,14 +48,12 @@ type Runner interface {
 
 // Options 是调度器的构造参数。
 type Options struct {
-	Store       *config.Store
-	Log         *logfile.Logger // 可为 nil
-	Runner      Runner
-	Mode        string           // serial | parallel | hybrid；空=serial；hybrid 等同 serial
-	MaxParallel int              // parallel 模式最多 worker 数；<=0 用 4
-	Now         func() time.Time // 可注入时钟，nil=time.Now
-	Tick        time.Duration    // 调度轮询间隔，<=0 用 1s
-	Reload      time.Duration    // 任务列表重载间隔，<=0 用 30s
+	Store  *config.Store
+	Log    *logfile.Logger // 可为 nil
+	Runner Runner
+	Now    func() time.Time // 可注入时钟，nil=time.Now
+	Tick   time.Duration    // 调度轮询间隔，<=0 用 1s
+	Reload time.Duration    // 任务列表重载间隔，<=0 用 30s
 }
 
 // taskEntry 是调度器内存中的单个任务记录；字段由 Scheduler.mu 保护。
@@ -84,7 +81,6 @@ type Scheduler struct {
 	store          *config.Store
 	log            *logfile.Logger
 	runner         Runner
-	workers        int
 	now            func() time.Time
 	tick           time.Duration
 	reloadInterval time.Duration
@@ -131,21 +127,6 @@ func New(opts Options) *Scheduler {
 		s.initErr = errors.New("调度器缺少应用数据库")
 	} else if s.runner == nil {
 		s.initErr = errors.New("调度器缺少任务执行器")
-	}
-
-	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
-	switch mode {
-	case "", "serial", "hybrid":
-		s.workers = 1
-	case "parallel":
-		s.workers = opts.MaxParallel
-		if s.workers <= 0 {
-			s.workers = defaultMaxParallel
-		}
-	default:
-		if s.initErr == nil {
-			s.initErr = fmt.Errorf("无效的调度模式 %q：应为 serial、parallel 或 hybrid", opts.Mode)
-		}
 	}
 	return s
 }
@@ -236,12 +217,8 @@ func (s *Scheduler) Start(ctx context.Context) error {
 
 	s.wg.Add(1)
 	go s.loop(ctx)
-	for i := 0; i < s.workers; i++ {
-		s.wg.Add(1)
-		go s.worker(ctx)
-	}
 	s.signal()
-	s.logInfo("调度器已启动，worker 数 %d", s.workers)
+	s.logInfo("调度器已启动：任务并发执行，无并发上限")
 	return nil
 }
 
@@ -267,7 +244,7 @@ func (s *Scheduler) Refresh(ctx context.Context) {
 
 // Pause 暂停自动触发与新的备份入队；已在运行的任务继续完成。
 //
-// 已排队的任务不会被清空，worker 仍会按顺序取走；恢复作业管理器在需要
+// 已排队的任务不会被清空，调度循环仍会派发；恢复作业管理器在需要
 // “恢复优先于备份”时先 Pause，再等待运行中的备份结束。
 func (s *Scheduler) Pause() {
 	s.mu.Lock()
@@ -384,8 +361,11 @@ func (s *Scheduler) loop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			s.checkDue()
+			s.dispatch(ctx)
 		case <-reloadTicker.C:
 			s.reload(ctx)
+		case <-s.notify:
+			s.dispatch(ctx)
 		}
 	}
 }
@@ -536,62 +516,51 @@ func (s *Scheduler) reload(ctx context.Context) {
 	}
 }
 
-// worker 持续从全局队列取任务执行，直到调度器关闭。
-func (s *Scheduler) worker(ctx context.Context) {
-	defer s.wg.Done()
+// dispatch 把队列中的任务全部派发为独立 goroutine；任务之间不设并发上限。
+func (s *Scheduler) dispatch(ctx context.Context) {
 	for {
 		job, ok := s.take(ctx)
 		if !ok {
 			return
 		}
-		s.run(job)
+		s.wg.Add(1)
+		go func(job *runJob) {
+			defer s.wg.Done()
+			s.run(job)
+		}(job)
 	}
 }
 
-// take 原子地出队并把任务置为 running；队列为空时等待通知。
+// take 原子地出队并把任务置为 running；队列为空时立即返回。
 func (s *Scheduler) take(ctx context.Context) (*runJob, bool) {
-	for {
-		s.mu.Lock()
-		if s.closed || ctx.Err() != nil {
-			s.mu.Unlock()
-			return nil, false
-		}
-
-		if len(s.queue) > 0 {
-			taskID := s.queue[0]
-			s.queue = s.queue[1:]
-			entry := s.tasks[taskID]
-			if entry == nil || entry.status != statusQueued {
-				s.mu.Unlock()
-				continue
-			}
-
-			runCtx, cancel := context.WithCancel(ctx)
-			entry.status = statusRunning
-			entry.next = time.Time{}
-			entry.cancel = cancel
-			entry.done = make(chan struct{})
-			job := &runJob{
-				entry:     entry,
-				task:      entry.task,
-				ctx:       runCtx,
-				cancel:    cancel,
-				startedAt: s.now().UTC(),
-			}
-			if len(s.queue) > 0 {
-				s.signal()
-			}
-			s.mu.Unlock()
-			return job, true
-		}
-		s.mu.Unlock()
-
-		select {
-		case <-ctx.Done():
-			return nil, false
-		case <-s.notify:
-		}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || ctx.Err() != nil {
+		return nil, false
 	}
+
+	for len(s.queue) > 0 {
+		taskID := s.queue[0]
+		s.queue = s.queue[1:]
+		entry := s.tasks[taskID]
+		if entry == nil || entry.status != statusQueued {
+			continue
+		}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		entry.status = statusRunning
+		entry.next = time.Time{}
+		entry.cancel = cancel
+		entry.done = make(chan struct{})
+		return &runJob{
+			entry:     entry,
+			task:      entry.task,
+			ctx:       runCtx,
+			cancel:    cancel,
+			startedAt: s.now().UTC(),
+		}, true
+	}
+	return nil, false
 }
 
 // run 执行任务并持久化结果。状态在写库期间保持 running，Cancel 会等到写库完成。
@@ -738,7 +707,7 @@ func (s *Scheduler) shutdown() {
 	s.logInfo("调度器已停止")
 }
 
-// signal 非阻塞唤醒一个等待队列的 worker。
+// signal 非阻塞唤醒调度循环，立即派发队列。
 func (s *Scheduler) signal() {
 	select {
 	case s.notify <- struct{}{}:

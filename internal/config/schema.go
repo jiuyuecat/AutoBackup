@@ -18,6 +18,7 @@ var migrations = []migration{
 	{version: 1, apply: migrateV1},
 	{version: 2, apply: migrateV2},
 	{version: 3, apply: migrateV3},
+	{version: 4, apply: migrateV4},
 }
 
 // schemaV1 是 DEVELOPMENT.md 第 5 节定义的应用库结构。
@@ -108,6 +109,16 @@ func migrateV3(ctx context.Context, tx *sql.Tx) error {
 		`DELETE FROM settings WHERE key IN ('msg', 'ui.labels')`,
 	); err != nil {
 		return fmt.Errorf("执行 v3 迁移失败: %w", err)
+	}
+	return nil
+}
+
+// migrateV4 删除已下线的运行模式与并行上限设置；备份任务固定为无上限并发。
+func migrateV4(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM settings WHERE key IN ('mode', 'parallel.max')`,
+	); err != nil {
+		return fmt.Errorf("执行 v4 迁移失败: %w", err)
 	}
 	return nil
 }

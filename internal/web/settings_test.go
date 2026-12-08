@@ -50,8 +50,6 @@ func TestSettingsGetDefaults(t *testing.T) {
 		"web.port":         "8200",
 		"web.open_browser": "true",
 		"log.level":        "info",
-		"mode":             "serial",
-		"parallel.max":     "4",
 	}
 	for key, value := range want {
 		if body.Settings[key] != value {
@@ -97,8 +95,6 @@ func TestSettingsUpdateBareMapAndNormalization(t *testing.T) {
 		"web.port":         "8080",
 		"web.open_browser": false,
 		"log.level":        "WARN",
-		"mode":             "Parallel",
-		"parallel.max":     8,
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
@@ -114,11 +110,8 @@ func TestSettingsUpdateBareMapAndNormalization(t *testing.T) {
 	if body.Settings["web.open_browser"] != "false" {
 		t.Errorf("web.open_browser = %q", body.Settings["web.open_browser"])
 	}
-	if body.Settings["log.level"] != "warn" || body.Settings["mode"] != "parallel" {
+	if body.Settings["log.level"] != "warn" {
 		t.Errorf("未规范化为小写: %+v", body.Settings)
-	}
-	if body.Settings["parallel.max"] != "8" {
-		t.Errorf("parallel.max = %q", body.Settings["parallel.max"])
 	}
 }
 
@@ -143,9 +136,8 @@ func TestSettingsUpdateRejectsInvalid(t *testing.T) {
 		{"open browser invalid", "web.open_browser", "yes"},
 		{"open browser null", "web.open_browser", nil},
 		{"level invalid", "log.level", "verbose"},
-		{"mode invalid", "mode", "sequential"},
-		{"parallel zero", "parallel.max", 0},
-		{"parallel too large", "parallel.max", 17},
+		{"retired mode", "mode", "parallel"},
+		{"retired parallel", "parallel.max", 8},
 		{"retired msg", "msg", "x"},
 		{"retired labels", "ui.labels", "{}"},
 	}

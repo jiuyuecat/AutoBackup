@@ -412,8 +412,8 @@ func countCurrent(entries []core.Entry) (files, bytes int64) {
 // pipelineActiveMu 串行化“读快照 → 合并本任务 → 写回”的进度更新。
 //
 // state.Bus 只提供整体替换的 SetActive；并发任务各自合并时如果不串行化，
-// 后写入者会覆盖前者的条目。app 当前按队列串行执行任务，这把锁仍然保留，
-// 保证 parallel 模式下同一进程的进度不会互相丢失。
+// 后写入者会覆盖前者的条目。调度器会并发执行多个任务，这把锁保证
+// 同一进程内并发任务的进度不会互相丢失。
 var pipelineActiveMu sync.Mutex
 
 // setActive 更新本任务的 processing 进度，保留其他任务的条目。

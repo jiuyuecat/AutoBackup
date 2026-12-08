@@ -16,8 +16,6 @@ var defaultSettings = []struct {
 	{key: "web.port", value: "8200"},
 	{key: "web.open_browser", value: "true"},
 	{key: "log.level", value: "info"},
-	{key: "mode", value: "serial"},
-	{key: "parallel.max", value: "4"},
 }
 
 // ensureDefaultSettings 用 INSERT OR IGNORE 补齐缺失的默认设置，不覆盖已有值。

@@ -73,21 +73,6 @@ func TestDisplayAddr(t *testing.T) {
 	}
 }
 
-func TestNormalizeMode(t *testing.T) {
-	tests := map[string]string{
-		"":          "serial",
-		"serial":    "serial",
-		"HYBRID":    "hybrid",
-		" parallel": "parallel",
-		"unknown":   "serial",
-	}
-	for in, want := range tests {
-		if got := normalizeMode(in); got != want {
-			t.Errorf("normalizeMode(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestFormatElapsed(t *testing.T) {
 	tests := []struct {
 		ms   int64

@@ -193,7 +193,6 @@ func restorejobStartScheduler(t *testing.T, store *config.Store, runner schedule
 	sched := scheduler.New(scheduler.Options{
 		Store:  store,
 		Runner: runner,
-		Mode:   "serial",
 		Tick:   10 * time.Millisecond,
 		Reload: time.Hour,
 	})

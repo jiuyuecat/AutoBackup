@@ -18,8 +18,6 @@ var settingKeys = []string{
 	"web.port",
 	"web.open_browser",
 	"log.level",
-	"mode",
-	"parallel.max",
 }
 
 // restartSettingKeys 是修改后需要重启进程才能生效的设置；界面会提示用户。
@@ -28,24 +26,15 @@ var restartSettingKeys = map[string]bool{
 	"web.port":         true,
 	"web.open_browser": true,
 	"log.level":        true,
-	"mode":             true,
-	"parallel.max":     true,
 }
 
-var (
-	logLevels = map[string]bool{
-		"trace": true,
-		"debug": true,
-		"info":  true,
-		"warn":  true,
-		"error": true,
-	}
-	runModes = map[string]bool{
-		"serial":   true,
-		"parallel": true,
-		"hybrid":   true,
-	}
-)
+var logLevels = map[string]bool{
+	"trace": true,
+	"debug": true,
+	"info":  true,
+	"warn":  true,
+	"error": true,
+}
 
 type settingsBody struct {
 	OK       bool              `json:"ok"`
@@ -248,24 +237,6 @@ func normalizeSettingValue(key string, raw json.RawMessage) (string, error) {
 			return "", errors.New("日志级别必须是 trace、debug、info、warn 或 error")
 		}
 		return value, nil
-
-	case "mode":
-		value, ok := rawJSONString(raw)
-		if !ok {
-			return "", errors.New("调度模式必须是字符串")
-		}
-		value = strings.ToLower(strings.TrimSpace(value))
-		if !runModes[value] {
-			return "", errors.New("调度模式必须是 serial、parallel 或 hybrid")
-		}
-		return value, nil
-
-	case "parallel.max":
-		value, ok := rawInteger(raw)
-		if !ok || value < 1 || value > 16 {
-			return "", errors.New("并行任务数必须是 1-16 的整数")
-		}
-		return strconv.FormatInt(value, 10), nil
 	}
 	return "", fmt.Errorf("未知的设置项 %q", key)
 }

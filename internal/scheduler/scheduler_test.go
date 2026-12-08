@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -120,49 +119,7 @@ func receiveTask(t *testing.T, ch <-chan string, timeout time.Duration, want str
 	}
 }
 
-// serialRunner 记录并发度与开始/结束顺序。
-type serialRunner struct {
-	mu        sync.Mutex
-	active    int
-	maxActive int
-	events    []string
-	done      chan string
-}
-
-func newSerialRunner() *serialRunner {
-	return &serialRunner{done: make(chan string, 16)}
-}
-
-func (r *serialRunner) RunTask(ctx context.Context, task config.Task) error {
-	r.mu.Lock()
-	r.active++
-	if r.active > r.maxActive {
-		r.maxActive = r.active
-	}
-	r.events = append(r.events, "start:"+task.ID)
-	r.mu.Unlock()
-
-	select {
-	case <-time.After(20 * time.Millisecond):
-	case <-ctx.Done():
-	}
-
-	r.mu.Lock()
-	r.events = append(r.events, "end:"+task.ID)
-	r.active--
-	r.mu.Unlock()
-	r.done <- task.ID
-	return ctx.Err()
-}
-
-func (r *serialRunner) snapshot() ([]string, int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	events := append([]string(nil), r.events...)
-	return events, r.maxActive
-}
-
-// gateRunner 在 release 关闭前阻塞第一个任务，用于构造排队场景。
+// gateRunner 在 release 关闭前阻塞第一个任务，用于构造运行中场景。
 type gateRunner struct {
 	started chan string
 	release chan struct{}
@@ -210,18 +167,22 @@ func (r *ctxRunner) RunTask(ctx context.Context, task config.Task) error {
 	return ctx.Err()
 }
 
-// barrierRunner 要求两个任务同时在场才放行，用于验证 parallel。
+// barrierRunner 要求 want 个任务同时在场才放行，用于验证无上限并发。
 type barrierRunner struct {
 	mu        sync.Mutex
 	active    int
 	maxActive int
+	want      int
 	both      chan struct{}
 	once      sync.Once
 	done      chan string
 }
 
-func newBarrierRunner() *barrierRunner {
-	return &barrierRunner{both: make(chan struct{}), done: make(chan string, 16)}
+func newBarrierRunner(want int) *barrierRunner {
+	if want < 1 {
+		want = 1
+	}
+	return &barrierRunner{want: want, both: make(chan struct{}), done: make(chan string, 16)}
 }
 
 func (r *barrierRunner) RunTask(ctx context.Context, task config.Task) error {
@@ -233,7 +194,7 @@ func (r *barrierRunner) RunTask(ctx context.Context, task config.Task) error {
 	n := r.active
 	r.mu.Unlock()
 
-	if n >= 2 {
+	if n >= r.want {
 		r.once.Do(func() { close(r.both) })
 	} else {
 		select {
@@ -316,29 +277,25 @@ func taskState(t *testing.T, store *config.Store, taskID string) config.TaskStat
 	return state
 }
 
-// ---------- 串行、防重复、取消 ----------
+// ---------- 并发、防重复、取消 ----------
 
-func TestSerialExecutionOrder(t *testing.T) {
+func TestTasksRunConcurrentlyWithoutLimit(t *testing.T) {
 	clock := newFakeClock(at(2026, 12, 8, 10, 0))
 	store := newTestStore(t)
-	createTestTask(t, store, "a", true, "1h")
-	createTestTask(t, store, "b", true, "1h")
+	ids := []string{"a", "b", "c", "d", "e"}
+	for _, id := range ids {
+		createTestTask(t, store, id, true, "1h")
+	}
 
-	runner := newSerialRunner()
+	runner := newBarrierRunner(len(ids))
 	scheduler := New(testOptions(store, clock, runner))
 	startScheduler(t, scheduler)
 
-	for i := 0; i < 2; i++ {
-		receiveTask(t, runner.done, 2*time.Second, "")
+	for range ids {
+		receiveTask(t, runner.done, 3*time.Second, "")
 	}
-
-	events, maxActive := runner.snapshot()
-	want := []string{"start:a", "end:a", "start:b", "end:b"}
-	if !reflect.DeepEqual(events, want) {
-		t.Fatalf("执行顺序 = %v, 期望 %v", events, want)
-	}
-	if maxActive != 1 {
-		t.Fatalf("串行模式最大并发 = %d, 期望 1", maxActive)
+	if got := runner.max(); got != len(ids) {
+		t.Fatalf("最大并发 = %d, 期望 %d", got, len(ids))
 	}
 }
 
@@ -353,18 +310,15 @@ func TestDuplicateEnqueuePrevented(t *testing.T) {
 	startScheduler(t, scheduler)
 
 	receiveTask(t, runner.started, 2*time.Second, "a")
-	if got := scheduler.Status("a"); got != statusRunning {
-		t.Fatalf("a 状态 = %q, 期望 running", got)
-	}
-	waitFor(t, "b 进入队列", time.Second, func() bool {
-		return scheduler.Status("b") == statusQueued
+	waitFor(t, "b 开始运行", time.Second, func() bool {
+		return scheduler.Status("b") == statusRunning
 	})
 
 	if scheduler.Enqueue("a") {
 		t.Fatal("运行中的任务不应重复入队")
 	}
 	if scheduler.Enqueue("b") {
-		t.Fatal("排队中的任务不应重复入队")
+		t.Fatal("运行中的任务不应重复入队")
 	}
 	if scheduler.Enqueue("missing") {
 		t.Fatal("不存在的任务不应入队")
@@ -374,55 +328,44 @@ func TestDuplicateEnqueuePrevented(t *testing.T) {
 	waitFor(t, "两个任务完成", 2*time.Second, func() bool {
 		return scheduler.Status("a") == statusIdle && scheduler.Status("b") == statusIdle
 	})
-
-	if !scheduler.Enqueue("a") {
-		t.Fatal("空闲任务应能手动入队")
-	}
-	if scheduler.Enqueue("a") {
-		t.Fatal("已入队任务不应再次入队")
-	}
-	if !scheduler.Cancel("a") {
-		t.Fatal("取消排队任务应返回 true")
-	}
-	if got := scheduler.Status("a"); got != statusIdle {
-		t.Fatalf("取消排队后 a 状态 = %q, 期望 idle", got)
-	}
 }
 
-func TestCancelQueuedTask(t *testing.T) {
-	clock := newFakeClock(at(2026, 12, 8, 10, 0))
-	store := newTestStore(t)
-	createTestTask(t, store, "a", true, "1h")
-	createTestTask(t, store, "b", true, "1h")
+// newQueueTestScheduler 构造一个已启动但没有调度循环的调度器，用于稳定验证
+// 排队状态与取消逻辑。
+func newQueueTestScheduler(ids ...string) *Scheduler {
+	s := &Scheduler{
+		notify:    make(chan struct{}, 1),
+		tasks:     make(map[string]*taskEntry, len(ids)),
+		lifecycle: context.Background(),
+		started:   true,
+	}
+	for _, id := range ids {
+		s.tasks[id] = &taskEntry{task: config.Task{ID: id}, status: statusIdle}
+	}
+	return s
+}
 
-	runner := newGateRunner()
-	scheduler := New(testOptions(store, clock, runner))
-	startScheduler(t, scheduler)
+func TestQueueDuplicateAndCancel(t *testing.T) {
+	scheduler := newQueueTestScheduler("b")
 
-	receiveTask(t, runner.started, 2*time.Second, "a")
+	if !scheduler.Enqueue("b") {
+		t.Fatal("空闲任务应能入队")
+	}
+	if scheduler.Enqueue("b") {
+		t.Fatal("排队中的任务不应重复入队")
+	}
+	if scheduler.Enqueue("missing") {
+		t.Fatal("不存在的任务不应入队")
+	}
+	if got := scheduler.Status("b"); got != statusQueued {
+		t.Fatalf("b 状态 = %q, 期望 queued", got)
+	}
+
 	if !scheduler.Cancel("b") {
 		t.Fatal("取消排队任务应返回 true")
 	}
 	if got := scheduler.Status("b"); got != statusIdle {
-		t.Fatalf("b 状态 = %q, 期望 idle", got)
-	}
-
-	close(runner.release)
-	waitFor(t, "a 完成", 2*time.Second, func() bool {
-		return scheduler.Status("a") == statusIdle
-	})
-
-	// 等待若干调度轮询，确认 b 不会再执行。
-	for i := 0; i < 20; i++ {
-		select {
-		case id := <-runner.started:
-			t.Fatalf("任务 %s 不应再执行", id)
-		default:
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if state := taskState(t, store, "b"); state.LastStatus != "" {
-		t.Fatalf("b 的 last_status = %q, 期望为空", state.LastStatus)
+		t.Fatalf("取消排队后 b 状态 = %q, 期望 idle", got)
 	}
 }
 
@@ -476,29 +419,6 @@ func TestCancelRunningTask(t *testing.T) {
 	}
 	if want := now.Add(time.Hour); !next.Equal(want) {
 		t.Fatalf("下次运行时间 = %v, 期望 %v", next, want)
-	}
-}
-
-// ---------- 并行 ----------
-
-func TestParallelExecution(t *testing.T) {
-	clock := newFakeClock(at(2026, 12, 8, 10, 0))
-	store := newTestStore(t)
-	createTestTask(t, store, "a", true, "1h")
-	createTestTask(t, store, "b", true, "1h")
-
-	runner := newBarrierRunner()
-	opts := testOptions(store, clock, runner)
-	opts.Mode = "parallel"
-	opts.MaxParallel = 2
-	scheduler := New(opts)
-	startScheduler(t, scheduler)
-
-	for i := 0; i < 2; i++ {
-		receiveTask(t, runner.done, 3*time.Second, "")
-	}
-	if got := runner.max(); got != 2 {
-		t.Fatalf("并行模式最大并发 = %d, 期望 2", got)
 	}
 }
 
@@ -797,12 +717,6 @@ func TestStartValidation(t *testing.T) {
 	}
 	if err := New(Options{Store: store, Now: clock.Now}).Start(context.Background()); err == nil {
 		t.Fatal("缺少 Runner 时 Start 应报错")
-	}
-	badMode := New(Options{
-		Store: store, Runner: newChannelRunner(), Mode: "bogus", Now: clock.Now,
-	})
-	if err := badMode.Start(context.Background()); err == nil {
-		t.Fatal("非法模式时 Start 应报错")
 	}
 
 	scheduler := New(Options{
