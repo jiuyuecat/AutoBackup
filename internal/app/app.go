@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"autobackup/internal/backup/full"
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
@@ -85,7 +86,9 @@ func Run(ctx context.Context, opts Options) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	runner := newDemoRunner(bus, logger)
+	engine := full.New(full.Options{Log: logger, Bus: bus})
+	cleanupFullTasks(runCtx, store, engine, logger)
+	runner := newBackupRunner(store, engine, logger)
 	sched := scheduler.New(scheduler.Options{
 		Store:       store,
 		Log:         logger,
@@ -111,7 +114,12 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	handler := web.New(web.Options{Bus: bus, Version: version.Version}).Handler()
+	handler := web.New(web.Options{
+		Bus:     bus,
+		Version: version.Version,
+		Store:   store,
+		Sched:   sched,
+	}).Handler()
 	runErr := serveHTTP(runCtx, logger, handler, addr)
 
 	// 先取消内部上下文，确保调度器与同步协程都退出后再返回，
