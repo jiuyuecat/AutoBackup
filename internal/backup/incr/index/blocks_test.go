@@ -1,0 +1,266 @@
+package index
+
+import (
+	"context"
+	"errors"
+	"testing"
+)
+
+func TestBlockSetCRUDAndUnique(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+
+	bs := &BlockSet{Length: 100, FullHash: "full-hash"}
+	if err := d.InsertBlockSet(ctx, bs); err != nil {
+		t.Fatalf("写入块序列失败: %v", err)
+	}
+	if bs.ID == 0 {
+		t.Fatal("块序列未回填 ID")
+	}
+
+	found, err := d.FindBlockSet(ctx, "full-hash", 100)
+	if err != nil {
+		t.Fatalf("按内容查找块序列失败: %v", err)
+	}
+	if found.ID != bs.ID {
+		t.Fatalf("查找到的块序列 ID = %d，期望 %d", found.ID, bs.ID)
+	}
+	if _, err := d.FindBlockSet(ctx, "full-hash", 101); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("长度不匹配时错误 = %v，期望 ErrNotFound", err)
+	}
+
+	got, err := d.GetBlockSet(ctx, bs.ID)
+	if err != nil {
+		t.Fatalf("按 ID 读取块序列失败: %v", err)
+	}
+	if got.FullHash != "full-hash" || got.Length != 100 {
+		t.Fatalf("读取的块序列 = %+v", got)
+	}
+
+	if err := d.InsertBlockSet(ctx, &BlockSet{Length: 100, FullHash: "full-hash"}); err == nil {
+		t.Fatal("重复 (full_hash,length) 应触发唯一约束")
+	}
+	if err := d.InsertBlockSet(ctx, &BlockSet{Length: 101, FullHash: "full-hash"}); err != nil {
+		t.Fatalf("同 hash 不同长度应允许插入: %v", err)
+	}
+
+	if _, err := d.GetBlockSet(ctx, 999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetBlockSet 错误 = %v，期望 ErrNotFound", err)
+	}
+}
+
+func TestBlockSetEntriesAndBlockListHashes(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+
+	volume := insertTestVolume(t, d, "dblock-1.zip", "blocks")
+	blockA := insertTestBlock(t, d, "block-a", 32, volume.ID)
+	blockB := insertTestBlock(t, d, "block-b", 32, volume.ID)
+	bs := &BlockSet{Length: 64, FullHash: "full"}
+	if err := d.InsertBlockSet(ctx, bs); err != nil {
+		t.Fatalf("写入块序列失败: %v", err)
+	}
+
+	// 故意逆序写入，验证按 idx 排序。
+	if err := d.InsertBlockSetEntry(ctx, bs.ID, 1, blockB.ID); err != nil {
+		t.Fatalf("写入块序列条目失败: %v", err)
+	}
+	if err := d.InsertBlockSetEntry(ctx, bs.ID, 0, blockA.ID); err != nil {
+		t.Fatalf("写入块序列条目失败: %v", err)
+	}
+	if err := d.InsertBlockSetEntry(ctx, bs.ID, 0, blockB.ID); err == nil {
+		t.Fatal("重复 (blockset_id,idx) 应触发主键约束")
+	}
+
+	entries, err := d.ListBlockSetEntries(ctx, bs.ID)
+	if err != nil {
+		t.Fatalf("读取块序列条目失败: %v", err)
+	}
+	if len(entries) != 2 || entries[0].Idx != 0 || entries[0].BlockID != blockA.ID ||
+		entries[1].Idx != 1 || entries[1].BlockID != blockB.ID {
+		t.Fatalf("块序列条目 = %+v", entries)
+	}
+
+	if err := d.InsertBlockListHash(ctx, bs.ID, 1, "list-b"); err != nil {
+		t.Fatalf("写入 blocklist 哈希失败: %v", err)
+	}
+	if err := d.InsertBlockListHash(ctx, bs.ID, 0, "list-a"); err != nil {
+		t.Fatalf("写入 blocklist 哈希失败: %v", err)
+	}
+	hashes, err := d.ListBlockListHashes(ctx, bs.ID)
+	if err != nil {
+		t.Fatalf("读取 blocklist 哈希失败: %v", err)
+	}
+	if len(hashes) != 2 || hashes[0].Idx != 0 || hashes[0].Hash != "list-a" ||
+		hashes[1].Idx != 1 || hashes[1].Hash != "list-b" {
+		t.Fatalf("blocklist 哈希 = %+v", hashes)
+	}
+}
+
+func TestBlockSetDeleteCascades(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+
+	volume := insertTestVolume(t, d, "dblock-1.zip", "blocks")
+	block := insertTestBlock(t, d, "block-a", 32, volume.ID)
+	bs := &BlockSet{Length: 32, FullHash: "full"}
+	if err := d.InsertBlockSet(ctx, bs); err != nil {
+		t.Fatalf("写入块序列失败: %v", err)
+	}
+	if err := d.InsertBlockSetEntry(ctx, bs.ID, 0, block.ID); err != nil {
+		t.Fatalf("写入块序列条目失败: %v", err)
+	}
+	if err := d.InsertBlockListHash(ctx, bs.ID, 0, "list-a"); err != nil {
+		t.Fatalf("写入 blocklist 哈希失败: %v", err)
+	}
+
+	if err := d.DeleteBlockSet(ctx, bs.ID); err != nil {
+		t.Fatalf("删除块序列失败: %v", err)
+	}
+
+	entries, err := d.ListBlockSetEntries(ctx, bs.ID)
+	if err != nil {
+		t.Fatalf("删除后读取块序列条目失败: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("blocksetentry 未级联删除: %+v", entries)
+	}
+	hashes, err := d.ListBlockListHashes(ctx, bs.ID)
+	if err != nil {
+		t.Fatalf("删除后读取 blocklist 哈希失败: %v", err)
+	}
+	if len(hashes) != 0 {
+		t.Fatalf("blocklisthash 未级联删除: %+v", hashes)
+	}
+	if _, err := d.GetBlockSet(ctx, bs.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("删除后读取块序列错误 = %v，期望 ErrNotFound", err)
+	}
+	if err := d.DeleteBlockSet(ctx, bs.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("重复删除块序列错误 = %v，期望 ErrNotFound", err)
+	}
+
+	// 级联不应删除 block 行。
+	if _, err := d.GetBlock(ctx, block.ID); err != nil {
+		t.Fatalf("删除块序列不应删除 block: %v", err)
+	}
+}
+
+func TestBlockCRUD(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+
+	volume1 := insertTestVolume(t, d, "dblock-1.zip", "blocks")
+	volume2 := insertTestVolume(t, d, "dblock-2.zip", "blocks")
+
+	blockA := insertTestBlock(t, d, "hash-a", 10, volume1.ID)
+	blockB := insertTestBlock(t, d, "hash-b", 10, volume1.ID)
+	// 同 hash 不同 size 是合法的（blocklist 与数据块理论上可能同前缀）。
+	blockC := insertTestBlock(t, d, "hash-a", 11, volume1.ID)
+
+	if err := d.InsertBlock(ctx, &Block{Hash: "hash-a", Size: 10, VolumeID: volume1.ID}); err == nil {
+		t.Fatal("重复 (hash,size) 应触发唯一约束")
+	}
+
+	found, err := d.FindBlock(ctx, "hash-a", 11)
+	if err != nil {
+		t.Fatalf("按 hash/size 查找块失败: %v", err)
+	}
+	if found.ID != blockC.ID {
+		t.Fatalf("查找到的块 ID = %d，期望 %d", found.ID, blockC.ID)
+	}
+	if _, err := d.FindBlock(ctx, "hash-a", 12); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FindBlock 错误 = %v，期望 ErrNotFound", err)
+	}
+	if _, err := d.GetBlock(ctx, blockB.ID); err != nil {
+		t.Fatalf("按 ID 读取块失败: %v", err)
+	}
+
+	blocks, err := d.ListBlocksByVolume(ctx, volume1.ID)
+	if err != nil {
+		t.Fatalf("读取卷内块失败: %v", err)
+	}
+	if len(blocks) != 3 || blocks[0].ID != blockA.ID || blocks[2].ID != blockC.ID {
+		t.Fatalf("卷内块列表 = %+v", blocks)
+	}
+
+	if err := d.UpdateBlockVolume(ctx, blockA.ID, volume2.ID); err != nil {
+		t.Fatalf("迁移块到新卷失败: %v", err)
+	}
+	got, err := d.GetBlock(ctx, blockA.ID)
+	if err != nil {
+		t.Fatalf("读取迁移后的块失败: %v", err)
+	}
+	if got.VolumeID != volume2.ID {
+		t.Fatalf("块卷 ID = %d，期望 %d", got.VolumeID, volume2.ID)
+	}
+	blocks, err = d.ListBlocksByVolume(ctx, volume1.ID)
+	if err != nil {
+		t.Fatalf("读取卷内块失败: %v", err)
+	}
+	if len(blocks) != 2 {
+		t.Fatalf("卷 1 剩余块数量 = %d，期望 2", len(blocks))
+	}
+	if err := d.UpdateBlockVolume(ctx, 999, volume2.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("迁移不存在的块错误 = %v，期望 ErrNotFound", err)
+	}
+
+	if err := d.DeleteBlock(ctx, blockB.ID); err != nil {
+		t.Fatalf("删除块失败: %v", err)
+	}
+	if _, err := d.GetBlock(ctx, blockB.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("删除后读取块错误 = %v，期望 ErrNotFound", err)
+	}
+	if err := d.DeleteBlock(ctx, blockB.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("重复删除块错误 = %v，期望 ErrNotFound", err)
+	}
+}
+
+func TestListUnreferencedBlocks(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+
+	volume := insertTestVolume(t, d, "dblock-1.zip", "blocks")
+	referenced := insertTestBlock(t, d, "hash-ref", 32, volume.ID)
+	unreferenced := insertTestBlock(t, d, "hash-orphan", 32, volume.ID)
+	blockList := insertTestBlock(t, d, "list-hash", 32, volume.ID)
+	// 与 blocklisthash 同 hash、不同 size：第 12 节按 hash 判断存活，
+	// 因此也不应列为未引用。
+	blockListTwin := insertTestBlock(t, d, "list-hash", 64, volume.ID)
+
+	bs := &BlockSet{Length: 32, FullHash: "full"}
+	if err := d.InsertBlockSet(ctx, bs); err != nil {
+		t.Fatalf("写入块序列失败: %v", err)
+	}
+	if err := d.InsertBlockSetEntry(ctx, bs.ID, 0, referenced.ID); err != nil {
+		t.Fatalf("写入块序列条目失败: %v", err)
+	}
+	if err := d.InsertBlockListHash(ctx, bs.ID, 0, "list-hash"); err != nil {
+		t.Fatalf("写入 blocklist 哈希失败: %v", err)
+	}
+
+	blocks, err := d.ListUnreferencedBlocks(ctx)
+	if err != nil {
+		t.Fatalf("查询未引用块失败: %v", err)
+	}
+	if len(blocks) != 1 {
+		t.Fatalf("未引用块 = %+v，期望只有 %q", blocks, "hash-orphan")
+	}
+	if blocks[0].ID != unreferenced.ID {
+		t.Fatalf("未引用块 ID = %d，期望 %d", blocks[0].ID, unreferenced.ID)
+	}
+	for _, b := range blocks {
+		if b.ID == referenced.ID || b.ID == blockList.ID || b.ID == blockListTwin.ID {
+			t.Fatalf("被引用的块被误报为未引用: %+v", b)
+		}
+	}
+
+	// 空库返回空切片。
+	fresh := openTestDB(t)
+	empty, err := fresh.ListUnreferencedBlocks(ctx)
+	if err != nil {
+		t.Fatalf("空库查询未引用块失败: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("空库未引用块 = %+v", empty)
+	}
+}
