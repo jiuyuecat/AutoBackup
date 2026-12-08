@@ -169,19 +169,20 @@ func (e *Engine) prepare(ctx context.Context, req Request, task config.Task) (*r
 	selected, warnings := selectFileLookups(all, req.Paths)
 
 	r := &restoreRun{
-		db:       db,
-		fileSet:  fileSet,
-		taskID:   e.taskID,
-		root:     root,
-		conflict: e.conflict,
-		log:      e.log,
-		bus:      e.bus,
-		entries:  selected,
-		report:   Report{Warnings: warnings, Errors: []string{}},
-		seenFold: make(map[string]string),
-		dirRemap: make(map[string]string),
-		checked:  make(map[string]bool),
-		blocks:   newBlockStore(volumeDir),
+		db:              db,
+		fileSet:         fileSet,
+		taskID:          e.taskID,
+		root:            root,
+		conflict:        e.conflict,
+		caseInsensitive: fsutil.CaseInsensitiveFS(root),
+		log:             e.log,
+		bus:             e.bus,
+		entries:         selected,
+		report:          Report{Warnings: warnings, Errors: []string{}},
+		seenFold:        make(map[string]string),
+		dirRemap:        make(map[string]string),
+		checked:         make(map[string]bool),
+		blocks:          newBlockStore(volumeDir),
 	}
 	for _, f := range selected {
 		if f.Type != "file" {
@@ -350,8 +351,10 @@ type restoreRun struct {
 
 	root     string
 	conflict string
-	log      *logfile.Logger
-	bus      *state.Bus
+	// caseInsensitive 在 prepare 时探测一次，避免每个条目创建探测文件。
+	caseInsensitive bool
+	log             *logfile.Logger
+	bus             *state.Bus
 
 	entries []index.FileLookup
 

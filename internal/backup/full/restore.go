@@ -130,7 +130,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreReport, error) {
 	}
 	run.progress("")
 
-	caseInsensitive := restoreIsCaseInsensitive(target)
+	caseInsensitive := fsutil.CaseInsensitiveFS(target)
 	seenCase := make(map[string]string)
 	dirs := make(map[string]fsutil.Meta)
 
@@ -705,25 +705,4 @@ func restoreFilePerm(file *zip.File) os.FileMode {
 		return 0o644
 	}
 	return perm
-}
-
-// restoreIsCaseInsensitive 通过创建探测文件并检查不同大小写的路径是否存在，
-// 判断目标目录所在文件系统是否不区分大小写。探测文件立即删除；失败时按区分
-// 大小写处理（保守策略，不会误删 zip 条目）。
-func restoreIsCaseInsensitive(dir string) bool {
-	file, err := os.CreateTemp(dir, ".autobackup-case-AbCd-*")
-	if err != nil {
-		return false
-	}
-	path := file.Name()
-	_ = file.Close()
-	defer func() { _ = os.Remove(path) }()
-
-	base := filepath.Base(path)
-	lower := strings.ToLower(base)
-	if lower == base {
-		return false
-	}
-	_, err = os.Lstat(filepath.Join(dir, lower))
-	return err == nil
 }

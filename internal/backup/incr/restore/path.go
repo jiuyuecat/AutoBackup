@@ -104,7 +104,7 @@ func (r *restoreRun) applyDirRemap(rel string) string {
 // 先处理的条目保留，后来者报告冲突；Windows 的 EqualFold 与 ToLower 在
 // 文件名常用字符上等价。
 func (r *restoreRun) caseConflict(rel string) (string, bool) {
-	if !caseInsensitiveTarget {
+	if !r.caseInsensitive {
 		return "", false
 	}
 	folded := strings.ToLower(rel)

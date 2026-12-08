@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Meta 是平台无关的文件元数据快照，用于写入清单与索引库。
@@ -83,6 +84,28 @@ func ApplyMeta(path string, meta Meta) []error {
 		return nil
 	}
 	return applyMeta(path, meta)
+}
+
+// CaseInsensitiveFS 用临时探测文件判断 dir 所在文件系统是否区分大小写。
+//
+// 探测失败或目录不可写时按区分大小写处理（保守策略，不会误合并路径）。
+// Windows 通常返回 true；Linux ext4/xfs 等通常返回 false。
+func CaseInsensitiveFS(dir string) bool {
+	file, err := os.CreateTemp(dir, ".autobackup-case-AbCd-*")
+	if err != nil {
+		return false
+	}
+	path := file.Name()
+	_ = file.Close()
+	defer func() { _ = os.Remove(path) }()
+
+	base := filepath.Base(path)
+	lower := strings.ToLower(base)
+	if lower == base {
+		return false
+	}
+	_, err = os.Lstat(filepath.Join(dir, lower))
+	return err == nil
 }
 
 // openLockFile 创建锁文件及其父目录（Unix 权限 0700/0600），不自动加锁。
