@@ -11,6 +11,10 @@ import type {
   ActiveProgress,
   BatchResult,
   LogEntry,
+  RestoreEntryType,
+  RestoreFileEntry,
+  RestoreJob,
+  RestoreVersion,
   RunRecord,
   StateSnapshot,
   TaskDTO,
@@ -228,6 +232,150 @@ function seed(): void {
 
 seed()
 
+// ---- 恢复 mock：版本、文件树、恢复任务队列 ----
+
+const versionsByTask = new Map<string, RestoreVersion[]>()
+const filesByTaskVersion = new Map<string, RestoreFileEntry[]>()
+const restoreJobs = new Map<string, RestoreJob>()
+const restoreFiles = new Map<string, RestoreFileEntry[]>()
+const restoreIntervals = new Map<string, ReturnType<typeof setInterval>>()
+const restoreTimeouts = new Map<string, ReturnType<typeof setTimeout>>()
+let restoreCounter = 0
+
+function fileEntry(
+  path: string,
+  type: RestoreEntryType,
+  size = 0,
+  ageMs = 0,
+  linkTarget = '',
+): RestoreFileEntry {
+  return {
+    path,
+    type,
+    size,
+    mtime_ns: (Date.now() - ageMs) * 1_000_000,
+    mode: type === 'dir' ? 0o755 : 0o644,
+    attrs: 0,
+    uid: 0,
+    gid: 0,
+    link_target: linkTarget,
+  }
+}
+
+function sortFileEntries(entries: RestoreFileEntry[]): RestoreFileEntry[] {
+  return [...entries].sort((a, b) => a.path.localeCompare(b.path))
+}
+
+function fullFileSet(index: number): RestoreFileEntry[] {
+  const age = index * 3_600_000
+  const entries: RestoreFileEntry[] = [
+    fileEntry('server.properties', 'file', 928, age + 20_000),
+    fileEntry('world', 'dir', 0, age + 30_000),
+    fileEntry('world/level.dat', 'file', 2_048, age + 18_000),
+    fileEntry('world/region', 'dir', 0, age + 30_000),
+    fileEntry('world/data', 'dir', 0, age + 30_000),
+    fileEntry('mods', 'dir', 0, age + 30_000),
+    fileEntry('config', 'dir', 0, age + 30_000),
+    fileEntry('config/settings.json', 'file', 1_536, age + 12_000),
+  ]
+  for (let i = 0; i < 24; i += 1) {
+    entries.push(
+      fileEntry(
+        `world/region/r.${i}.${i % 3}.mca`,
+        'file',
+        1_200_000 + i * 4096,
+        age + i * 1_000,
+      ),
+    )
+  }
+  for (let i = 0; i < 6; i += 1) {
+    entries.push(fileEntry(`world/data/map_${i}.dat`, 'file', 8_192 + i * 512, age + i * 800))
+  }
+  for (let i = 0; i < 5; i += 1) {
+    entries.push(fileEntry(`mods/fabric-api-0.${i}.jar`, 'file', 450_000 + i * 20_000, age + i * 900))
+  }
+  return sortFileEntries(entries)
+}
+
+function incrementalFileSet(versionId: number): RestoreFileEntry[] {
+  const age = (4 - versionId) * 3_600_000
+  const entries: RestoreFileEntry[] = [
+    fileEntry('Photos', 'dir', 0, age + 30_000),
+    fileEntry('Photos/2026', 'dir', 0, age + 30_000),
+    fileEntry('Photos/2026/01', 'dir', 0, age + 30_000),
+    fileEntry('Photos/2026/02', 'dir', 0, age + 30_000),
+    fileEntry('Photos/raw', 'dir', 0, age + 30_000),
+    fileEntry('Photos/notes.txt', 'file', 512, age + 10_000),
+    fileEntry('Photos/raw/locked.raw', 'file', 4_194_304, age + 9_000),
+  ]
+  for (let i = 0; i < 8; i += 1) {
+    entries.push(
+      fileEntry(`Photos/2026/01/IMG_00${i}.jpg`, 'file', 2_400_000 + i * 25_000, age + i * 700),
+    )
+  }
+  if (versionId >= 2) {
+    for (let i = 0; i < 5; i += 1) {
+      entries.push(
+        fileEntry(`Photos/2026/02/IMG_10${i}.jpg`, 'file', 2_800_000 + i * 30_000, age + i * 600),
+      )
+    }
+  }
+  if (versionId >= 3) {
+    entries.push(fileEntry('Photos/latest', 'symlink', 0, age + 5_000, '2026/02'))
+  }
+  return sortFileEntries(entries)
+}
+
+function fileStats(entries: RestoreFileEntry[]): { fileCount: number; totalSize: number } {
+  let fileCount = 0
+  let totalSize = 0
+  for (const entry of entries) {
+    if (entry.type === 'file') {
+      fileCount += 1
+      totalSize += entry.size
+    }
+  }
+  return { fileCount, totalSize }
+}
+
+function seedRestoreData(): void {
+  const fullVersions: RestoreVersion[] = []
+  const fullSpecs = [
+    { name: 'dfk_20261208_020000.zip', mtime: '2026.12.8 2:00', size: 34_603_008 },
+    { name: 'dfk_20261207_020000.zip', mtime: '2026.12.7 2:00', size: 33_554_432 },
+    { name: 'dfk_20261206_020000.zip', mtime: '2026.12.6 2:00', size: 32_505_856 },
+  ]
+  fullSpecs.forEach((spec, index) => {
+    fullVersions.push({ kind: 'full', ...spec })
+    filesByTaskVersion.set(`full:${spec.name}`, fullFileSet(index))
+  })
+  versionsByTask.set('dfk', fullVersions)
+
+  const incrementalVersions: RestoreVersion[] = []
+  const incrementalSpecs = [
+    { id: 3, timestamp: '2026-12-08T03:00:00Z', display: '2026.12.8 3:00' },
+    { id: 2, timestamp: '2026-12-07T03:00:00Z', display: '2026.12.7 3:00' },
+    { id: 1, timestamp: '2026-12-06T03:00:00Z', display: '2026.12.6 3:00' },
+  ]
+  for (const spec of incrementalSpecs) {
+    const entries = incrementalFileSet(spec.id)
+    filesByTaskVersion.set(`incremental:${spec.id}`, entries)
+    const stats = fileStats(entries)
+    incrementalVersions.push({
+      kind: 'incremental',
+      id: spec.id,
+      timestamp: spec.timestamp,
+      display: spec.display,
+      file_count: stats.fileCount,
+      total_size: stats.totalSize,
+      source_os: 'windows',
+    })
+  }
+  versionsByTask.set('photos', incrementalVersions)
+}
+
+seedRestoreData()
+
 function isRunning(status: string): boolean {
   return [
     'queued',
@@ -365,6 +513,159 @@ function cancelRun(id: string): string | undefined {
   if (!isRunning(task.status)) return undefined
   finishRun(id, true)
   return undefined
+}
+
+interface RestoreStartResult {
+  jobId?: string
+  error?: string
+}
+
+function startMockRestore(task: TaskDTO, body: Record<string, unknown>): RestoreStartResult {
+  const target = str(body.target_dir).trim()
+  if (!isAbsolutePath(target)) {
+    return { error: '恢复目标必须是绝对路径' }
+  }
+  const conflict = str(body.conflict)
+  if (conflict !== 'overwrite' && conflict !== 'skip' && conflict !== 'rename') {
+    return { error: '冲突策略必须是 overwrite、skip 或 rename' }
+  }
+
+  let versionLabel = ''
+  let entries: RestoreFileEntry[] = []
+  if (task.type === 'full') {
+    const version = str(body.version).trim()
+    if (version === '') return { error: '请选择要恢复的 zip 文件' }
+    entries = filesByTaskVersion.get(`full:${version}`) ?? []
+    if (entries.length === 0) return { error: '找不到指定的 zip 备份' }
+    versionLabel = version
+  } else {
+    const versionId = num(body.version_id, 0)
+    if (!Number.isInteger(versionId) || versionId <= 0) {
+      return { error: '请选择要恢复的版本' }
+    }
+    const all = filesByTaskVersion.get(`incremental:${versionId}`) ?? []
+    if (all.length === 0) return { error: '找不到指定的版本' }
+    const paths = Array.isArray(body.paths)
+      ? body.paths
+          .map((value) => str(value).trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
+          .filter((value) => value !== '')
+      : []
+    if (paths.length > 0) {
+      entries = all.filter((entry) =>
+        paths.some(
+          (path) => entry.path === path || entry.path.startsWith(`${path}/`),
+        ),
+      )
+      if (entries.length === 0) return { error: '选择的内容在该版本中不存在' }
+    } else {
+      entries = all
+    }
+    versionLabel = `v${versionId}`
+  }
+
+  const fileEntries = entries.filter((entry) => entry.type !== 'dir')
+  const filesTotal = fileEntries.length
+  const bytesTotal = fileEntries.reduce((sum, entry) => sum + entry.size, 0)
+  const id = `restore-${Date.now()}-${(restoreCounter += 1)}`
+  const job: RestoreJob = {
+    id,
+    task_id: task.id,
+    job_kind: 'restore',
+    status: 'queued',
+    phase: 'queued',
+    files_total: filesTotal,
+    files_done: 0,
+    bytes_total: bytesTotal,
+    bytes_done: 0,
+    current_file: '',
+    restored: 0,
+    skipped: 0,
+    warnings: [],
+    warning_count: 0,
+    error: '',
+    started_at: new Date().toISOString(),
+    finished_at: '',
+  }
+  restoreJobs.set(id, job)
+  restoreFiles.set(id, fileEntries)
+  const timeout = setTimeout(() => beginMockRestore(id), 350)
+  restoreTimeouts.set(id, timeout)
+  appendLog(
+    'INFO',
+    `[恢复] ${task.id} ${versionLabel} → ${target}，${filesTotal} 个文件，策略 ${conflict}`,
+  )
+  return { jobId: id }
+}
+
+function beginMockRestore(id: string): void {
+  restoreTimeouts.delete(id)
+  const job = restoreJobs.get(id)
+  if (job === undefined || job.status !== 'queued') return
+  job.status = 'running'
+  job.phase = 'restoring'
+  const interval = setInterval(() => tickMockRestore(id), 500)
+  restoreIntervals.set(id, interval)
+}
+
+function tickMockRestore(id: string): void {
+  const job = restoreJobs.get(id)
+  if (job === undefined) return
+  const files = restoreFiles.get(id) ?? []
+  const step = Math.max(1, Math.ceil(job.files_total / 8))
+  job.files_done = Math.min(job.files_total, job.files_done + step)
+  job.current_file = files[Math.max(0, job.files_done - 1)]?.path ?? ''
+  let bytes = 0
+  for (let i = 0; i < job.files_done && i < files.length; i += 1) {
+    bytes += files[i].size
+  }
+  job.bytes_done = Math.min(job.bytes_total, bytes)
+  job.phase = job.files_done >= job.files_total ? 'finalizing' : 'restoring'
+  if (job.files_done >= job.files_total) {
+    finishMockRestore(id, false)
+  } else {
+    broadcast()
+  }
+}
+
+function finishMockRestore(id: string, cancelled: boolean): void {
+  const interval = restoreIntervals.get(id)
+  if (interval !== undefined) clearInterval(interval)
+  restoreIntervals.delete(id)
+  const timeout = restoreTimeouts.get(id)
+  if (timeout !== undefined) clearTimeout(timeout)
+  restoreTimeouts.delete(id)
+
+  const job = restoreJobs.get(id)
+  restoreFiles.delete(id)
+  if (job === undefined) return
+  job.status = cancelled ? 'cancelled' : 'done'
+  job.phase = cancelled ? 'cancelled' : 'done'
+  job.finished_at = new Date().toISOString()
+  job.current_file = ''
+  if (cancelled) {
+    job.restored = job.files_done
+    appendLog('WARN', `[恢复] ${job.task_id} 已取消，已恢复 ${job.restored} 个文件`)
+    return
+  }
+  job.files_done = job.files_total
+  job.bytes_done = job.bytes_total
+  job.restored = job.files_total
+  job.warnings = ['示例警告：1 个符号链接或只读属性按目标系统规则处理。']
+  job.warning_count = job.warnings.length
+  appendLog(
+    'INFO',
+    `[恢复] ${job.task_id} 完成，恢复 ${job.restored} 个文件，跳过 ${job.skipped} 个`,
+  )
+}
+
+function cancelMockRestore(id: string): boolean {
+  const job = restoreJobs.get(id)
+  if (job === undefined) return false
+  if (job.status === 'done' || job.status === 'error' || job.status === 'cancelled') {
+    return true
+  }
+  finishMockRestore(id, true)
+  return true
 }
 
 function str(value: unknown): string {
@@ -640,6 +941,35 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
+  const restoreMatch = /^\/api\/restore\/([^/]+)(?:\/(cancel))?$/.exec(path)
+  if (restoreMatch !== null) {
+    const jobId = decodeID(restoreMatch[1])
+    const action = restoreMatch[2] ?? ''
+    if (action === 'cancel') {
+      if (method !== 'POST') {
+        sendError(res, 405, 'method not allowed')
+        return
+      }
+      if (!cancelMockRestore(jobId)) {
+        sendError(res, 404, '恢复任务不存在')
+        return
+      }
+      sendJSON(res, 200, { ok: true })
+      return
+    }
+    if (method !== 'GET') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const job = restoreJobs.get(jobId)
+    if (job === undefined) {
+      sendError(res, 404, '恢复任务不存在')
+      return
+    }
+    sendJSON(res, 200, { ok: true, job: { ...job, warnings: [...job.warnings] } })
+    return
+  }
+
   if (path === '/api/tasks') {
     if (method === 'GET') {
       const list = [...tasks.values()].sort((a, b) => a.id.localeCompare(b.id))
@@ -684,7 +1014,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
-  const match = /^\/api\/tasks\/([^/]+)(?:\/(run|cancel|runs))?$/.exec(path)
+  const match = /^\/api\/tasks\/([^/]+)(?:\/(run|cancel|runs|versions|files|restore))?$/.exec(path)
   if (match === null) {
     sendError(res, 404, 'not found')
     return
@@ -692,6 +1022,85 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
   const id = decodeID(match[1])
   const action = match[2] ?? ''
   const task = tasks.get(id)
+
+  if (action === 'versions') {
+    if (method !== 'GET') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    if (task === undefined) {
+      sendError(res, 404, '任务不存在')
+      return
+    }
+    sendJSON(res, 200, { ok: true, versions: versionsByTask.get(id) ?? [] })
+    return
+  }
+
+  if (action === 'files') {
+    if (method !== 'GET') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    if (task === undefined) {
+      sendError(res, 404, '任务不存在')
+      return
+    }
+    const versionParam = (url.searchParams.get('version') ?? '').trim()
+    if (versionParam === '') {
+      sendError(res, 400, '缺少 version 参数')
+      return
+    }
+    const key =
+      task.type === 'full'
+        ? `full:${versionParam}`
+        : `incremental:${Math.trunc(Number(versionParam))}`
+    const all = filesByTaskVersion.get(key)
+    if (all === undefined) {
+      sendError(res, 404, '找不到指定版本的文件清单')
+      return
+    }
+    const prefix = (url.searchParams.get('path') ?? '')
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '')
+    const matched =
+      prefix === ''
+        ? all
+        : all.filter((entry) => entry.path === prefix || entry.path.startsWith(`${prefix}/`))
+    const offset = Math.max(
+      0,
+      Math.trunc(Number(url.searchParams.get('offset') ?? '0')) || 0,
+    )
+    const rawLimit = Number(url.searchParams.get('limit') ?? '200')
+    const limit = Math.max(
+      1,
+      Math.min(1000, Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 200),
+    )
+    sendJSON(res, 200, {
+      ok: true,
+      files: matched.slice(offset, offset + limit),
+      total: matched.length,
+    })
+    return
+  }
+
+  if (action === 'restore') {
+    if (method !== 'POST') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    if (task === undefined) {
+      sendError(res, 404, '任务不存在')
+      return
+    }
+    const body = await readJSON(req)
+    const result = startMockRestore(task, body)
+    if (result.error !== undefined) {
+      sendError(res, 400, result.error)
+      return
+    }
+    sendJSON(res, 202, { ok: true, job_id: result.jobId ?? '' })
+    return
+  }
 
   if (action === 'runs') {
     if (method !== 'GET') {
@@ -824,6 +1233,10 @@ export function mockApiPlugin(): Plugin {
           if (timer.timeout !== undefined) clearTimeout(timer.timeout)
         }
         timers.clear()
+        for (const interval of restoreIntervals.values()) clearInterval(interval)
+        restoreIntervals.clear()
+        for (const timeout of restoreTimeouts.values()) clearTimeout(timeout)
+        restoreTimeouts.clear()
         for (const client of sseClients) client.end()
         sseClients.clear()
       })

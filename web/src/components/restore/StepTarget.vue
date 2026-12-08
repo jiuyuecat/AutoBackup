@@ -1,0 +1,77 @@
+<script setup lang="ts">
+import type { RestoreConflict } from '../../api/types'
+
+defineProps<{
+  modelValue: string
+  conflict: RestoreConflict
+  backupTarget: string
+  error: string
+}>()
+
+const emit = defineEmits<{
+  (event: 'update:modelValue', value: string): void
+  (event: 'update:conflict', value: RestoreConflict): void
+}>()
+
+const conflictOptions: { value: RestoreConflict; title: string; desc: string }[] = [
+  { value: 'overwrite', title: '覆盖', desc: '目标目录已有同名文件时直接替换。' },
+  { value: 'skip', title: '跳过', desc: '保留已有文件，同名项跳过并计入报告。' },
+  { value: 'rename', title: '重命名', desc: '为新恢复的文件生成不冲突的名称。' },
+]
+
+function onInput(event: Event): void {
+  const target = event.target
+  emit('update:modelValue', target instanceof HTMLInputElement ? target.value : '')
+}
+</script>
+
+<template>
+  <div class="step-body">
+    <div class="field" :class="{ invalid: error }">
+      <label class="field-label" for="field-restore-target">恢复目标目录</label>
+      <input
+        id="field-restore-target"
+        type="text"
+        class="text-input"
+        :value="modelValue"
+        placeholder="例如：D:\restore 或 /srv/restore"
+        :aria-invalid="Boolean(error)"
+        @input="onInput"
+      />
+      <div v-if="error" class="field-error">{{ error }}</div>
+      <div v-else class="hint">
+        必须是绝对路径：Windows 盘符（如 D:\restore）或 / 开头（如 /srv/restore）。
+      </div>
+    </div>
+
+    <div v-if="backupTarget" class="panel-note">
+      任务备份目标：{{ backupTarget }}
+      <p>
+        这是备份卷所在位置，仅作提示，不会自动填入恢复目标；请不要把恢复目录与备份目录混用。
+      </p>
+    </div>
+
+    <div class="field">
+      <span class="field-label">冲突处理策略</span>
+      <div class="radio-cards radio-cards-3" role="radiogroup" aria-label="冲突处理策略">
+        <label
+          v-for="option in conflictOptions"
+          :key="option.value"
+          class="radio-card"
+          :class="{ active: conflict === option.value }"
+        >
+          <input
+            type="radio"
+            name="restore-conflict"
+            :value="option.value"
+            :checked="conflict === option.value"
+            @change="emit('update:conflict', option.value)"
+          />
+          <span class="radio-title">{{ option.title }}</span>
+          <span class="radio-desc">{{ option.desc }}</span>
+        </label>
+      </div>
+      <div class="hint">策略只作用于恢复目标目录内已存在的文件。</div>
+    </div>
+  </div>
+</template>

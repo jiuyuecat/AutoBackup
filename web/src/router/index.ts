@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import DashboardView from '../views/DashboardView.vue'
 import LogsView from '../views/LogsView.vue'
+import RestoreView from '../views/RestoreView.vue'
 import TaskWizardView from '../views/TaskWizardView.vue'
 
 const router = createRouter({
@@ -9,6 +10,7 @@ const router = createRouter({
     { path: '/', name: 'dashboard', component: DashboardView },
     { path: '/tasks/new', name: 'task-new', component: TaskWizardView },
     { path: '/tasks/:id/edit', name: 'task-edit', component: TaskWizardView },
+    { path: '/restore', name: 'restore', component: RestoreView },
     { path: '/logs', name: 'logs', component: LogsView },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],

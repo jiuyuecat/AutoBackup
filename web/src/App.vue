@@ -13,6 +13,7 @@ const store = useAppStore()
 const route = useRoute()
 
 const isTasks = computed(() => route.path === '/' || route.path.startsWith('/tasks'))
+const isRestore = computed(() => route.path.startsWith('/restore'))
 const isLogs = computed(() => route.path.startsWith('/logs'))
 
 const taskCount = computed(() => {
@@ -53,6 +54,7 @@ onBeforeUnmount(() => {
 
     <nav class="nav" aria-label="主导航">
       <RouterLink to="/" class="nav-link" :class="{ active: isTasks }">任务</RouterLink>
+      <RouterLink to="/restore" class="nav-link" :class="{ active: isRestore }">恢复</RouterLink>
       <RouterLink to="/logs" class="nav-link" :class="{ active: isLogs }">日志</RouterLink>
     </nav>
 

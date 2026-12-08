@@ -1,0 +1,85 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import type { RestoreConflict, RestoreJob, RestoreVersion, TaskDTO } from '../../api/types'
+import { typeLabel } from '../../utils/format'
+import { conflictLabel, versionMeta, versionTitle } from '../../utils/restore'
+import RestoreJobPanel from './RestoreJobPanel.vue'
+
+const props = defineProps<{
+  task: TaskDTO | null
+  version: RestoreVersion | null
+  scope: 'all' | 'selected'
+  paths: string[]
+  targetDir: string
+  conflict: RestoreConflict
+  job: RestoreJob | null
+  jobError: string
+  pending: boolean
+}>()
+
+const scopeLabel = computed(() => {
+  const version = props.version
+  if (version === null) return '—'
+  if (version.kind === 'full') return '整个 zip'
+  if (props.paths.length > 0) return `${props.paths.length} 个路径`
+  return '整版本（未选择具体路径）'
+})
+
+const conflictText = computed(() => conflictLabel(props.conflict))
+</script>
+
+<template>
+  <div class="step-body">
+    <div class="restore-summary">
+      <div class="summary-item">
+        <div class="summary-label">任务</div>
+        <div class="summary-value">
+          {{ task?.name ?? '—' }}
+          <span v-if="task" class="type-pill" :class="`type-${task.type}`">
+            {{ typeLabel(task.type) }}
+          </span>
+        </div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">版本</div>
+        <div class="summary-value">{{ version ? versionTitle(version) : '—' }}</div>
+        <div v-if="version" class="hint">{{ versionMeta(version) }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">恢复范围</div>
+        <div class="summary-value">{{ scopeLabel }}</div>
+        <div v-if="version?.kind === 'incremental' && scope === 'selected'" class="hint">
+          {{ paths.length > 0 ? '按勾选的文件/目录恢复' : 'paths 为空，服务端按整版本处理' }}
+        </div>
+      </div>
+      <div class="summary-item summary-item-wide">
+        <div class="summary-label">目标目录</div>
+        <div class="summary-value summary-mono">{{ targetDir || '—' }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">冲突策略</div>
+        <div class="summary-value">{{ conflictText }}</div>
+      </div>
+    </div>
+
+    <div v-if="paths.length > 0" class="restore-summary-paths">
+      <div class="chips">
+        <span v-for="path in paths.slice(0, 8)" :key="path" class="chip">
+          <span class="chip-text" :title="path">{{ path }}</span>
+        </span>
+        <span v-if="paths.length > 8" class="hint">等 {{ paths.length }} 项</span>
+      </div>
+    </div>
+
+    <div class="panel-note">
+      恢复任务会进入队列并优先于备份执行；提交后每 0.5 秒刷新阶段与进度。
+      <p>请确认目标目录和冲突策略，开始后可以取消，但已写入的文件不会自动回滚。</p>
+    </div>
+
+    <RestoreJobPanel
+      :job="job"
+      :error="jobError"
+      :pending="pending"
+    />
+  </div>
+</template>

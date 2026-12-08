@@ -1,5 +1,11 @@
 import type {
   BatchResult,
+  RestoreFileEntry,
+  RestoreFilePage,
+  RestoreJob,
+  RestoreJobStatus,
+  RestoreRequest,
+  RestoreVersion,
   RunRecord,
   StateSnapshot,
   TaskDTO,
@@ -181,6 +187,191 @@ export async function listRuns(id: string, limit = 50): Promise<RunRecord[]> {
     `/tasks/${encodeURIComponent(id)}/runs?limit=${encodeURIComponent(String(limit))}`,
   )
   return asArray<RunRecord>(data.runs)
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+function textField(record: Record<string, unknown>, key: string): string {
+  const value = record[key]
+  return typeof value === 'string' ? value : ''
+}
+
+function numberField(record: Record<string, unknown>, key: string): number {
+  const value = Number(record[key])
+  return Number.isFinite(value) ? value : 0
+}
+
+function normalizeVersion(raw: unknown): RestoreVersion | null {
+  const record = asRecord(raw)
+  if (record.kind === 'incremental' || (record.kind === undefined && record.id !== undefined)) {
+    const id = numberField(record, 'id')
+    if (id <= 0) return null
+    return {
+      kind: 'incremental',
+      id,
+      timestamp: textField(record, 'timestamp'),
+      display: textField(record, 'display'),
+      file_count: numberField(record, 'file_count'),
+      total_size: numberField(record, 'total_size'),
+      source_os: textField(record, 'source_os'),
+    }
+  }
+  const name = textField(record, 'name')
+  if (name === '') return null
+  return {
+    kind: 'full',
+    name,
+    size: numberField(record, 'size'),
+    mtime: textField(record, 'mtime'),
+  }
+}
+
+function normalizeFileEntry(raw: unknown): RestoreFileEntry | null {
+  const record = asRecord(raw)
+  const path = textField(record, 'path')
+  if (path === '') return null
+  const type =
+    record.type === 'dir' || record.type === 'symlink' ? record.type : ('file' as const)
+  const attrs = record.attrs
+  return {
+    path,
+    type,
+    size: numberField(record, 'size'),
+    mtime_ns: numberField(record, 'mtime_ns'),
+    mode: numberField(record, 'mode'),
+    attrs: typeof attrs === 'number' || typeof attrs === 'string' ? attrs : 0,
+    uid: numberField(record, 'uid'),
+    gid: numberField(record, 'gid'),
+    link_target: textField(record, 'link_target'),
+  }
+}
+
+const JOB_STATUSES: RestoreJobStatus[] = ['queued', 'running', 'done', 'error', 'cancelled']
+
+function normalizeJobStatus(value: unknown): RestoreJobStatus {
+  if (value === 'canceled') return 'cancelled'
+  if (value === 'success' || value === 'complete' || value === 'completed') return 'done'
+  if (value === 'failed' || value === 'failure') return 'error'
+  return JOB_STATUSES.includes(value as RestoreJobStatus)
+    ? (value as RestoreJobStatus)
+    : 'running'
+}
+
+function normalizeRestoreJob(raw: unknown): RestoreJob {
+  const record = asRecord(raw)
+  const status = normalizeJobStatus(record.status)
+  const warnings: string[] = []
+  let warningCount = 0
+  if (Array.isArray(record.warnings)) {
+    for (const item of record.warnings) {
+      if (typeof item === 'string' && item !== '') {
+        warnings.push(item)
+        continue
+      }
+      const detail = asRecord(item)
+      const message = textField(detail, 'message') || textField(detail, 'text')
+      if (message !== '') warnings.push(message)
+    }
+    warningCount = record.warnings.length
+  } else {
+    warningCount = numberField(record, 'warnings')
+  }
+  warningCount = Math.max(warningCount, numberField(record, 'warning_count'))
+  return {
+    id: textField(record, 'id'),
+    task_id: textField(record, 'task_id'),
+    job_kind: textField(record, 'job_kind'),
+    status,
+    phase: textField(record, 'phase') || status,
+    files_total: numberField(record, 'files_total'),
+    files_done: numberField(record, 'files_done'),
+    bytes_total: numberField(record, 'bytes_total'),
+    bytes_done: numberField(record, 'bytes_done'),
+    current_file: textField(record, 'current_file'),
+    restored: numberField(record, 'restored'),
+    skipped: numberField(record, 'skipped'),
+    warnings,
+    warning_count: warningCount,
+    error: textField(record, 'error'),
+    started_at: textField(record, 'started_at'),
+    finished_at: textField(record, 'finished_at'),
+  }
+}
+
+export async function listVersions(
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<RestoreVersion[]> {
+  const data = await request<{ ok: true; versions?: unknown }>(
+    `/tasks/${encodeURIComponent(taskId)}/versions`,
+    { signal },
+  )
+  if (!Array.isArray(data.versions)) return []
+  return data.versions
+    .map((item) => normalizeVersion(item))
+    .filter((item): item is RestoreVersion => item !== null)
+}
+
+export interface ListFilesParams {
+  version: string | number
+  path?: string
+  offset?: number
+  limit?: number
+}
+
+export async function listFiles(
+  taskId: string,
+  params: ListFilesParams,
+  signal?: AbortSignal,
+): Promise<RestoreFilePage> {
+  const query = new URLSearchParams()
+  query.set('version', String(params.version))
+  if (params.path !== undefined && params.path !== '') query.set('path', params.path)
+  query.set('offset', String(params.offset ?? 0))
+  query.set('limit', String(params.limit ?? 200))
+  const data = await request<{ ok: true; files?: unknown; total?: unknown }>(
+    `/tasks/${encodeURIComponent(taskId)}/files?${query.toString()}`,
+    { signal },
+  )
+  const files = Array.isArray(data.files)
+    ? data.files
+        .map((item) => normalizeFileEntry(item))
+        .filter((item): item is RestoreFileEntry => item !== null)
+    : []
+  const total = Number(data.total)
+  return { files, total: Number.isFinite(total) && total >= 0 ? total : files.length }
+}
+
+export async function startRestore(taskId: string, payload: RestoreRequest): Promise<string> {
+  const data = await request<{ ok: true; job_id?: unknown }>(
+    `/tasks/${encodeURIComponent(taskId)}/restore`,
+    { method: 'POST', body: payload },
+  )
+  if (typeof data.job_id !== 'string' || data.job_id === '') {
+    throw new ApiError('服务没有返回恢复任务编号。', 0)
+  }
+  return data.job_id
+}
+
+export async function getRestoreJob(jobId: string, signal?: AbortSignal): Promise<RestoreJob> {
+  const data = await request<{ ok: true; job?: unknown }>(
+    `/restore/${encodeURIComponent(jobId)}`,
+    { signal },
+  )
+  if (data.job === undefined || data.job === null) {
+    throw new ApiError('服务没有返回恢复进度。', 0)
+  }
+  return normalizeRestoreJob(data.job)
+}
+
+export async function cancelRestore(jobId: string): Promise<void> {
+  await request<{ ok: true }>(`/restore/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+  })
 }
 
 export async function fetchVersion(): Promise<string> {

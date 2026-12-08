@@ -132,3 +132,81 @@ export interface TaskRow {
   last_elapsed: string
   enabled: boolean
 }
+
+// ---- 恢复相关（docs/DEVELOPMENT.md 第 15 节、P3-3 API 契约） ----
+
+/** 全量任务的版本就是目标目录中的 zip 文件。 */
+export interface FullVersion {
+  kind: 'full'
+  name: string
+  size: number
+  mtime: string
+}
+
+/** 增量任务的一个 fileset。 */
+export interface IncrementalVersion {
+  kind: 'incremental'
+  id: number
+  timestamp: string
+  display: string
+  file_count: number
+  total_size: number
+  source_os: string
+}
+
+export type RestoreVersion = FullVersion | IncrementalVersion
+
+export type RestoreEntryType = 'file' | 'dir' | 'symlink'
+
+/** GET /api/tasks/{id}/files 返回的单条目；前端只依赖展示字段。 */
+export interface RestoreFileEntry {
+  path: string
+  type: RestoreEntryType
+  size: number
+  mtime_ns: number
+  mode: number
+  attrs: number | string
+  uid: number
+  gid: number
+  link_target: string
+  blockhash?: string
+  blocklists?: number[]
+}
+
+export interface RestoreFilePage {
+  files: RestoreFileEntry[]
+  total: number
+}
+
+export type RestoreConflict = 'overwrite' | 'skip' | 'rename'
+
+/** POST /api/tasks/{id}/restore 的请求体。 */
+export interface RestoreRequest {
+  version_id?: number
+  version?: string
+  paths?: string[]
+  target_dir: string
+  conflict: RestoreConflict
+}
+
+export type RestoreJobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled'
+
+export interface RestoreJob {
+  id: string
+  task_id: string
+  job_kind: string
+  status: RestoreJobStatus
+  phase: string
+  files_total: number
+  files_done: number
+  bytes_total: number
+  bytes_done: number
+  current_file: string
+  restored: number
+  skipped: number
+  warnings: string[]
+  warning_count: number
+  error: string
+  started_at: string
+  finished_at: string
+}
