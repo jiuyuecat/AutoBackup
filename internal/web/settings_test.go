@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"autobackup/internal/config"
@@ -53,8 +52,6 @@ func TestSettingsGetDefaults(t *testing.T) {
 		"log.level":        "info",
 		"mode":             "serial",
 		"parallel.max":     "4",
-		"msg":              "",
-		"ui.labels":        "{}",
 	}
 	for key, value := range want {
 		if body.Settings[key] != value {
@@ -69,7 +66,6 @@ func TestSettingsUpdateEnvelope(t *testing.T) {
 		"settings": map[string]any{
 			"web.host": "0.0.0.0",
 			"web.port": 9000,
-			"msg":      "备份完成",
 		},
 	})
 	if rec.Code != http.StatusOK {
@@ -85,9 +81,6 @@ func TestSettingsUpdateEnvelope(t *testing.T) {
 	}
 	if body.Settings["web.host"] != "0.0.0.0" || body.Settings["web.port"] != "9000" {
 		t.Errorf("返回设置未更新: %+v", body.Settings)
-	}
-	if body.Settings["msg"] != "备份完成" {
-		t.Errorf("msg = %q", body.Settings["msg"])
 	}
 
 	// 持久化后再读一次。
@@ -106,7 +99,6 @@ func TestSettingsUpdateBareMapAndNormalization(t *testing.T) {
 		"log.level":        "WARN",
 		"mode":             "Parallel",
 		"parallel.max":     8,
-		"ui.labels":        map[string]string{"brand_title": "我的备份", "nav_tasks": "任务"},
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
@@ -127,30 +119,6 @@ func TestSettingsUpdateBareMapAndNormalization(t *testing.T) {
 	}
 	if body.Settings["parallel.max"] != "8" {
 		t.Errorf("parallel.max = %q", body.Settings["parallel.max"])
-	}
-	var labels map[string]string
-	if err := json.Unmarshal([]byte(body.Settings["ui.labels"]), &labels); err != nil {
-		t.Fatalf("ui.labels 不是 JSON: %v", err)
-	}
-	if labels["brand_title"] != "我的备份" {
-		t.Errorf("ui.labels = %s", body.Settings["ui.labels"])
-	}
-}
-
-func TestSettingsUpdateOnlyMsgNoRestart(t *testing.T) {
-	srv, _ := newStoreEnv(t)
-	rec := doJSONRequest(t, srv, http.MethodPut, "/api/settings", map[string]any{
-		"msg": "仅消息模板",
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("状态码 = %d，响应 %s", rec.Code, rec.Body.String())
-	}
-	var body settingsUpdateBody
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("解析响应失败: %v", err)
-	}
-	if body.RestartRequired {
-		t.Error("只修改 msg 不需要重启")
 	}
 }
 
@@ -178,11 +146,8 @@ func TestSettingsUpdateRejectsInvalid(t *testing.T) {
 		{"mode invalid", "mode", "sequential"},
 		{"parallel zero", "parallel.max", 0},
 		{"parallel too large", "parallel.max", 17},
-		{"msg too long", "msg", strings.Repeat("中", 1001)},
-		{"msg null", "msg", nil},
-		{"labels not json", "ui.labels", "not-json"},
-		{"labels array", "ui.labels", `["a"]`},
-		{"labels too long", "ui.labels", `{"brand_title":"` + strings.Repeat("x", 4000) + `"}`},
+		{"retired msg", "msg", "x"},
+		{"retired labels", "ui.labels", "{}"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -205,8 +170,8 @@ func TestSettingsUpdateRejectsInvalid(t *testing.T) {
 
 	// 非法请求不能留下半更新。
 	rec := doJSONRequest(t, srv, http.MethodPut, "/api/settings", map[string]any{
-		"web.port": 9001,
-		"msg":      strings.Repeat("x", 1001),
+		"web.port":  9001,
+		"log.level": "verbose",
 	})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("混合非法请求状态码 = %d", rec.Code)

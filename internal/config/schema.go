@@ -17,6 +17,7 @@ type migration struct {
 var migrations = []migration{
 	{version: 1, apply: migrateV1},
 	{version: 2, apply: migrateV2},
+	{version: 3, apply: migrateV3},
 }
 
 // schemaV1 是 DEVELOPMENT.md 第 5 节定义的应用库结构。
@@ -97,6 +98,16 @@ func migrateV2(ctx context.Context, tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("执行第 %d 条 v2 迁移语句失败: %w", i+1, err)
 		}
+	}
+	return nil
+}
+
+// migrateV3 删除已下线的消息模板与界面文本设置。
+func migrateV3(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM settings WHERE key IN ('msg', 'ui.labels')`,
+	); err != nil {
+		return fmt.Errorf("执行 v3 迁移失败: %w", err)
 	}
 	return nil
 }

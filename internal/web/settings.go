@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 // settingKeys 是 PUT /api/settings 允许写入的键，顺序用于稳定的错误定位。
@@ -21,8 +20,6 @@ var settingKeys = []string{
 	"log.level",
 	"mode",
 	"parallel.max",
-	"msg",
-	"ui.labels",
 }
 
 // restartSettingKeys 是修改后需要重启进程才能生效的设置；界面会提示用户。
@@ -269,52 +266,8 @@ func normalizeSettingValue(key string, raw json.RawMessage) (string, error) {
 			return "", errors.New("并行任务数必须是 1-16 的整数")
 		}
 		return strconv.FormatInt(value, 10), nil
-
-	case "msg":
-		value, ok := rawJSONString(raw)
-		if !ok {
-			return "", errors.New("消息模板必须是字符串")
-		}
-		if utf8.RuneCountInString(value) > 1000 {
-			return "", errors.New("消息模板不能超过 1000 个字符")
-		}
-		return value, nil
-
-	case "ui.labels":
-		value, err := normalizeLabels(raw)
-		if err != nil {
-			return "", err
-		}
-		if utf8.RuneCountInString(value) > 4000 {
-			return "", errors.New("界面文本不能超过 4000 个字符")
-		}
-		return value, nil
 	}
 	return "", fmt.Errorf("未知的设置项 %q", key)
-}
-
-// normalizeLabels 接受 JSON 对象或对象字符串，统一存成紧凑 JSON 字符串。
-func normalizeLabels(raw json.RawMessage) (string, error) {
-	text := ""
-	if value, ok := rawJSONString(raw); ok {
-		text = value
-	} else {
-		trimmed := strings.TrimSpace(string(raw))
-		if !strings.HasPrefix(trimmed, "{") {
-			return "", errors.New("界面文本必须是合法的 JSON 对象")
-		}
-		text = trimmed
-	}
-
-	var labels map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(text), &labels); err != nil || labels == nil {
-		return "", errors.New("界面文本必须是合法的 JSON 对象")
-	}
-	compact, err := json.Marshal(labels)
-	if err != nil {
-		return "", errors.New("界面文本必须是合法的 JSON 对象")
-	}
-	return string(compact), nil
 }
 
 func rawJSONString(raw json.RawMessage) (string, bool) {

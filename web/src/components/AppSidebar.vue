@@ -2,7 +2,6 @@
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import AppIcon from './AppIcon.vue'
-import { useLabels } from '../stores/labels'
 
 const props = defineProps<{
   open: boolean
@@ -13,7 +12,6 @@ const props = defineProps<{
 const emit = defineEmits<{ (event: 'close'): void }>()
 
 const route = useRoute()
-const labels = useLabels()
 
 interface NavItem {
   key: string
@@ -27,42 +25,42 @@ const allNavItems = computed<NavItem[]>(() => [
   {
     key: 'tasks',
     to: '/',
-    label: labels.nav_tasks,
+    label: '任务',
     icon: 'home',
     match: (path) => path === '/',
   },
   {
     key: 'new',
     to: '/tasks/new',
-    label: labels.nav_new,
+    label: '新建备份',
     icon: 'plus',
     match: (path) => path === '/tasks/new' || /^\/tasks\/[^/]+\/edit$/.test(path),
   },
   {
     key: 'restore',
     to: '/restore',
-    label: labels.nav_restore,
+    label: '恢复',
     icon: 'restore',
     match: (path) => path.startsWith('/restore'),
   },
   {
     key: 'logs',
     to: '/logs',
-    label: labels.nav_logs,
+    label: '日志',
     icon: 'logs',
     match: (path) => path.startsWith('/logs'),
   },
   {
     key: 'settings',
     to: '/settings',
-    label: labels.nav_settings,
+    label: '设置',
     icon: 'settings',
     match: (path) => path.startsWith('/settings'),
   },
   {
     key: 'about',
     to: '/about',
-    label: labels.nav_about,
+    label: '关于',
     icon: 'info',
     match: (path) => path.startsWith('/about'),
   },
@@ -110,7 +108,7 @@ const connectionTone = computed(() => {
           <AppIcon name="shield" :size="20" />
         </span>
         <span class="sidebar-brand-copy">
-          <span class="sidebar-title">{{ labels.brand_title }}</span>
+          <span class="sidebar-title">AutoBackup</span>
         </span>
       </RouterLink>
       <button type="button" class="sidebar-close" aria-label="关闭导航" @click="emit('close')">

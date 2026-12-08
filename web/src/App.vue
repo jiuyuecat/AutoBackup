@@ -11,10 +11,8 @@ import {
   stopLiveUpdates,
   useAppStore,
 } from './stores/app'
-import { refreshLabels, useLabels } from './stores/labels'
 
 const store = useAppStore()
-const labels = useLabels()
 const route = useRoute()
 
 const menuOpen = ref(false)
@@ -36,7 +34,7 @@ const pageMeta = computed<PageMeta>(() => {
   if (path.startsWith('/logs')) return { title: '日志' }
   if (path.startsWith('/settings')) return { title: '设置' }
   if (path.startsWith('/about')) return { title: '关于' }
-  return { title: labels.brand_title }
+  return { title: 'AutoBackup' }
 })
 
 const isTaskEditor = computed(
@@ -81,7 +79,6 @@ watch(
 
 onMounted(async () => {
   startLiveUpdates()
-  void refreshLabels()
   window.addEventListener('keydown', onKeydown)
   try {
     const value = await fetchVersion()

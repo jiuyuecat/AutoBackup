@@ -48,8 +48,8 @@ func TestOpenCreatesSchemaAndIsIdempotent(t *testing.T) {
 	if err := s1.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("查询迁移记录失败: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("迁移记录数 = %d, 期望 2", count)
+	if count != 3 {
+		t.Fatalf("迁移记录数 = %d, 期望 3", count)
 	}
 	var appliedAt string
 	if err := s1.db.QueryRow(
@@ -98,8 +98,8 @@ func TestOpenCreatesSchemaAndIsIdempotent(t *testing.T) {
 	if err := s2.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("再次查询迁移记录失败: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("再次 Open 后迁移记录数 = %d, 期望 2", count)
+	if count != 3 {
+		t.Fatalf("再次 Open 后迁移记录数 = %d, 期望 3", count)
 	}
 }
 
@@ -114,8 +114,6 @@ func TestSettingsDefaultsAndOverrides(t *testing.T) {
 		"log.level":        "info",
 		"mode":             "serial",
 		"parallel.max":     "4",
-		"msg":              "",
-		"ui.labels":        "{}",
 	}
 	got, err := s.GetSettings(ctx)
 	if err != nil {

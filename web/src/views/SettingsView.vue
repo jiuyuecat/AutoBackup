@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { exportConfig, getSettings, importConfig, updateSettings } from '../api/client'
 import type { ConfigImportResult } from '../api/types'
 import { messageOf, refreshTasks } from '../stores/app'
-import { applyLabels, parseLabelMap } from '../stores/labels'
 
 interface SettingsForm {
   host: string
@@ -11,42 +10,12 @@ interface SettingsForm {
   logLevel: string
   mode: string
   parallelMax: number
-  msg: string
-  labels: Record<string, string>
 }
 
 interface ViewBanner {
   kind: 'success' | 'error' | 'info'
   text: string
 }
-
-const LABEL_FIELDS: { key: string; label: string; placeholder: string }[] = [
-  { key: 'brand_title', label: '品牌标题', placeholder: 'AutoBackup' },
-  {
-    key: 'brand_sub',
-    label: '品牌副标题',
-    placeholder: '自动备份 · Windows / Linux · 本地存储',
-  },
-  { key: 'nav_tasks', label: '导航：任务', placeholder: '任务' },
-  { key: 'nav_new', label: '导航：新建备份', placeholder: '新建备份' },
-  { key: 'nav_restore', label: '导航：恢复', placeholder: '恢复' },
-  { key: 'nav_logs', label: '导航：日志', placeholder: '日志' },
-  { key: 'nav_settings', label: '导航：设置', placeholder: '设置' },
-  { key: 'nav_about', label: '导航：关于', placeholder: '关于' },
-]
-
-const SECTIONS = [
-  { id: 'settings-web', label: 'Web 服务' },
-  { id: 'settings-logs', label: '日志' },
-  { id: 'settings-schedule', label: '调度' },
-  { id: 'settings-message', label: '消息模板' },
-  { id: 'settings-labels', label: '界面文本' },
-  { id: 'settings-yaml', label: '导入 / 导出' },
-]
-
-const activeSection = ref(SECTIONS[0].id)
-
-const LABEL_KEYS = LABEL_FIELDS.map((field) => field.key)
 
 const LOG_LEVELS = [
   { value: 'trace', label: 'trace · 最详细' },
@@ -68,8 +37,6 @@ const form = reactive<SettingsForm>({
   logLevel: 'info',
   mode: 'serial',
   parallelMax: 4,
-  msg: '',
-  labels: {},
 })
 
 const loading = ref(true)
@@ -97,30 +64,17 @@ function formFromSettings(settings: Record<string, string>): SettingsForm {
     logLevel: settings['log.level'] ?? 'info',
     mode: settings['mode'] ?? 'serial',
     parallelMax: parseInteger(settings['parallel.max'], 4),
-    msg: settings['msg'] ?? '',
-    labels: parseLabelMap(settings['ui.labels']),
   }
 }
 
-/** 把表单整理为 API 需要的字符串键值；空白的界面文本表示使用默认值。 */
+/** 把表单整理为 API 需要的字符串键值。 */
 function toPayload(value: SettingsForm): Record<string, string> {
-  const labels: Record<string, string> = {}
-  for (const field of LABEL_FIELDS) {
-    const text = value.labels[field.key]
-    if (typeof text === 'string' && text.trim() !== '') labels[field.key] = text.trim()
-  }
-  for (const [key, text] of Object.entries(value.labels)) {
-    if (LABEL_KEYS.includes(key)) continue
-    if (typeof text === 'string' && text.trim() !== '') labels[key] = text
-  }
   return {
     'web.host': value.host.trim(),
     'web.port': String(value.port),
     'log.level': value.logLevel,
     'mode': value.mode,
     'parallel.max': String(value.parallelMax),
-    msg: value.msg,
-    'ui.labels': JSON.stringify(labels),
   }
 }
 
@@ -133,7 +87,6 @@ const changedPayload = computed(() => {
   return changed
 })
 const dirty = computed(() => Object.keys(changedPayload.value).length > 0)
-const msgLength = computed(() => [...form.msg].length)
 
 async function load(): Promise<void> {
   loading.value = true
@@ -143,7 +96,6 @@ async function load(): Promise<void> {
     const next = formFromSettings(settings)
     Object.assign(form, next)
     baseline.value = toPayload(next)
-    applyLabels(settings['ui.labels'])
   } catch (err) {
     loadError.value = messageOf(err)
   } finally {
@@ -162,10 +114,6 @@ function validateForm(): string {
   const parallel = Number(form.parallelMax)
   if (!Number.isInteger(parallel) || parallel < 1 || parallel > 16) {
     return '并行任务数必须是 1-16 的整数。'
-  }
-  if ([...form.msg].length > 1000) return '消息模板不能超过 1000 个字符。'
-  if ([...currentPayload.value['ui.labels']].length > 4000) {
-    return '界面文本总长度不能超过 4000 个字符。'
   }
   return ''
 }
@@ -189,11 +137,10 @@ async function save(): Promise<void> {
     const next = formFromSettings(result.settings)
     Object.assign(form, next)
     baseline.value = toPayload(next)
-    applyLabels(result.settings['ui.labels'])
     banner.value = result.restartRequired
       ? {
           kind: 'success',
-          text: '设置已保存。Web、日志或调度设置需要重启 AutoBackup 后生效。',
+          text: '设置已保存。Web、日志或任务执行设置需要重启 AutoBackup 后生效。',
         }
       : { kind: 'success', text: '设置已保存。' }
   } catch (err) {
@@ -297,38 +244,8 @@ function clearImport(): void {
   importError.value = ''
 }
 
-function scrollToSection(id: string): void {
-  activeSection.value = id
-  const element = document.getElementById(id)
-  if (element !== null) element.scrollIntoView({ behavior: 'smooth', block: 'start' })
-}
-
-/** 滚动时把左侧分类高亮切换到当前进入视口顶部的区块。 */
-function syncActiveSection(): void {
-  const documentElement = document.documentElement
-  // 最后一个区块较短时无法滚到顶部，滚到底部时直接高亮它。
-  if (window.innerHeight + window.scrollY >= documentElement.scrollHeight - 8) {
-    activeSection.value = SECTIONS[SECTIONS.length - 1].id
-    return
-  }
-  const offset = 96
-  let current = SECTIONS[0].id
-  for (const section of SECTIONS) {
-    const element = document.getElementById(section.id)
-    if (element !== null && element.getBoundingClientRect().top <= offset) {
-      current = section.id
-    }
-  }
-  activeSection.value = current
-}
-
 onMounted(() => {
   void load()
-  window.addEventListener('scroll', syncActiveSection, { passive: true })
-})
-
-onBeforeUnmount(() => {
-  window.removeEventListener('scroll', syncActiveSection)
 })
 </script>
 
@@ -364,25 +281,10 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <div class="settings-layout">
-      <nav class="settings-nav" aria-label="设置分类">
-        <button
-          v-for="section in SECTIONS"
-          :key="section.id"
-          type="button"
-          :class="{ active: activeSection === section.id }"
-          :aria-current="activeSection === section.id ? 'true' : undefined"
-          @click="scrollToSection(section.id)"
-        >
-          {{ section.label }}
-        </button>
-      </nav>
-
-      <div class="settings-sections">
-        <div class="panel-note">
-          Web、日志与调度设置需要重启 AutoBackup 后生效；界面文本与消息模板保存后立即更新。
-          <p>底部状态栏文字由任务运行状态决定，这里的消息模板只用于后续任务结束提示。</p>
-        </div>
+    <div class="settings-sections">
+      <div class="panel-note">
+        Web、日志与任务执行设置需要重启 AutoBackup 后生效。
+      </div>
 
         <section id="settings-web" class="card settings-card">
           <div class="card-h">
@@ -441,8 +343,9 @@ onBeforeUnmount(() => {
 
         <section id="settings-schedule" class="card settings-card">
           <div class="card-h">
-            <h2>调度</h2>
+            <h2>任务执行</h2>
           </div>
+      <p class="hint">控制备份任务如何并发运行，与每个任务的计划时间无关。</p>
       <div class="form-grid">
         <div class="field">
           <label class="field-label" for="settings-mode">运行模式</label>
@@ -470,54 +373,6 @@ onBeforeUnmount(() => {
             :disabled="loading || saving"
           />
           <div class="hint">1-16，仅 parallel 模式生效；修改后需要重启。</div>
-        </div>
-      </div>
-    </section>
-
-        <section id="settings-message" class="card settings-card">
-          <div class="card-h">
-            <h2>消息模板</h2>
-            <span class="hint">{{ msgLength }} / 1000</span>
-          </div>
-      <div class="field">
-        <label class="field-label" for="settings-msg">任务结束消息</label>
-        <textarea
-          id="settings-msg"
-          v-model="form.msg"
-          class="text-input msg-textarea"
-          rows="3"
-          maxlength="1000"
-          placeholder="例如：备份已完成，请检查目标目录。"
-          :disabled="loading || saving"
-        ></textarea>
-        <div class="hint">底部状态栏仍显示后端实时状态；这里编辑的是后续任务使用的模板。</div>
-      </div>
-      <div class="msg-preview">
-        <span class="msg-preview-label">预览</span>
-        <span class="msg-preview-text">{{ form.msg || '（未设置消息模板，将显示默认提示）' }}</span>
-      </div>
-    </section>
-
-        <section id="settings-labels" class="card settings-card">
-          <div class="card-h">
-            <h2>界面文本</h2>
-          </div>
-      <p class="hint">
-        覆盖品牌与导航文字；留空使用默认中文。保存后立即生效，无需重启。
-      </p>
-      <div class="form-grid label-grid">
-        <div v-for="field in LABEL_FIELDS" :key="field.key" class="field">
-          <label class="field-label" :for="`settings-label-${field.key}`">
-            {{ field.label }}
-          </label>
-          <input
-            :id="`settings-label-${field.key}`"
-            v-model="form.labels[field.key]"
-            type="text"
-            class="text-input"
-            :placeholder="field.placeholder"
-            :disabled="loading || saving"
-          />
         </div>
       </div>
     </section>
@@ -602,7 +457,6 @@ onBeforeUnmount(() => {
         </div>
       </div>
         </section>
-      </div>
     </div>
   </div>
 </template>
@@ -639,51 +493,12 @@ onBeforeUnmount(() => {
   margin-left: auto;
 }
 
-.settings-layout {
-  display: grid;
-  grid-template-columns: 188px minmax(0, 1fr);
-  gap: 18px;
-  align-items: start;
-}
-
-.settings-nav {
-  position: sticky;
-  top: calc(var(--header-h) + 14px);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  border: 1px solid var(--border-soft);
-  border-radius: 5px;
-  background: var(--panel);
-}
-
-.settings-nav button {
-  padding: 9px 12px;
-  border: 0;
-  border-left: 3px solid transparent;
-  background: transparent;
-  color: var(--muted);
-  font-size: 12px;
-  text-align: left;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.settings-nav button:hover {
-  background: #2a2a2d;
-  color: var(--text);
-}
-
-.settings-nav button.active {
-  border-left-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent-2);
-}
-
 .settings-sections {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  width: 100%;
+  max-width: 1100px;
   min-width: 0;
 }
 
@@ -701,45 +516,12 @@ onBeforeUnmount(() => {
   margin-bottom: 0;
 }
 
-.msg-textarea,
-.yaml-text {
-  resize: vertical;
-  font-family: inherit;
-}
-
 .yaml-text {
   min-height: 160px;
+  resize: vertical;
   font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.55;
-}
-
-.msg-preview {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 9px 11px;
-  border: 1px dashed var(--border);
-  border-radius: 4px;
-  background: #191919;
-}
-
-.msg-preview-label {
-  color: var(--muted);
-  font-size: 11px;
-  letter-spacing: 0.5px;
-  text-transform: uppercase;
-}
-
-.msg-preview-text {
-  color: var(--text);
-  font-size: 13px;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.label-grid {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .export-row {
@@ -788,32 +570,7 @@ onBeforeUnmount(() => {
   color: var(--err);
 }
 
-@media (max-width: 900px) {
-  .settings-layout {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .settings-nav {
-    position: static;
-    flex-direction: row;
-    overflow-x: auto;
-    border-radius: 4px;
-  }
-
-  .settings-nav button {
-    border-bottom: 2px solid transparent;
-    border-left: 0;
-    white-space: nowrap;
-  }
-
-  .settings-nav button.active {
-    border-bottom-color: var(--accent);
-    border-left-color: transparent;
-  }
-}
-
 @media (max-width: 720px) {
-  .label-grid,
   .settings-card .form-grid {
     grid-template-columns: minmax(0, 1fr);
   }

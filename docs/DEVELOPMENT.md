@@ -240,10 +240,10 @@ CREATE TABLE run_history (
 | `log.level` | `info` | trace/debug/info/warn/error |
 | `mode` | `serial` | serial/parallel；hybrid 视为 serial |
 | `parallel.max` | `4` | parallel 模式最大并发任务数 |
-| `msg` | 空 | 消息模板 |
-| `ui.labels` | `{}` | 界面文本覆盖，JSON |
 
 时间统一存 RFC3339 UTC 字符串；展示时转本地时间。
+
+迁移 v2 把旧默认监听 `127.0.0.1:8765` 更新为 `0.0.0.0:8200`；迁移 v3 删除已下线的 `msg` / `ui.labels` 设置键。
 
 ## 6. 索引数据库（data/index/{taskid}.db）
 
@@ -671,12 +671,12 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 | 路由 | 页面 | 内容 |
 |---|---|---|
-| `/` | 仪表盘 | 任务表、全局进度、消息模板、警告区 |
+| `/` | 仪表盘 | 任务表、全局进度、警告区 |
 | `/tasks/new` | 新建任务 | 先选类型 → 5 步向导 |
 | `/tasks/:id/edit` | 编辑任务 | 同一向导，预填现有配置 |
 | `/restore` | 恢复 | 任务 → 版本 → 文件树 → 目标 → 执行 |
 | `/logs` | 日志 | 全局/按任务、级别过滤、实时追加 |
-| `/settings` | 设置 | Web、日志、调度、消息、界面文本、导入/导出 |
+| `/settings` | 设置 | Web、日志、任务执行、导入/导出 |
 | `/about` | 关于 | 版本、构建信息、链接 |
 
 ### 14.2 任务向导（5 步）
@@ -851,7 +851,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | ID | 任务 | 交付物 |
 |---|---|---|
 | P5-1 | 任务向导完善（新建/编辑/校验/错误定位） | `web/src/` |
-| P5-2 | 设置页、YAML 导入/导出、界面文本、消息模板 | `web/src/`、`internal/web/` |
+| P5-2 | 设置页、YAML 导入/导出 | `web/src/`、`internal/web/` |
 | P5-3 | 日志页、批量运行、警告区、恢复进度 | `web/src/` |
 | P5-4 | 文件系统选择器（Windows 盘符 / Linux 根目录） | `web/src/`、`internal/web/` |
 | P5-5 | UI 手工验收与修复（双端各一次） | 验收记录 |
