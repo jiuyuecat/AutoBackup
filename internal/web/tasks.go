@@ -170,6 +170,12 @@ func (s *Server) handleTaskPath(w http.ResponseWriter, r *http.Request) {
 			s.taskCancel(w, r, id)
 		case "runs":
 			s.taskRuns(w, r, id)
+		case "versions":
+			s.taskVersions(w, r, id)
+		case "files":
+			s.taskFiles(w, r, id)
+		case "restore":
+			s.taskRestore(w, r, id)
 		default:
 			writeError(w, r, http.StatusNotFound, "接口不存在")
 		}

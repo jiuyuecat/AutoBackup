@@ -1,0 +1,566 @@
+package web
+
+import (
+	"archive/zip"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
+	"autobackup/internal/restorejob"
+)
+
+const (
+	defaultFilesLimit = 200
+	maxFilesLimit     = 1000
+)
+
+// versionDTO 是版本列表的一项。full 使用 name/size/mtime，incremental 使用
+// id/timestamp/display/file_count/total_size 等字段。
+type versionDTO struct {
+	Kind      string `json:"kind"`
+	Name      string `json:"name,omitempty"`
+	Size      int64  `json:"size,omitempty"`
+	Mtime     string `json:"mtime,omitempty"`
+	ID        int64  `json:"id,omitempty"`
+	Timestamp string `json:"timestamp,omitempty"`
+	Display   string `json:"display,omitempty"`
+	FileCount int64  `json:"file_count,omitempty"`
+	TotalSize int64  `json:"total_size,omitempty"`
+	IsFull    bool   `json:"is_full,omitempty"`
+	SourceOS  string `json:"source_os,omitempty"`
+}
+
+type versionsBody struct {
+	OK       bool         `json:"ok"`
+	Versions []versionDTO `json:"versions"`
+}
+
+// fileDTO 是扁平化的版本条目；前端根据 path 的父目录聚合文件树。
+type fileDTO struct {
+	Path       string `json:"path"`
+	Type       string `json:"type"`
+	Size       int64  `json:"size"`
+	MtimeNS    int64  `json:"mtime_ns"`
+	Mode       uint32 `json:"mode"`
+	Attrs      uint32 `json:"attrs"`
+	UID        uint32 `json:"uid"`
+	GID        uint32 `json:"gid"`
+	LinkTarget string `json:"link_target,omitempty"`
+}
+
+type filesBody struct {
+	OK    bool      `json:"ok"`
+	Files []fileDTO `json:"files"`
+	Total int       `json:"total"`
+}
+
+type restoreSubmitBody struct {
+	OK    bool   `json:"ok"`
+	JobID string `json:"job_id"`
+}
+
+type restoreJobBody struct {
+	OK  bool           `json:"ok"`
+	Job restorejob.Job `json:"job"`
+}
+
+func (s *Server) restoreUnavailable(w http.ResponseWriter, r *http.Request) {
+	writeError(w, r, http.StatusServiceUnavailable, "恢复管理器未配置")
+}
+
+// taskVersions 处理 GET /api/tasks/{id}/versions。
+func (s *Server) taskVersions(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, r, "GET, HEAD")
+		return
+	}
+	if s.store == nil {
+		s.storeUnavailable(w, r)
+		return
+	}
+	if s.restore == nil {
+		s.restoreUnavailable(w, r)
+		return
+	}
+	task, err := s.store.GetTask(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		return
+	}
+
+	versions := make([]versionDTO, 0)
+	switch task.Type {
+	case config.TaskTypeFull:
+		versions, err = s.fullVersions(task)
+	case config.TaskTypeIncremental:
+		versions, err = s.incrementalVersions(r, task)
+	default:
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("任务 %s 的类型 %q 不受支持", task.ID, task.Type))
+		return
+	}
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("读取版本列表失败: %v", err))
+		return
+	}
+	writeJSON(w, r, http.StatusOK, versionsBody{OK: true, Versions: versions})
+}
+
+// fullVersions 扫描备份目标目录中的 zip；目录不存在时返回空列表。
+func (s *Server) fullVersions(task config.Task) ([]versionDTO, error) {
+	if _, err := os.Stat(task.TargetPath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return []versionDTO{}, nil
+		}
+		return nil, err
+	}
+	versions, err := restorejob.ListFullVersions(task.TargetPath, task.ID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]versionDTO, 0, len(versions))
+	for _, version := range versions {
+		out = append(out, versionDTO{
+			Kind:  config.TaskTypeFull,
+			Name:  version.Name,
+			Size:  version.Size,
+			Mtime: formatDisplayTime(version.MTime),
+		})
+	}
+	return out, nil
+}
+
+// incrementalVersions 读取索引库中的 fileset 列表；索引库不存在时返回空列表。
+func (s *Server) incrementalVersions(r *http.Request, task config.Task) ([]versionDTO, error) {
+	dbPath := filepath.Join(s.restore.DataDir(), "index", task.ID+".db")
+	if _, err := os.Stat(dbPath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return []versionDTO{}, nil
+		}
+		return nil, err
+	}
+	db, err := index.Open(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+
+	fileSets, err := db.ListFileSets(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]versionDTO, 0, len(fileSets))
+	for _, fileSet := range fileSets {
+		out = append(out, versionDTO{
+			Kind:      config.TaskTypeIncremental,
+			ID:        fileSet.ID,
+			Timestamp: fileSet.Timestamp,
+			Display:   formatVersionTime(fileSet.Timestamp),
+			FileCount: fileSet.FileCount,
+			TotalSize: fileSet.TotalSize,
+			IsFull:    fileSet.IsFull,
+			SourceOS:  fileSet.SourceOS,
+		})
+	}
+	return out, nil
+}
+
+// taskFiles 处理 GET /api/tasks/{id}/files?version=...&path=...&offset=&limit=。
+func (s *Server) taskFiles(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, r, "GET, HEAD")
+		return
+	}
+	if s.store == nil {
+		s.storeUnavailable(w, r)
+		return
+	}
+	if s.restore == nil {
+		s.restoreUnavailable(w, r)
+		return
+	}
+
+	task, err := s.store.GetTask(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		return
+	}
+
+	query := r.URL.Query()
+	version := strings.TrimSpace(query.Get("version"))
+	if version == "" {
+		writeError(w, r, http.StatusBadRequest, "version 参数不能为空")
+		return
+	}
+	offset, limit, err := parseFileQuery(query.Get("offset"), query.Get("limit"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	prefix := normalizePathPrefix(query.Get("path"))
+
+	var files []fileDTO
+	switch task.Type {
+	case config.TaskTypeFull:
+		files, err = s.fullFiles(task, version, prefix)
+	case config.TaskTypeIncremental:
+		files, err = s.incrementalFiles(r, task, version, prefix)
+	default:
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("任务 %s 的类型 %q 不受支持", task.ID, task.Type))
+		return
+	}
+	if err != nil {
+		var statusErr *restoreStatusError
+		if errors.As(err, &statusErr) {
+			writeError(w, r, statusErr.status, statusErr.Error())
+			return
+		}
+		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("读取版本文件失败: %v", err))
+		return
+	}
+
+	total := len(files)
+	writeJSON(w, r, http.StatusOK, filesBody{
+		OK:    true,
+		Files: paginateFiles(files, offset, limit),
+		Total: total,
+	})
+}
+
+// restoreStatusError 携带需要返回给客户端的 HTTP 状态码。
+type restoreStatusError struct {
+	status int
+	msg    string
+}
+
+func (e *restoreStatusError) Error() string { return e.msg }
+
+func statusError(status int, format string, args ...any) error {
+	return &restoreStatusError{status: status, msg: fmt.Sprintf(format, args...)}
+}
+
+// parseFileQuery 解析 offset/limit。limit 默认 200，最大 1000。
+func parseFileQuery(offsetRaw, limitRaw string) (int, int, error) {
+	offset := 0
+	if value := strings.TrimSpace(offsetRaw); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 {
+			return 0, 0, fmt.Errorf("offset 参数必须是非负整数")
+		}
+		offset = n
+	}
+
+	limit := defaultFilesLimit
+	if value := strings.TrimSpace(limitRaw); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n <= 0 {
+			return 0, 0, fmt.Errorf("limit 参数必须是正整数")
+		}
+		if n > maxFilesLimit {
+			n = maxFilesLimit
+		}
+		limit = n
+	}
+	return offset, limit, nil
+}
+
+// paginateFiles 返回 [offset, offset+limit) 的切片；越界时返回空切片。
+func paginateFiles(files []fileDTO, offset, limit int) []fileDTO {
+	if offset >= len(files) {
+		return []fileDTO{}
+	}
+	end := offset + limit
+	if end > len(files) {
+		end = len(files)
+	}
+	return append([]fileDTO{}, files[offset:end]...)
+}
+
+// normalizePathPrefix 统一为 "/" 分隔并去掉首尾分隔符。
+func normalizePathPrefix(value string) string {
+	value = strings.ReplaceAll(value, "\\", "/")
+	value = strings.TrimPrefix(value, "/")
+	value = strings.TrimSuffix(value, "/")
+	return value
+}
+
+// matchPathPrefix 按字面前缀过滤；空前缀表示全部。
+func matchPathPrefix(path, prefix string) bool {
+	return prefix == "" || strings.HasPrefix(path, prefix)
+}
+
+// fullFiles 打开全量 zip 并列出条目。
+func (s *Server) fullFiles(task config.Task, version, prefix string) ([]fileDTO, error) {
+	zipPath, err := fullVersionPath(task, version)
+	if err != nil {
+		return nil, err
+	}
+
+	reader, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return nil, statusError(http.StatusInternalServerError, "打开 zip 文件失败: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+
+	files := make([]fileDTO, 0, len(reader.File))
+	for _, file := range reader.File {
+		name, ok := normalizeZipEntryName(file.Name)
+		if !ok || !matchPathPrefix(name, prefix) {
+			continue
+		}
+		kind := "file"
+		switch {
+		case file.Mode()&os.ModeSymlink != 0:
+			kind = "symlink"
+		case strings.HasSuffix(file.Name, "/") || file.FileInfo().IsDir():
+			kind = "dir"
+		}
+		files = append(files, fileDTO{
+			Path:    name,
+			Type:    kind,
+			Size:    int64(file.UncompressedSize64),
+			MtimeNS: zipEntryTime(file).UnixNano(),
+			Mode:    uint32(file.Mode().Perm()),
+		})
+	}
+	sort.SliceStable(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files, nil
+}
+
+// fullVersionPath 校验版本名并返回 zip 路径；不合法返回 400，不存在返回 404。
+func fullVersionPath(task config.Task, version string) (string, error) {
+	if !restorejob.ValidFullVersionName(version, task.ID) {
+		return "", statusError(http.StatusBadRequest, "备份文件名无效：必须是任务 %s 的 {taskid}_*.zip 文件名", task.ID)
+	}
+	path := filepath.Join(task.TargetPath, version)
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", statusError(http.StatusNotFound, "全量备份文件不存在: %s", version)
+		}
+		return "", statusError(http.StatusInternalServerError, "读取备份文件失败: %v", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", statusError(http.StatusBadRequest, "备份路径不是普通文件: %s", version)
+	}
+	return path, nil
+}
+
+// normalizeZipEntryName 把条目名统一为 "/" 相对路径；目录去掉末尾 "/"。
+func normalizeZipEntryName(name string) (string, bool) {
+	name = strings.ReplaceAll(name, "\\", "/")
+	if strings.HasSuffix(name, "/") {
+		name = strings.TrimSuffix(name, "/")
+	}
+	if name == "" {
+		return "", false
+	}
+	return name, true
+}
+
+// zipEntryTime 与全量恢复保持一致：只有 DOS 时间的条目按本地墙钟解释。
+func zipEntryTime(file *zip.File) time.Time {
+	if file.ModifiedDate == 0 && file.ModifiedTime == 0 {
+		return time.Now()
+	}
+	modified := file.Modified
+	if modified.IsZero() {
+		return time.Now()
+	}
+	if modified.Location() == time.UTC {
+		return time.Date(modified.Year(), modified.Month(), modified.Day(),
+			modified.Hour(), modified.Minute(), modified.Second(), 0, time.Local)
+	}
+	return modified
+}
+
+// incrementalFiles 从索引库读取版本条目；versionID=0 表示最新版本。
+func (s *Server) incrementalFiles(r *http.Request, task config.Task, version, prefix string) ([]fileDTO, error) {
+	versionID, err := strconv.ParseInt(version, 10, 64)
+	if err != nil || versionID < 0 {
+		return nil, statusError(http.StatusBadRequest, "version 参数必须是增量版本 ID")
+	}
+
+	dbPath := filepath.Join(s.restore.DataDir(), "index", task.ID+".db")
+	if _, err := os.Stat(dbPath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, statusError(http.StatusNotFound, "任务 %s 的索引库不存在", task.ID)
+		}
+		return nil, statusError(http.StatusInternalServerError, "检查索引库失败: %v", err)
+	}
+	db, err := index.Open(dbPath)
+	if err != nil {
+		return nil, statusError(http.StatusInternalServerError, "打开索引库失败: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	fileSet, err := resolveFileSet(r, db, versionID)
+	if err != nil {
+		return nil, err
+	}
+	lookups, err := db.ListFileLookupsByFileSet(r.Context(), fileSet.ID)
+	if err != nil {
+		return nil, statusError(http.StatusInternalServerError, "读取版本文件失败: %v", err)
+	}
+
+	files := make([]fileDTO, 0, len(lookups))
+	for _, lookup := range lookups {
+		if !matchPathPrefix(lookup.Path, prefix) {
+			continue
+		}
+		file := fileDTO{
+			Path:       lookup.Path,
+			Type:       lookup.Type,
+			Size:       lookup.Size,
+			MtimeNS:    lookup.MtimeNS,
+			LinkTarget: lookup.LinkTarget,
+		}
+		if lookup.MetaJSON != "" {
+			var meta fsutil.Meta
+			if err := json.Unmarshal([]byte(lookup.MetaJSON), &meta); err == nil {
+				file.Mode = meta.Mode
+				file.Attrs = meta.Attrs
+				file.UID = meta.UID
+				file.GID = meta.GID
+			}
+		}
+		files = append(files, file)
+	}
+	return files, nil
+}
+
+// resolveFileSet 解析版本 ID；0 表示最新版本。
+func resolveFileSet(r *http.Request, db *index.DB, versionID int64) (*index.FileSet, error) {
+	if versionID == 0 {
+		fileSet, err := db.LatestFileSet(r.Context())
+		if errors.Is(err, index.ErrNotFound) {
+			return nil, statusError(http.StatusNotFound, "任务没有可恢复的版本")
+		}
+		if err != nil {
+			return nil, statusError(http.StatusInternalServerError, "读取最新版本失败: %v", err)
+		}
+		return fileSet, nil
+	}
+	fileSet, err := db.GetFileSet(r.Context(), versionID)
+	if errors.Is(err, index.ErrNotFound) {
+		return nil, statusError(http.StatusNotFound, "版本 %d 不存在", versionID)
+	}
+	if err != nil {
+		return nil, statusError(http.StatusInternalServerError, "读取版本 %d 失败: %v", versionID, err)
+	}
+	return fileSet, nil
+}
+
+// taskRestore 处理 POST /api/tasks/{id}/restore。
+func (s *Server) taskRestore(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST")
+		return
+	}
+	if s.restore == nil {
+		s.restoreUnavailable(w, r)
+		return
+	}
+	if s.store == nil {
+		s.storeUnavailable(w, r)
+		return
+	}
+
+	var req restorejob.SubmitRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	// URL 中的任务 ID 是唯一来源，忽略请求体中的同名字段。
+	req.TaskID = id
+
+	job, message, err := s.restore.Submit(req)
+	if err != nil {
+		message = strings.TrimSpace(message)
+		if message == "" {
+			message = err.Error()
+		}
+		writeError(w, r, http.StatusBadRequest, message)
+		return
+	}
+	writeJSON(w, r, http.StatusAccepted, restoreSubmitBody{OK: true, JobID: job.ID})
+}
+
+// handleRestorePath 处理 /api/restore/{jobid} 与 /api/restore/{jobid}/cancel。
+func (s *Server) handleRestorePath(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/restore/")
+	if rest == "" || strings.HasSuffix(rest, "/") {
+		writeError(w, r, http.StatusNotFound, "接口不存在")
+		return
+	}
+	parts := strings.Split(rest, "/")
+	switch len(parts) {
+	case 1:
+		s.restoreJob(w, r, parts[0])
+	case 2:
+		if parts[1] != "cancel" {
+			writeError(w, r, http.StatusNotFound, "接口不存在")
+			return
+		}
+		s.restoreCancel(w, r, parts[0])
+	default:
+		writeError(w, r, http.StatusNotFound, "接口不存在")
+	}
+}
+
+// restoreJob 处理 GET /api/restore/{jobid}。
+func (s *Server) restoreJob(w http.ResponseWriter, r *http.Request, jobID string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, r, "GET, HEAD")
+		return
+	}
+	if s.restore == nil {
+		s.restoreUnavailable(w, r)
+		return
+	}
+	job, ok := s.restore.Get(jobID)
+	if !ok {
+		writeError(w, r, http.StatusNotFound, fmt.Sprintf("恢复作业 %q 不存在", jobID))
+		return
+	}
+	writeJSON(w, r, http.StatusOK, restoreJobBody{OK: true, Job: job})
+}
+
+// restoreCancel 处理 POST /api/restore/{jobid}/cancel。
+func (s *Server) restoreCancel(w http.ResponseWriter, r *http.Request, jobID string) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST")
+		return
+	}
+	if s.restore == nil {
+		s.restoreUnavailable(w, r)
+		return
+	}
+	if !s.restore.Cancel(jobID) {
+		writeError(w, r, http.StatusNotFound, fmt.Sprintf("恢复作业 %q 不存在", jobID))
+		return
+	}
+	writeJSON(w, r, http.StatusOK, okBody{OK: true})
+}
+
+// formatVersionTime 把索引库中的 UTC RFC3339 时间转成界面显示格式。
+func formatVersionTime(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return value
+	}
+	return formatDisplayTime(t)
+}

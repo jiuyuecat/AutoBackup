@@ -101,6 +101,7 @@ type Scheduler struct {
 	lifecycle context.Context
 	started   bool
 	closed    bool
+	paused    bool
 	initErr   error
 }
 
@@ -180,6 +181,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	}
 
 	now := s.now()
+	paused := s.Paused()
 	entries := make(map[string]*taskEntry, len(tasks))
 	var due []string
 	for _, task := range tasks {
@@ -199,12 +201,18 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		}
 		entry.next = next
 		if isDue {
-			if task.Enabled {
+			switch {
+			case !task.Enabled:
+				// 禁用任务不触发；保留一个可用的下次时间，重新启用后由调度循环接手。
+				if fallback, err := NextRun(task.Schedule, task.ScheduleDays, now, entry.lastRun); err == nil {
+					entry.next = fallback
+				}
+			case paused:
+				// 暂停期间启动：保留“已到点”状态，Resume 后立即触发。
+				entry.next = now
+			default:
 				entry.next = time.Time{}
 				due = append(due, task.ID)
-			} else if fallback, err := NextRun(task.Schedule, task.ScheduleDays, now, entry.lastRun); err == nil {
-				// 禁用任务不触发；保留一个可用的下次时间，重新启用后由调度循环接手。
-				entry.next = fallback
 			}
 		}
 		entries[task.ID] = entry
@@ -215,6 +223,13 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	s.lifecycle = ctx
 	s.started = true
 	for _, taskID := range due {
+		if s.paused {
+			// 读取任务期间被暂停：保留到点状态，Resume 后触发。
+			if entry := s.tasks[taskID]; entry != nil {
+				entry.next = now
+			}
+			continue
+		}
 		s.enqueueLocked(taskID)
 	}
 	s.mu.Unlock()
@@ -250,11 +265,48 @@ func (s *Scheduler) Refresh(ctx context.Context) {
 	s.reload(ctx)
 }
 
-// Enqueue 手动把任务加入队列；已排队/运行中、任务不存在、调度器未启动或已关闭时返回 false。
+// Pause 暂停自动触发与新的备份入队；已在运行的任务继续完成。
+//
+// 已排队的任务不会被清空，worker 仍会按顺序取走；恢复作业管理器在需要
+// “恢复优先于备份”时先 Pause，再等待运行中的备份结束。
+func (s *Scheduler) Pause() {
+	s.mu.Lock()
+	if s.paused {
+		s.mu.Unlock()
+		return
+	}
+	s.paused = true
+	s.mu.Unlock()
+	s.logInfo("调度器已暂停：不再触发或入队新备份")
+}
+
+// Resume 恢复自动触发与手动入队，并立即检查一次已到点的任务。
+func (s *Scheduler) Resume() {
+	s.mu.Lock()
+	if !s.paused {
+		s.mu.Unlock()
+		return
+	}
+	s.paused = false
+	s.mu.Unlock()
+	s.logInfo("调度器已恢复")
+	// 暂停期间可能已经到点；立即检查一次，避免等待下一个 tick。
+	s.checkDue()
+}
+
+// Paused 返回调度器当前是否处于暂停状态。
+func (s *Scheduler) Paused() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.paused
+}
+
+// Enqueue 手动把任务加入队列；已排队/运行中、调度器暂停、任务不存在、
+// 调度器未启动或已关闭时返回 false。
 func (s *Scheduler) Enqueue(taskID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.started || s.closed || (s.lifecycle != nil && s.lifecycle.Err() != nil) {
+	if !s.started || s.closed || s.paused || (s.lifecycle != nil && s.lifecycle.Err() != nil) {
 		return false
 	}
 	return s.enqueueLocked(taskID)
@@ -344,7 +396,7 @@ func (s *Scheduler) checkDue() {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || s.paused {
 		return
 	}
 
@@ -421,14 +473,19 @@ func (s *Scheduler) reload(ctx context.Context) {
 			}
 			entry.next = next
 			if isDue {
-				if task.Enabled {
+				switch {
+				case !task.Enabled:
+					if fallback, err := NextRun(task.Schedule, task.ScheduleDays, now, entry.lastRun); err == nil {
+						entry.next = fallback
+					}
+				case s.paused:
+					// 暂停期间不自动入队；保留已到点状态，Resume 后触发。
+					entry.next = now
+				default:
 					entry.next = time.Time{}
 					s.tasks[task.ID] = entry
 					s.enqueueLocked(task.ID)
 					continue
-				}
-				if fallback, err := NextRun(task.Schedule, task.ScheduleDays, now, entry.lastRun); err == nil {
-					entry.next = fallback
 				}
 			}
 			s.tasks[task.ID] = entry
@@ -450,7 +507,11 @@ func (s *Scheduler) reload(ctx context.Context) {
 		}
 		entry.next = next
 		if task.Enabled && !next.After(now) {
-			s.enqueueLocked(task.ID)
+			if s.paused {
+				entry.next = now
+			} else {
+				s.enqueueLocked(task.ID)
+			}
 		}
 	}
 

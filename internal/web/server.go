@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"autobackup/internal/config"
+	"autobackup/internal/restorejob"
 	"autobackup/internal/scheduler"
 	"autobackup/internal/state"
 	webassets "autobackup/web"
@@ -31,6 +32,8 @@ type Options struct {
 	Store *config.Store
 	// Sched 提供任务运行状态、手动入队与取消；为 nil 时运行/取消 API 返回 503。
 	Sched *scheduler.Scheduler
+	// Restore 提供版本浏览与恢复作业管理；为 nil 时恢复相关 API 返回 503。
+	Restore *restorejob.Manager
 }
 
 // Server 持有状态总线、前端资源、版本信息与任务访问入口。
@@ -40,6 +43,7 @@ type Server struct {
 	version string
 	store   *config.Store
 	sched   *scheduler.Scheduler
+	restore *restorejob.Manager
 }
 
 // New 构造 Server；不会启动监听。
@@ -58,6 +62,7 @@ func New(opts Options) *Server {
 		version: opts.Version,
 		store:   opts.Store,
 		sched:   opts.Sched,
+		restore: opts.Restore,
 	}
 }
 
@@ -78,6 +83,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleTasks(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/tasks/"):
 		s.handleTaskPath(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/restore/"):
+		s.handleRestorePath(w, r)
 	case r.URL.Path == "/api/logs":
 		s.handleLogs(w, r)
 	case r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/"):
