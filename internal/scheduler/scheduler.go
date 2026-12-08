@@ -90,8 +90,10 @@ type Scheduler struct {
 	reloadInterval time.Duration
 
 	startMu sync.Mutex
-	wg      sync.WaitGroup
-	notify  chan struct{}
+	// reloadMu 串行化周期重载与 API 触发的 Refresh，避免旧任务列表覆盖新列表。
+	reloadMu sync.Mutex
+	wg       sync.WaitGroup
+	notify   chan struct{}
 
 	mu        sync.Mutex
 	tasks     map[string]*taskEntry
@@ -233,6 +235,21 @@ func (s *Scheduler) Wait() {
 	s.wg.Wait()
 }
 
+// Refresh 立即重新加载任务列表，使 API 层刚增删改的任务即时生效。
+// 调度器未启动或已关闭时无操作；并发调用会串行执行。
+func (s *Scheduler) Refresh(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	started, closed := s.started, s.closed
+	s.mu.Unlock()
+	if !started || closed {
+		return
+	}
+	s.reload(ctx)
+}
+
 // Enqueue 手动把任务加入队列；已排队/运行中、任务不存在、调度器未启动或已关闭时返回 false。
 func (s *Scheduler) Enqueue(taskID string) bool {
 	s.mu.Lock()
@@ -351,6 +368,9 @@ func (s *Scheduler) checkDue() {
 
 // reload 重载任务列表：新增任务参与调度，删除任务移除，已空闲任务的计划变化后重算。
 func (s *Scheduler) reload(ctx context.Context) {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
 	tasks, err := s.store.ListTasks(ctx)
 	if err != nil {
 		s.logWarn("重新加载任务列表失败: %v", err)

@@ -204,6 +204,14 @@ func (s *Server) schedulerUnavailable(w http.ResponseWriter, r *http.Request) {
 	writeError(w, r, http.StatusServiceUnavailable, "调度器未配置")
 }
 
+// refreshScheduler 让调度器立即感知任务的增删改，避免等待默认重载周期后
+// 才能手动运行新任务。
+func (s *Server) refreshScheduler(ctx context.Context) {
+	if s.sched != nil {
+		s.sched.Refresh(ctx)
+	}
+}
+
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	tasks, err := s.store.ListTasks(r.Context())
 	if err != nil {
@@ -288,6 +296,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusInternalServerError, "创建任务失败")
 		return
 	}
+	s.refreshScheduler(ctx)
 
 	saved, err := s.store.GetTask(ctx, task.ID)
 	if err != nil {
@@ -337,6 +346,7 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request, id string) {
 		writeError(w, r, http.StatusInternalServerError, "更新任务失败")
 		return
 	}
+	s.refreshScheduler(ctx)
 
 	saved, err := s.store.GetTask(ctx, id)
 	if err != nil {
@@ -360,6 +370,7 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request, id string) {
 		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
+	s.refreshScheduler(r.Context())
 	writeJSON(w, r, http.StatusOK, okBody{OK: true})
 }
 

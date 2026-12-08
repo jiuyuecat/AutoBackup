@@ -859,3 +859,25 @@ func TestUnknownTaskAndIdleCancel(t *testing.T) {
 		t.Fatalf("空闲取消后状态 = %q, 期望 idle", got)
 	}
 }
+
+func TestRefreshPicksUpNewTask(t *testing.T) {
+	store := newTestStore(t)
+	clock := newFakeClock(at(2026, 12, 8, 3, 0))
+	scheduler := New(testOptions(store, clock, newChannelRunner()))
+	startScheduler(t, scheduler)
+
+	if _, ok := scheduler.NextRun("late"); ok {
+		t.Fatal("刷新前不应认识新任务")
+	}
+
+	createTestTask(t, store, "late", true, "03:00")
+	scheduler.Refresh(context.Background())
+
+	next, ok := scheduler.NextRun("late")
+	if !ok {
+		t.Fatal("刷新后应认识新任务")
+	}
+	if want := at(2026, 12, 9, 3, 0); !next.Equal(want) {
+		t.Fatalf("下次运行时间 = %v, 期望 %v", next, want)
+	}
+}
