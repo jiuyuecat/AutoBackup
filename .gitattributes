@@ -8,6 +8,9 @@
 *.css text eol=lf
 *.ts text eol=lf
 *.vue text eol=lf
+*.sh text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf
 *.ps1 text eol=crlf
 *.bat text eol=crlf
 *.cmd text eol=crlf
