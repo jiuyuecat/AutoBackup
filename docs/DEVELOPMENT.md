@@ -82,10 +82,11 @@ internal/
   backup/
     full/                  全量引擎、全量恢复
     incr/                  增量引擎
-      scan.go              枚举、过滤、变化检测
-      chunk.go             切块、哈希、blocklist
-      volume.go            dblock/dindex/dlist 读写
+      core/                共享类型（Entry、BlockRef、FileContent、哈希/元数据）
       index/               索引库 DAO 与事务
+      volume/              dblock/dindex/dlist 读写与 manifest
+      scan/                枚举、过滤、变化检测
+      chunk/               切块、哈希、blocklist
       pipeline.go          增量备份编排
       retention.go         版本删除
       compact.go           compact
@@ -261,7 +262,7 @@ CREATE TABLE remotevolume (
   type       TEXT NOT NULL CHECK (type IN ('blocks','index','files')),
   size       INTEGER NOT NULL DEFAULT 0,
   hash       TEXT NOT NULL DEFAULT '', -- 整个卷文件的 SHA256（base64url）
-  state      TEXT NOT NULL,            -- temporary | uploaded | deleting | deleted
+  state      TEXT NOT NULL,            -- temporary | uploaded | deleting | deleted | missing
   created_at TEXT NOT NULL
 );
 
