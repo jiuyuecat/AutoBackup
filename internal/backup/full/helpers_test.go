@@ -57,6 +57,16 @@ func setMtime(t *testing.T, path string, mod time.Time) {
 	}
 }
 
+// dosDate/dosTimeOfDay 按 zip 的 DOS 时间格式（本地时间字段、2 秒精度）编码，
+// 用于断言 zip 条目时间没有被转成 UTC。
+func dosDate(t time.Time) uint16 {
+	return uint16((t.Year()-1980)<<9 | int(t.Month())<<5 | t.Day())
+}
+
+func dosTimeOfDay(t time.Time) uint16 {
+	return uint16(t.Hour()<<11 | t.Minute()<<5 | t.Second()/2)
+}
+
 type zipEntry struct {
 	data   []byte
 	header *zip.FileHeader

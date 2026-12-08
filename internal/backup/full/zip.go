@@ -153,7 +153,10 @@ func addFileToZip(zw *zip.Writer, absPath, relPath string, info fs.FileInfo, buf
 		Name:   relPath,
 		Method: zip.Deflate,
 	}
-	header.SetModTime(info.ModTime())
+	// 不能使用 SetModTime：标准库会强制转 UTC，而 zip 的 DOS 时间没有时区，
+	// 解压工具按本地时间解释，会导致非 UTC 时区的文件 mtime 偏移。
+	// 直接设置本地 Modified，CreateHeader 会按它的日期/时钟写 DOS 时间。
+	header.Modified = info.ModTime()
 	header.SetMode(info.Mode())
 
 	writer, err := zw.CreateHeader(header)

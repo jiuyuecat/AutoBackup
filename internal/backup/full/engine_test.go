@@ -93,6 +93,13 @@ func TestRunBasicBackup(t *testing.T) {
 		if diff > 2*time.Second {
 			t.Fatalf("条目 %q mtime = %v, want %v（差 %v）", file.rel, entry.header.Modified, file.mod, diff)
 		}
+		// DOS 时间字段必须按本地时间写入；若被转成 UTC，解压后时区会偏移。
+		if got, want := entry.header.ModifiedDate, dosDate(file.mod); got != want {
+			t.Fatalf("条目 %q DOS 日期 = %#x, want %#x（本地时间 %v）", file.rel, got, want, file.mod)
+		}
+		if got, want := entry.header.ModifiedTime, dosTimeOfDay(file.mod); got != want {
+			t.Fatalf("条目 %q DOS 时间 = %#x, want %#x（本地时间 %v）", file.rel, got, want, file.mod)
+		}
 
 		info, err := os.Stat(filepath.Join(src, filepath.FromSlash(file.rel)))
 		if err != nil {
