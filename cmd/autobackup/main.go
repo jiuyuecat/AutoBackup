@@ -1,0 +1,80 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+
+	"autobackup/internal/app"
+	"autobackup/internal/version"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	var (
+		dataDir     string
+		listen      string
+		showVersion bool
+	)
+	flag.StringVar(&dataDir, "data-dir", "", "数据目录（默认与可执行文件同级）")
+	flag.StringVar(&listen, "listen", "", "监听地址，如 127.0.0.1:8765（覆盖数据库设置）")
+	flag.BoolVar(&showVersion, "version", false, "输出版本信息后退出")
+	flag.Usage = func() {
+		fmt.Fprintf(flag.CommandLine.Output(), "用法: %s [选项]\n\n选项:\n", filepath.Base(os.Args[0]))
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+
+	if showVersion {
+		fmt.Println(version.String())
+		return nil
+	}
+	if flag.NArg() > 0 {
+		return fmt.Errorf("未知参数: %v", flag.Args())
+	}
+
+	if listen != "" {
+		host, port, err := net.SplitHostPort(listen)
+		if err != nil {
+			return fmt.Errorf("--listen 格式无效（应为 host:port）: %w", err)
+		}
+		if host == "" {
+			host = "0.0.0.0"
+		}
+		if port == "" {
+			return fmt.Errorf("--listen 缺少端口: %q", listen)
+		}
+		listen = net.JoinHostPort(host, port)
+	}
+
+	if dataDir == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("无法确定可执行文件路径: %w", err)
+		}
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		dataDir = filepath.Dir(exe)
+	}
+	abs, err := filepath.Abs(dataDir)
+	if err != nil {
+		return fmt.Errorf("解析数据目录失败: %w", err)
+	}
+	dataDir = abs
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	return app.Run(ctx, app.Options{DataDir: dataDir, Listen: listen})
+}
