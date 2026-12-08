@@ -1,0 +1,191 @@
+package volume
+
+import (
+	"archive/zip"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"hash"
+	"io"
+	"os"
+	"path/filepath"
+
+	"autobackup/internal/fsutil"
+)
+
+// zipSink 把一个 zip 卷写到 {target}/.tmp/ 下的随机临时文件，并在写 zip
+// 字节流的同时计算整个卷文件的 SHA256。
+//
+// 不能等封卷后再读一遍文件算哈希：dblock 可达数十 MB，重复 IO 没有必要。
+type zipSink struct {
+	targetDir string
+	tmpPath   string
+	file      *os.File
+	hash      hash.Hash
+	zw        *zip.Writer
+
+	closed bool
+	size   int64
+}
+
+// newZipSink 创建临时目录与临时文件。临时文件名由 os.CreateTemp 追加随机
+// 后缀，多个卷并发写入时不会冲突。
+func newZipSink(targetDir, finalName string) (*zipSink, error) {
+	tmpDir := filepath.Join(targetDir, ".tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return nil, fmt.Errorf("创建临时卷目录失败 %s: %w", tmpDir, err)
+	}
+
+	file, err := os.CreateTemp(tmpDir, finalName+".tmp-*")
+	if err != nil {
+		return nil, fmt.Errorf("创建临时卷文件失败 %s: %w", tmpDir, err)
+	}
+	// CreateTemp 默认 0600；备份卷按普通文件权限保存，跨用户恢复时更省事。
+	_ = file.Chmod(0o644)
+
+	h := sha256.New()
+	return &zipSink{
+		targetDir: targetDir,
+		tmpPath:   file.Name(),
+		file:      file,
+		hash:      h,
+		zw:        zip.NewWriter(io.MultiWriter(file, h)),
+	}, nil
+}
+
+// addEntry 写入一个 deflate 条目。
+func (s *zipSink) addEntry(name string, data []byte) error {
+	header := &zip.FileHeader{Name: name, Method: zip.Deflate}
+	writer, err := s.zw.CreateHeader(header)
+	if err != nil {
+		return fmt.Errorf("创建 zip 条目 %s 失败: %w", name, err)
+	}
+	if _, err := writer.Write(data); err != nil {
+		return fmt.Errorf("写入 zip 条目 %s 失败: %w", name, err)
+	}
+	return nil
+}
+
+// addJSON 按结构体字段顺序编码 JSON（无多余空白）并写入 zip。
+func (s *zipSink) addJSON(name string, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("编码 %s 失败: %w", name, err)
+	}
+	return s.addEntry(name, data)
+}
+
+// currentSize 刷新当前条目后返回临时文件的压缩后大小。
+//
+// Flush 只把 deflate 缓冲区里的数据推到文件，不关闭条目，后续仍可继续 Add。
+func (s *zipSink) currentSize() (int64, error) {
+	if s.closed {
+		return s.size, nil
+	}
+	if err := s.zw.Flush(); err != nil {
+		return 0, fmt.Errorf("刷新 zip 流失败: %w", err)
+	}
+	info, err := s.file.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("读取临时卷大小失败 %s: %w", s.tmpPath, err)
+	}
+	s.size = info.Size()
+	return s.size, nil
+}
+
+// finalize 依次执行 Close zip、fsync、Close 文件、原子改名、SyncDir，
+// 返回正式文件的大小与整体哈希。
+//
+// 改名成功但目录 sync 失败时同时返回卷信息与错误：卷已可用，调用方按
+// 持久化失败处理即可。
+func (s *zipSink) finalize(finalName string) (*SealedVolume, error) {
+	if s.closed {
+		return nil, fmt.Errorf("卷已关闭，不能重复封卷")
+	}
+	if err := s.zw.Close(); err != nil {
+		_ = s.abort()
+		return nil, fmt.Errorf("关闭 zip 失败: %w", err)
+	}
+	if err := s.file.Sync(); err != nil {
+		_ = s.abort()
+		return nil, fmt.Errorf("同步临时卷文件失败 %s: %w", s.tmpPath, err)
+	}
+	info, err := s.file.Stat()
+	if err != nil {
+		_ = s.abort()
+		return nil, fmt.Errorf("读取临时卷大小失败 %s: %w", s.tmpPath, err)
+	}
+	if err := s.file.Close(); err != nil {
+		s.closed = true
+		_ = os.Remove(s.tmpPath)
+		return nil, fmt.Errorf("关闭临时卷文件失败 %s: %w", s.tmpPath, err)
+	}
+	s.closed = true
+	s.size = info.Size()
+
+	finalPath := filepath.Join(s.targetDir, finalName)
+	absPath, err := filepath.Abs(finalPath)
+	if err != nil {
+		absPath = finalPath
+	}
+	if err := fsutil.AtomicRename(s.tmpPath, finalPath); err != nil {
+		_ = os.Remove(s.tmpPath)
+		return nil, fmt.Errorf("卷原子改名失败: %w", err)
+	}
+
+	vol := &SealedVolume{
+		Name: finalName,
+		Path: absPath,
+		Size: s.size,
+		Hash: base64.RawURLEncoding.EncodeToString(s.hash.Sum(nil)),
+	}
+	if err := fsutil.SyncDir(s.targetDir); err != nil {
+		return vol, fmt.Errorf("同步卷目录失败 %s: %w", s.targetDir, err)
+	}
+	return vol, nil
+}
+
+// abort 关闭并删除临时文件；不触碰已改名的正式卷。重复调用安全。
+func (s *zipSink) abort() error {
+	var firstErr error
+	if !s.closed {
+		if err := s.zw.Close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("关闭 zip 失败: %w", err)
+		}
+		if err := s.file.Close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("关闭临时卷文件失败: %w", err)
+		}
+		s.closed = true
+	}
+	if err := os.Remove(s.tmpPath); err != nil && !os.IsNotExist(err) && firstErr == nil {
+		firstErr = fmt.Errorf("删除临时卷文件失败 %s: %w", s.tmpPath, err)
+	}
+	return firstErr
+}
+
+// writeSealedVolume 是 dindex/dlist 的共用写入流程：manifest → 内容条目 →
+// 封卷。失败时清理临时文件。
+func writeSealedVolume(targetDir, finalName string, manifest Manifest, fill func(*zipSink) error) (*SealedVolume, error) {
+	sink, err := newZipSink(targetDir, finalName)
+	if err != nil {
+		return nil, err
+	}
+	done := false
+	defer func() {
+		if !done {
+			_ = sink.abort()
+		}
+	}()
+
+	if err := sink.addJSON(manifestName, manifest); err != nil {
+		return nil, err
+	}
+	if err := fill(sink); err != nil {
+		return nil, err
+	}
+
+	vol, err := sink.finalize(finalName)
+	done = vol != nil
+	return vol, err
+}
