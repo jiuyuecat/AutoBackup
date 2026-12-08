@@ -8,7 +8,6 @@ import { applyLabels, parseLabelMap } from '../stores/labels'
 interface SettingsForm {
   host: string
   port: number
-  openBrowser: boolean
   logLevel: string
   mode: string
   parallelMax: number
@@ -66,7 +65,6 @@ const MODES = [
 const form = reactive<SettingsForm>({
   host: '127.0.0.1',
   port: 8765,
-  openBrowser: true,
   logLevel: 'info',
   mode: 'serial',
   parallelMax: 4,
@@ -96,7 +94,6 @@ function formFromSettings(settings: Record<string, string>): SettingsForm {
   return {
     host: settings['web.host'] ?? '127.0.0.1',
     port: parseInteger(settings['web.port'], 8765),
-    openBrowser: (settings['web.open_browser'] ?? 'true') !== 'false',
     logLevel: settings['log.level'] ?? 'info',
     mode: settings['mode'] ?? 'serial',
     parallelMax: parseInteger(settings['parallel.max'], 4),
@@ -119,7 +116,6 @@ function toPayload(value: SettingsForm): Record<string, string> {
   return {
     'web.host': value.host.trim(),
     'web.port': String(value.port),
-    'web.open_browser': value.openBrowser ? 'true' : 'false',
     'log.level': value.logLevel,
     'mode': value.mode,
     'parallel.max': String(value.parallelMax),
@@ -419,10 +415,6 @@ onBeforeUnmount(() => {
           <div class="hint">1-65535；修改后需要重启。</div>
         </div>
       </div>
-      <label class="check-row">
-        <input v-model="form.openBrowser" type="checkbox" :disabled="loading || saving" />
-        启动后自动打开浏览器
-      </label>
     </section>
 
         <section id="settings-logs" class="card settings-card">

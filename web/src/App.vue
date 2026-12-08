@@ -22,22 +22,21 @@ const version = ref('读取中…')
 
 interface PageMeta {
   title: string
-  subtitle: string
 }
 
 const pageMeta = computed<PageMeta>(() => {
   const path = route.path
-  if (path === '/') return { title: '备份任务', subtitle: '查看、运行与恢复所有本地备份任务' }
-  if (path === '/tasks/new') return { title: '新建备份', subtitle: '按 5 个步骤创建新的备份任务' }
+  if (path === '/') return { title: '备份任务' }
+  if (path === '/tasks/new') return { title: '新建备份' }
   if (/^\/tasks\/[^/]+\/edit$/.test(path)) {
     const id = typeof route.params.id === 'string' ? route.params.id : ''
-    return { title: '编辑备份', subtitle: id === '' ? '修改任务配置' : `正在编辑任务 ${id}` }
+    return { title: id === '' ? '编辑备份' : `编辑备份 · ${id}` }
   }
-  if (path.startsWith('/restore')) return { title: '恢复文件', subtitle: '从全量 zip 或增量版本恢复文件' }
-  if (path.startsWith('/logs')) return { title: '日志', subtitle: '历史日志与 SSE 实时日志' }
-  if (path.startsWith('/settings')) return { title: '设置', subtitle: '服务、调度、界面与配置导入导出' }
-  if (path.startsWith('/about')) return { title: '关于', subtitle: '版本、构建信息与项目说明' }
-  return { title: labels.brand_title, subtitle: labels.brand_sub }
+  if (path.startsWith('/restore')) return { title: '恢复文件' }
+  if (path.startsWith('/logs')) return { title: '日志' }
+  if (path.startsWith('/settings')) return { title: '设置' }
+  if (path.startsWith('/about')) return { title: '关于' }
+  return { title: labels.brand_title }
 })
 
 const isTaskEditor = computed(
@@ -124,7 +123,6 @@ onBeforeUnmount(() => {
 
         <div class="header-title">
           <h1>{{ pageMeta.title }}</h1>
-          <p>{{ pageMeta.subtitle }}</p>
         </div>
 
         <span class="header-spacer"></span>

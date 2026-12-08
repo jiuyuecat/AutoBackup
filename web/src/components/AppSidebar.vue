@@ -111,7 +111,6 @@ const connectionTone = computed(() => {
         </span>
         <span class="sidebar-brand-copy">
           <span class="sidebar-title">{{ labels.brand_title }}</span>
-          <span class="sidebar-subtitle">{{ labels.brand_sub }}</span>
         </span>
       </RouterLink>
       <button type="button" class="sidebar-close" aria-label="关闭导航" @click="emit('close')">
