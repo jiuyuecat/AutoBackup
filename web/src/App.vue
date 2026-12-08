@@ -16,7 +16,6 @@ const store = useAppStore()
 const route = useRoute()
 
 const menuOpen = ref(false)
-const version = ref('读取中…')
 
 interface PageMeta {
   title: string
@@ -41,6 +40,8 @@ const isTaskEditor = computed(
   () => route.path === '/tasks/new' || /^\/tasks\/[^/]+\/edit$/.test(route.path),
 )
 
+const isDashboard = computed(() => route.path === '/')
+
 const connection = computed(() => {
   switch (store.connection) {
     case 'sse':
@@ -56,13 +57,6 @@ const connection = computed(() => {
 
 const running = computed(() => store.snapshot.active)
 const runningNames = computed(() => running.value.map((item) => item.task_id).join('、'))
-
-const taskCount = computed(() => {
-  if (store.tasksError === '' && store.tasks.length > 0) return store.tasks.length
-  return store.snapshot.tasks.length || store.tasks.length
-})
-
-const footerMessage = computed(() => store.snapshot.message || '就绪')
 
 function closeMenu(): void {
   menuOpen.value = false
@@ -82,9 +76,9 @@ onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   try {
     const value = await fetchVersion()
-    version.value = value || '未知'
+    store.version = value || '未知'
   } catch {
-    version.value = '未知'
+    store.version = '未知'
   }
 })
 
@@ -98,14 +92,14 @@ onBeforeUnmount(() => {
   <div class="app-shell" :class="{ 'sidebar-open': menuOpen }">
     <AppSidebar
       :open="menuOpen"
-      :version="version"
+      :version="store.version"
       :connection="store.connection"
       @close="closeMenu"
     />
 
     <div v-if="menuOpen" class="sidebar-overlay" @click="closeMenu"></div>
 
-    <div class="app-body">
+    <div class="app-body" :class="{ 'app-body-fixed': isDashboard }">
       <header class="app-header">
         <button
           type="button"
@@ -156,25 +150,10 @@ onBeforeUnmount(() => {
         </RouterLink>
       </header>
 
-      <main class="app-main">
+      <main class="app-main" :class="{ 'app-main-fixed': isDashboard }">
         <BannerView v-if="store.banner" :banner="store.banner" @close="clearBanner" />
         <RouterView />
       </main>
-
-      <footer class="app-statusbar">
-        <span class="status-dot" :class="`status-${store.connection}`"></span>
-        <span class="status-message">{{ footerMessage }}</span>
-        <span class="status-meta">
-          <span class="status-count">任务 {{ taskCount }}</span>
-          <span v-if="store.snapshot.error_count > 0" class="status-count status-count-err">
-            错误 {{ store.snapshot.error_count }}
-          </span>
-          <span v-if="store.snapshot.warning_count > 0" class="status-count status-count-warn">
-            警告 {{ store.snapshot.warning_count }}
-          </span>
-          <span class="status-count status-count-idle">{{ version || '版本未知' }}</span>
-        </span>
-      </footer>
     </div>
   </div>
 </template>

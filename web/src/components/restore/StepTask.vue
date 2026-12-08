@@ -46,10 +46,7 @@ function onChange(event: Event): void {
         </option>
       </select>
       <div v-if="loading" class="hint">正在加载任务列表…</div>
-      <div v-else-if="tasks.length === 0" class="hint">
-        还没有任务。请先在“任务”页面创建备份任务。
-      </div>
-      <div v-else class="hint">任务类型决定后续可恢复的版本形式。</div>
+      <div v-else-if="tasks.length > 0" class="hint">任务类型决定后续可恢复的版本形式。</div>
     </div>
 
     <div v-if="selected" class="panel-note">

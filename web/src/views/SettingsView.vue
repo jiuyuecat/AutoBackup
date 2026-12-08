@@ -444,7 +444,6 @@ onMounted(() => {
   flex-direction: column;
   gap: 14px;
   width: 100%;
-  max-width: 1100px;
   min-width: 0;
 }
 

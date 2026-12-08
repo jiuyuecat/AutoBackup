@@ -18,6 +18,7 @@ interface AppState {
   tasksError: string
   snapshot: StateSnapshot
   connection: ConnectionState
+  version: string
   banner: Banner | null
 }
 
@@ -39,6 +40,7 @@ const state = reactive<AppState>({
   tasksError: '',
   snapshot: emptySnapshot(),
   connection: 'connecting',
+  version: '读取中…',
   banner: null,
 })
 

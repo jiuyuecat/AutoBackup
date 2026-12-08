@@ -34,7 +34,7 @@ const pendingDelete = ref<TaskRow | null>(null)
 const search = ref('')
 const typeFilter = ref<TypeFilter>('all')
 const statusFilter = ref<StatusFilter>('all')
-const warningsOpen = ref(true)
+const warningsOpen = ref(false)
 
 const rows = computed<TaskRow[]>(() => {
   const runtimeById = new Map(store.snapshot.tasks.map((task) => [task.id, task]))
@@ -87,6 +87,22 @@ const filteredRows = computed(() => {
 const activeRows = computed(() => store.snapshot.active)
 const recentLogs = computed(() => store.snapshot.logs.slice(-200))
 const warnings = computed(() => store.snapshot.warnings)
+
+const taskCount = computed(() => {
+  if (store.tasksError === '' && store.tasks.length > 0) return store.tasks.length
+  return store.snapshot.tasks.length || store.tasks.length
+})
+const footerMessage = computed(() => store.snapshot.message || '就绪')
+
+const logPanelRef = ref<InstanceType<typeof LogPanel> | null>(null)
+const logPaused = ref(false)
+
+function toggleLogPause(): void {
+  const panel = logPanelRef.value
+  if (panel === null) return
+  panel.togglePause()
+  logPaused.value = panel.isPaused()
+}
 
 const filteredIds = computed(() => filteredRows.value.map((row) => row.id))
 const allSelected = computed(
@@ -394,43 +410,45 @@ async function confirmDelete(): Promise<void> {
         <span class="spacer"></span>
       </div>
 
-      <div v-if="rows.length === 0 && store.tasksLoading" class="empty-state">
-        <span class="empty-icon"><AppIcon name="loader" :size="26" /></span>
-        <h3>正在加载任务…</h3>
-      </div>
+      <div class="task-card-body">
+        <div v-if="rows.length === 0 && store.tasksLoading" class="empty-state">
+          <span class="empty-icon"><AppIcon name="loader" :size="26" /></span>
+          <h3>正在加载任务…</h3>
+        </div>
 
-      <div v-else-if="rows.length === 0" class="empty-state">
-        <span class="empty-icon"><AppIcon name="archive" :size="26" /></span>
-        <h3>还没有备份任务</h3>
-        <p>创建第一个任务，把重要目录完整打包或按块增量备份到本地磁盘。</p>
-        <button type="button" class="btn btn-primary" @click="openNew">
-          <AppIcon name="plus" :size="14" />
-          新建备份
-        </button>
-      </div>
+        <div v-else-if="rows.length === 0" class="empty-state">
+          <span class="empty-icon"><AppIcon name="archive" :size="26" /></span>
+          <h3>还没有备份任务</h3>
+          <p>创建第一个任务，把重要目录完整打包或按块增量备份到本地磁盘。</p>
+          <button type="button" class="btn btn-primary" @click="openNew">
+            <AppIcon name="plus" :size="14" />
+            新建备份
+          </button>
+        </div>
 
-      <div v-else-if="filteredRows.length === 0" class="empty-state">
-        <span class="empty-icon"><AppIcon name="search" :size="26" /></span>
-        <h3>没有匹配的任务</h3>
-        <p>当前搜索或筛选条件没有结果，尝试放宽类型、状态或关键字。</p>
-        <button v-if="hasFilters" type="button" class="btn btn-ghost" @click="clearFilters">
-          清除筛选
-        </button>
-      </div>
+        <div v-else-if="filteredRows.length === 0" class="empty-state">
+          <span class="empty-icon"><AppIcon name="search" :size="26" /></span>
+          <h3>没有匹配的任务</h3>
+          <p>当前搜索或筛选条件没有结果，尝试放宽类型、状态或关键字。</p>
+          <button v-if="hasFilters" type="button" class="btn btn-ghost" @click="clearFilters">
+            清除筛选
+          </button>
+        </div>
 
-      <TaskList
-        v-else
-        v-model:selected="selected"
-        :rows="filteredRows"
-        :active="activeRows"
-        :busy="busy"
-        @run="handleRun"
-        @cancel="handleCancel"
-        @edit="openEdit"
-        @delete="requestDelete"
-        @restore="openRestore"
-        @logs="openLogs"
-      />
+        <TaskList
+          v-else
+          v-model:selected="selected"
+          :rows="filteredRows"
+          :active="activeRows"
+          :busy="busy"
+          @run="handleRun"
+          @cancel="handleCancel"
+          @edit="openEdit"
+          @delete="requestDelete"
+          @restore="openRestore"
+          @logs="openLogs"
+        />
+      </div>
     </section>
 
     <section class="card fold-card" aria-labelledby="warnings-title">
@@ -467,18 +485,50 @@ async function confirmDelete(): Promise<void> {
       </div>
     </section>
 
-    <section class="card" aria-labelledby="logs-title">
+    <section class="card log-card" aria-labelledby="logs-title">
       <div class="card-h">
         <div class="card-title-group">
           <h2 id="logs-title">最近日志</h2>
-          <span class="hint">SSE 实时追加 · 最近 50 条</span>
+          <div class="log-status-line">
+            <span class="status-dot" :class="`status-${store.connection}`"></span>
+            <span class="log-status-item">任务 {{ taskCount }}</span>
+            <span class="log-status-sep">·</span>
+            <span class="log-status-item">{{ footerMessage }}</span>
+            <template v-if="store.snapshot.error_count > 0">
+              <span class="log-status-sep">·</span>
+              <span class="log-status-item log-status-err">错误 {{ store.snapshot.error_count }}</span>
+            </template>
+            <template v-if="store.snapshot.warning_count > 0">
+              <span class="log-status-sep">·</span>
+              <span class="log-status-item log-status-warn">警告 {{ store.snapshot.warning_count }}</span>
+            </template>
+            <span class="log-status-sep">·</span>
+            <span class="log-status-item log-status-version">{{ store.version || '版本未知' }}</span>
+          </div>
         </div>
-        <RouterLink to="/logs" class="btn btn-sm btn-ghost">
-          <AppIcon name="logs" :size="12" />
-          查看全部
-        </RouterLink>
+        <div class="log-card-actions">
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            :class="{ active: logPaused }"
+            :aria-pressed="logPaused"
+            @click="toggleLogPause"
+          >
+            {{ logPaused ? '继续滚动' : '暂停滚动' }}
+          </button>
+          <RouterLink to="/logs" class="btn btn-sm btn-ghost">
+            <AppIcon name="logs" :size="12" />
+            查看全部
+          </RouterLink>
+        </div>
       </div>
-      <LogPanel :entries="recentLogs" :limit="50" empty-text="暂无日志" />
+      <LogPanel
+        ref="logPanelRef"
+        :entries="recentLogs"
+        :limit="50"
+        empty-text="暂无日志"
+        :show-pause="false"
+      />
     </section>
 
     <ConfirmDialog
@@ -621,7 +671,21 @@ async function confirmDelete(): Promise<void> {
 }
 
 .task-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
   padding: 0;
+}
+
+.task-card-bar {
+  flex-shrink: 0;
+}
+
+.task-card-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .task-card-bar {
@@ -696,6 +760,51 @@ async function confirmDelete(): Promise<void> {
 
 .fold-card {
   padding: 0;
+}
+
+.log-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.log-card .card-title-group {
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.log-card-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 8px;
+}
+
+.log-status-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.log-status-sep {
+  color: #66666d;
+}
+
+.log-status-version {
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.log-status-err {
+  color: var(--err);
+}
+
+.log-status-warn {
+  color: var(--warn);
 }
 
 .fold-head {

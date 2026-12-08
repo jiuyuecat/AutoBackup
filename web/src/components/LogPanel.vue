@@ -8,11 +8,13 @@ const props = withDefaults(
     limit?: number
     emptyText?: string
     tall?: boolean
+    showPause?: boolean
   }>(),
   {
     limit: 200,
     emptyText: '暂无日志',
     tall: false,
+    showPause: true,
   },
 )
 
@@ -80,16 +82,21 @@ function restoreScroll(anchor: ScrollAnchor | null): void {
   el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight)
 }
 
-defineExpose({ captureScroll, restoreScroll })
+function isPaused(): boolean {
+  return paused.value
+}
+
+defineExpose({ captureScroll, restoreScroll, togglePause, isPaused })
 </script>
 
 <template>
   <div class="log-panel">
-    <div class="log-toolbar">
+    <div v-if="showPause || $slots.filters" class="log-toolbar">
       <div class="log-toolbar-left">
         <slot name="filters"></slot>
       </div>
       <button
+        v-if="showPause"
         type="button"
         class="btn btn-sm btn-ghost"
         :class="{ active: paused }"
