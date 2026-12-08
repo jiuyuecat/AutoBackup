@@ -177,3 +177,35 @@ func (q *Queries) ListIndexBlockLinks(ctx context.Context, indexVolumeID int64) 
 	}
 	return links, nil
 }
+
+// DeleteIndexBlockLink 删除一对索引卷/块卷关联；不存在时返回 ErrNotFound。
+func (q *Queries) DeleteIndexBlockLink(ctx context.Context, indexVolumeID, blockVolumeID int64) error {
+	res, err := q.q.ExecContext(ctx, `DELETE FROM indexblocklink
+		WHERE index_volume_id = ? AND block_volume_id = ?`, indexVolumeID, blockVolumeID)
+	if err != nil {
+		return fmt.Errorf("删除索引卷 %d 与块卷 %d 的关联失败: %w", indexVolumeID, blockVolumeID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取索引卷 %d 与块卷 %d 的删除结果失败: %w", indexVolumeID, blockVolumeID, err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("索引卷 %d 与块卷 %d 的关联: %w", indexVolumeID, blockVolumeID, ErrNotFound)
+	}
+	return nil
+}
+
+// DeleteIndexBlockLinksByVolume 删除所有涉及指定卷的关联（作为索引卷或块卷），
+// 返回删除的行数。用于对账/compact 清理孤立卷。
+func (q *Queries) DeleteIndexBlockLinksByVolume(ctx context.Context, volumeID int64) (int64, error) {
+	res, err := q.q.ExecContext(ctx, `DELETE FROM indexblocklink
+		WHERE index_volume_id = ? OR block_volume_id = ?`, volumeID, volumeID)
+	if err != nil {
+		return 0, fmt.Errorf("删除卷 %d 的索引关联失败: %w", volumeID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("读取卷 %d 的关联删除结果失败: %w", volumeID, err)
+	}
+	return affected, nil
+}
