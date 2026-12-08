@@ -486,7 +486,7 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 
 状态机：`queued → scanning → compressing → finalizing → done | no_changes | cancelled | error`。
 
-1. **预检**：源目录存在；目标目录存在且可写；任务未在运行；获取任务锁。
+1. **预检**：源目录存在；目标目录不存在时创建（0755），存在时必须可写；任务未在运行；获取任务锁。
 2. **扫描**：递归遍历源目录，应用深度、include/exclude 正则；统计文件数、总字节数；读取失败的文件记 warning 并跳过。
 3. **压缩**：再次遍历，按相同规则流式写入 `.tmp` zip；每写一个文件更新进度；文件被占用/无权限时跳过并 warning。
 4. **落盘**：关闭 zip、`fsync`、原子改名为正式文件。
@@ -641,7 +641,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
    - 磁盘有文件、DB 无记录 → 记录 warning，不自动删除（可能来自中断的运行）；提供后续 `verify` 命令处理。
 3. 清理逻辑孤儿：`block` 行若既不被 `blocksetentry` 引用，也不匹配任何 `blocklisthash.hash` → 移到 `deletedblock`。
 4. `remotevolume.state=temporary` 的行：删除对应记录与临时文件。
-5. 全量任务：删除 `{taskid}_*.zip.tmp`，执行 keep_count 清理。
+5. 全量任务：删除 `{taskid}_*.zip.tmp`，执行 keep_count 清理；目标目录不存在时跳过。
 
 ## 13. 日志规范
 
