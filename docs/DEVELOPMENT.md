@@ -645,7 +645,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 ## 13. 日志规范
 
-- 文件：进程启动时创建 `logs/YYYY.M.D_HHMM.log`（月/日/时不补零）；同分钟冲突追加 `_2`。
+- 文件：进程启动时创建 `logs/YYYY.M.D_HHMM.log`（月/日不补零，时/分两位补零，与参考实现 `strftime("%H%M")` 一致）；同分钟冲突追加 `_2`。
 - 头部：
 
 ```text
