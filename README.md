@@ -11,57 +11,66 @@
 
 - 任务级 `full` / `incremental` 两种类型，独立配置。
 - 计划任务：每天固定时间（`HH:MM`）或间隔（`Nm` / `Nh` / `Nd`），支持按星期过滤。
-- 包含/排除正则、目录深度、自动保留清理。
-- WebUI：任务列表、5 步编辑向导、实时进度、日志、版本浏览、完整恢复。
-- 单文件：前端构建产物通过 `go:embed` 打包，运行时只需要一个可执行文件。
-- 双端：Windows amd64 与 Linux amd64；纯 Go 依赖，交叉编译无需 cgo。
+- 包含/排除正则、目录深度、自动保留清理（`keep_count` / `keep_versions` / `keep_time`）。
+- 增量块级去重：首次全量块、二次零上传、改一文件只上传变化块。
+- 完整恢复：全量 zip 或增量版本 → 目标目录；支持整版本/文件/目录范围、覆盖/跳过/重命名、路径安全与跨系统元数据映射；恢复任务优先于备份。
+- 版本删除、浪费空间 compact、从 dlist/dindex/dblock 重建索引库（库函数）。
+- WebUI：任务列表、5 步向导、实时进度与日志、恢复向导、设置、YAML 手工导入导出。
+- 单文件：前端构建产物通过 `go:embed` 打包；SQLite 使用纯 Go 驱动，无 cgo。
+- 双端：Windows amd64 与 Linux amd64；Windows 服务与 systemd 部署支持。
 - 跨系统恢复：Windows 备份可在 Linux 恢复，反之亦然；权限/属性按目标系统尽力映射。
-- SQLite 存配置与索引（`modernc.org/sqlite`，纯 Go、无 cgo）。
 
 ## 当前状态
 
-项目处于 **P0 阶段（地基）**。设计与阶段计划见：
+P0–P4 已完成并打 tag（`phase-0` ~ `phase-4`）；P5 UI 完善与 P6 发布运维正在收尾。
+详细设计与阶段计划见：
 
 - [开发规格与阶段计划](docs/DEVELOPMENT.md)
 - [进度清单](docs/PROGRESS.md)
-- [AI 开发代理工作手册](AGENTS.md)
+- [部署与使用](docs/DEPLOYMENT.md)
 
 ## 构建
 
 前置：Go 1.26+、Node.js 20+（仅构建前端时需要）。
 
 ```bash
-# 前端
-cd web
-npm ci
-npm run build
+# 前端 + 双端产物
+scripts/build.sh
+
+# 仅使用已提交的 web/dist
+scripts/build.sh --skip-web
 
 # 当前平台
 go build -trimpath -o bin/autobackup ./cmd/autobackup
-
-# Windows amd64
-GOOS=windows GOARCH=amd64 go build -trimpath -o bin/autobackup_windows_amd64.exe ./cmd/autobackup
-
-# Linux amd64
-GOOS=linux GOARCH=amd64 go build -trimpath -o bin/autobackup_linux_amd64 ./cmd/autobackup
 ```
 
 运行时数据默认放在可执行文件同级：
 
 ```text
-data/              应用库与每任务索引库
+data/              应用库与每任务索引库（--data-dir 可覆盖）
 logs/              运行日志
 ```
 
-可用 `--data-dir` 覆盖；systemd 部署建议使用 `/var/lib/autobackup`。
+systemd 部署建议 `--data-dir=/var/lib/autobackup`；Windows 服务建议 `C:\ProgramData\AutoBackup`。
+
+## 快速开始
+
+```bash
+./bin/autobackup_linux_amd64 --data-dir=/var/lib/autobackup
+# Windows: bin\autobackup_windows_amd64.exe --data-dir="C:\ProgramData\AutoBackup"
+```
+
+浏览器打开 `http://127.0.0.1:8765/`，在任务向导中创建第一个备份任务。
+服务安装与升级见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
 ## 目录结构
 
 ```text
 cmd/autobackup/    程序入口
-internal/          后端实现（含 fsutil 平台抽象层）
+internal/          后端实现（config/scheduler/fsutil/backup/logfile/state/web/...）
 web/               前端源码与构建产物（dist 会被 go:embed）
-docs/              开发文档
+deploy/            systemd unit、Windows 服务说明
+docs/              开发、部署与进度文档
 reference/         参考项目源码（不提交）
 tmp/               临时文件与手工测试数据（不提交）
 ```
