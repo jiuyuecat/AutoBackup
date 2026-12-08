@@ -1,0 +1,13 @@
+* text=auto
+*.go text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.sql text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.css text eol=lf
+*.ts text eol=lf
+*.vue text eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf

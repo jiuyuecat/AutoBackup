@@ -1,0 +1,827 @@
+# AutoBackup 开发规格与阶段计划
+
+> 本文件是项目唯一规格来源。代码实现、测试、UI 文案必须与本文一致；变更流程见第 20 节。
+
+## 1. 项目目标与边界
+
+### 1.1 目标
+
+用 Go 重写自动备份程序，交付 Windows 优先、单 exe、带 WebUI 的备份工具：
+
+- 支持两种任务类型：`full`（完整 zip）与 `incremental`（块级去重）。
+- 计划任务、手动运行、取消、实时进度、历史日志。
+- WebUI：任务列表、5 步编辑向导、进度面板、日志、版本浏览、完整恢复。
+- 配置与索引存 SQLite；增量索引按任务分库，可重建。
+- 单 exe：前端构建产物 `go:embed`，运行时只需 exe + 数据目录。
+
+### 1.2 v1 不做
+
+- 加密（AES 等）、远端后端（S3/FTP/WebDAV 等）、VSS 快照、USN journal。
+- 跨任务块去重、增量链跨机器迁移、断点续传。
+- 移动端适配、多用户/权限系统。
+- `hybrid` 的“多读单写”：配置值接受，行为等同 `serial`。
+
+### 1.3 参考来源
+
+- 全量行为、日志格式、文件命名：`reference/autobackup`（只读参考，不提交）。
+- 增量模型、WebUI 操作流：`reference/duplicati`（只读参考，不提交）。
+
+## 2. 已锁定决策
+
+| # | 决策 |
+|---|---|
+| 1 | 增量采用块级去重：`dblock` / `dindex` / `dlist` 三类 zip 卷 + 每任务 SQLite 索引 |
+| 2 | 第一版 WebUI 提供完整恢复（版本 → 文件树 → 目标目录） |
+| 3 | 任务配置只存 SQLite；不读取 `config.yaml`，不做 YAML 自动导入；YAML 仅手工导入/导出 |
+| 4 | `full` 与 `incremental` 是独立任务类型，由 `tasks.type` 区分 |
+| 5 | 全量任务保留 `{taskid}_{YYYYMMDD_HHMMSS}.zip`、`.tmp` 原子改名、`keep_count` 按 mtime 清理 |
+| 6 | 日志保留 `logs/YYYY.M.D_HHMM.log` 与 `[HH:MM:SS] [LEVEL] msg` 格式 |
+| 7 | v1 只备份本地磁盘；不做加密、远端、VSS、USN |
+| 8 | SQLite 驱动固定 `modernc.org/sqlite`；全项目禁止 cgo |
+
+## 3. 技术栈与目录结构
+
+### 3.1 技术栈
+
+| 层 | 选型 | 说明 |
+|---|---|---|
+| 语言 | Go 1.25+ | Windows amd64 为主 |
+| SQLite | `modernc.org/sqlite` | 纯 Go，无 cgo |
+| 压缩 | 标准库 `archive/zip` + `compress/flate` | zip deflate，级别 6 默认 |
+| 哈希 | 标准库 `crypto/sha256` | 块哈希、文件哈希 |
+| HTTP | 标准库 `net/http` | REST + SSE |
+| 前端 | Vue 3 + Vite + TypeScript | 构建产物 `web/dist` 通过 `go:embed` 打包 |
+| 样式 | 手写 CSS | 沿用原项目深色变量，不引入组件库 |
+
+### 3.2 目录结构
+
+```text
+cmd/autobackup/            程序入口、命令行参数
+internal/
+  app/                     应用装配、生命周期、锁
+  config/                  应用库、任务/设置 DAO、校验
+  scheduler/               计划解析、队列、触发/取消
+  backup/
+    full/                  全量引擎
+    incr/                  增量引擎
+      scan.go              枚举、过滤、变化检测
+      chunk.go             切块、哈希、blocklist
+      volume.go            dblock/dindex/dlist 读写
+      index/               索引库 DAO 与事务
+      pipeline.go          增量备份编排
+      retention.go         版本删除
+      compact.go           compact
+      reconcile.go         启动对账
+      restore.go           增量恢复
+  logfile/                 文件日志、内存环形缓冲
+  state/                   共享状态、SSE 广播
+  web/                     HTTP 路由、API、embed
+  version/                 版本信息（ldflags 注入）
+web/                       前端源码；dist/ 为构建产物
+docs/                      开发文档
+scripts/                   构建脚本
+```
+
+## 4. 运行时数据布局
+
+默认数据目录 = exe 所在目录；可用 `--data-dir` 覆盖。
+
+```text
+{data-dir}/
+  backupd.db               应用库（任务、设置、运行历史）
+  backupd.lock             单实例锁
+  index/{taskid}.db        增量任务索引库
+  locks/{taskid}.lock      任务运行锁
+  logs/YYYY.M.D_HHMM.log   运行日志（进程启动时新建）
+
+{target}/                  全量：zip 文件；增量：三类卷
+  {taskid}_{YYYYMMDD_HHMMSS}.zip           全量产物
+  {taskid}_b{32hex}.dblock.zip             增量数据卷
+  {taskid}_i{32hex}.dindex.zip             增量索引卷
+  {taskid}_{YYYYMMDD_HHMMSS}.dlist.zip     增量版本清单
+  .tmp/                                    增量临时卷（运行时）
+```
+
+约束：
+
+- 任务 ID：`^[A-Za-z0-9_.-]{1,64}$`，全局唯一。
+- `source_path`、`target_path` 必须是绝对路径。
+- 目标目录不能位于源目录内部；源目录也不能位于目标目录内部。
+- 目标目录必须可写；增量任务的目标必须是本地路径。
+- 全量与增量任务可以共用目标目录（靠前缀区分），但推荐分开。
+
+## 5. 应用数据库（data/backupd.db）
+
+SQLite 开启 WAL、`busy_timeout=5000`、`foreign_keys=ON`。
+
+```sql
+CREATE TABLE schema_migrations (
+  version    INTEGER PRIMARY KEY,
+  applied_at TEXT NOT NULL
+);
+
+CREATE TABLE settings (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE tasks (
+  id                TEXT PRIMARY KEY,
+  name              TEXT NOT NULL,
+  type              TEXT NOT NULL CHECK (type IN ('full','incremental')),
+  enabled           INTEGER NOT NULL DEFAULT 1,
+  source_path       TEXT NOT NULL,
+  target_path       TEXT NOT NULL,
+  depth             INTEGER NOT NULL DEFAULT 0,
+  schedule          TEXT NOT NULL,              -- "02:00" | "90m" | "2h" | "1d"
+  schedule_days     TEXT NOT NULL DEFAULT 'all',-- "all" | "1,3,5"
+  compression_level INTEGER NOT NULL DEFAULT 6,
+  auto_delete       INTEGER NOT NULL DEFAULT 0,
+  keep_count        INTEGER NOT NULL DEFAULT 0, -- full
+  keep_versions     INTEGER NOT NULL DEFAULT 0, -- incremental
+  keep_time         TEXT NOT NULL DEFAULT '',   -- 如 "30d"
+  blocksize         INTEGER NOT NULL DEFAULT 1048576,
+  dblock_size       INTEGER NOT NULL DEFAULT 52428800,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+
+CREATE TABLE task_filters (
+  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  kind    TEXT NOT NULL CHECK (kind IN ('include','exclude')),
+  pattern TEXT NOT NULL,
+  ord     INTEGER NOT NULL
+);
+
+CREATE TABLE task_state (
+  task_id        TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  next_run       TEXT,
+  last_run       TEXT,
+  last_status    TEXT,
+  last_elapsed_ms INTEGER,
+  last_error     TEXT
+);
+
+CREATE TABLE run_history (
+  id           TEXT PRIMARY KEY,
+  task_id      TEXT NOT NULL,
+  kind         TEXT NOT NULL,   -- backup | restore | verify | compact
+  started_at   TEXT NOT NULL,
+  finished_at  TEXT,
+  status       TEXT NOT NULL,   -- running | done | no_changes | cancelled | error
+  files_total  INTEGER NOT NULL DEFAULT 0,
+  files_done   INTEGER NOT NULL DEFAULT 0,
+  bytes_total  INTEGER NOT NULL DEFAULT 0,
+  bytes_done   INTEGER NOT NULL DEFAULT 0,
+  output       TEXT,
+  error        TEXT
+);
+```
+
+设置键：
+
+| key | 默认值 | 说明 |
+|---|---|---|
+| `web.host` | `127.0.0.1` | 监听地址 |
+| `web.port` | `8765` | 端口 |
+| `web.open_browser` | `true` | 启动后打开浏览器 |
+| `log.level` | `info` | trace/debug/info/warn/error |
+| `mode` | `serial` | serial/parallel；hybrid 视为 serial |
+| `parallel.max` | `4` | parallel 模式最大并发任务数 |
+| `msg` | 空 | 消息模板 |
+| `ui.labels` | `{}` | 界面文本覆盖，JSON |
+
+时间统一存 RFC3339 UTC 字符串；展示时转本地时间。
+
+## 6. 索引数据库（data/index/{taskid}.db）
+
+每个增量任务一个库；全量任务不需要。开启 WAL、`busy_timeout=5000`、`foreign_keys=ON`。
+
+```sql
+CREATE TABLE config (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+-- 固定键：format_version=1, task_id, blocksize, hash_algorithm=SHA256,
+--         compression=zip, created_at
+
+CREATE TABLE remotevolume (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT NOT NULL UNIQUE,     -- 文件名，不含路径
+  type       TEXT NOT NULL CHECK (type IN ('blocks','index','files')),
+  size       INTEGER NOT NULL DEFAULT 0,
+  hash       TEXT NOT NULL DEFAULT '', -- 整个卷文件的 SHA256（base64url）
+  state      TEXT NOT NULL,            -- temporary | uploaded | deleting | deleted
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE fileset (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  volume_id  INTEGER NOT NULL REFERENCES remotevolume(id),
+  timestamp  TEXT NOT NULL,            -- UTC RFC3339
+  file_count INTEGER NOT NULL,
+  total_size INTEGER NOT NULL,
+  is_full    INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE filelookup (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  path        TEXT NOT NULL,           -- 相对路径，'/' 分隔
+  type        TEXT NOT NULL CHECK (type IN ('file','dir','symlink')),
+  size        INTEGER NOT NULL,
+  mtime_ms    INTEGER NOT NULL,
+  meta_hash   TEXT NOT NULL,
+  meta_json   TEXT NOT NULL,
+  blockset_id INTEGER,
+  link_target TEXT
+);
+
+CREATE UNIQUE INDEX ux_filelookup
+  ON filelookup(path, type, ifnull(blockset_id, 0), meta_hash);
+
+CREATE TABLE filesetentry (
+  fileset_id INTEGER NOT NULL REFERENCES fileset(id) ON DELETE CASCADE,
+  file_id    INTEGER NOT NULL REFERENCES filelookup(id),
+  PRIMARY KEY (fileset_id, file_id)
+);
+
+CREATE TABLE blockset (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  length    INTEGER NOT NULL,          -- 文件字节数
+  full_hash TEXT NOT NULL,
+  UNIQUE (full_hash, length)
+);
+
+CREATE TABLE block (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  hash      TEXT NOT NULL,             -- base64url(SHA256)
+  size      INTEGER NOT NULL,
+  volume_id INTEGER NOT NULL REFERENCES remotevolume(id),
+  UNIQUE (hash, size)
+);
+
+CREATE TABLE blocksetentry (
+  blockset_id INTEGER NOT NULL REFERENCES blockset(id) ON DELETE CASCADE,
+  idx         INTEGER NOT NULL,
+  block_id    INTEGER NOT NULL REFERENCES block(id),
+  PRIMARY KEY (blockset_id, idx)
+);
+
+CREATE TABLE blocklisthash (
+  blockset_id INTEGER NOT NULL REFERENCES blockset(id) ON DELETE CASCADE,
+  idx         INTEGER NOT NULL,
+  hash        TEXT NOT NULL,
+  PRIMARY KEY (blockset_id, idx)
+);
+
+CREATE TABLE deletedblock (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  hash      TEXT NOT NULL,
+  size      INTEGER NOT NULL,
+  volume_id INTEGER NOT NULL,
+  UNIQUE (hash, size, volume_id)
+);
+
+CREATE TABLE indexblocklink (
+  index_volume_id INTEGER NOT NULL REFERENCES remotevolume(id),
+  block_volume_id INTEGER NOT NULL REFERENCES remotevolume(id),
+  PRIMARY KEY (index_volume_id, block_volume_id)
+);
+```
+
+说明：
+
+- `blockset_id` 为 `NULL` 表示目录/符号链接/空文件；空文件仍按长度 0 建 `blockset`，便于统一。
+- 块是全局去重单位；`block(hash,size)` 唯一。
+- blocklist 块也是普通块，存在 `block` 表里；`blocklisthash` 只记录文件 blockset 与 blocklist 块的顺序关系。
+- 不设引用计数字段；删除时按“是否仍被 `blocksetentry` 或 `blocklisthash` 引用”判断存活。
+
+## 7. 备份格式
+
+### 7.1 全量任务
+
+- 文件名：`{taskid}_{YYYYMMDD_HHMMSS}.zip`（本地时间）。
+- 同秒冲突：已存在时追加 `_2`、`_3`，如 `dfk_20261208_030000_2.zip`。
+- 临时文件：`{zipname}.tmp`，写完 `fsync` 后 `os.Rename` 为正式文件。
+- zip 内容：文件条目使用相对路径、`/` 分隔；目录条目不写（保持原项目行为）；文件 mtime 保留。
+- 符号链接：跟随（与原项目一致）。
+- 压缩：deflate，级别 `compression_level`（默认 6）。
+- 进度阶段：`scanning`（统计文件数/字节数）→ `compressing`（流式写入）→ `done`。
+- 保留：`auto_delete=1` 且 `keep_count>0` 时，按 `{taskid}_*.zip` 的 mtime 倒序保留最新 N 个；启动时清理残留 `{taskid}_*.zip.tmp` 并执行同样清理。
+
+### 7.2 增量任务卷
+
+| 类型 | 文件名 | 内容 |
+|---|---|---|
+| 数据卷 | `{taskid}_b{32位小写hex}.dblock.zip` | `manifest.json` + 块条目 |
+| 索引卷 | `{taskid}_i{32位小写hex}.dindex.zip` | `manifest.json` + `vol/<dblock名>.json` + `list/<hash>` |
+| 清单卷 | `{taskid}_{YYYYMMDD_HHMMSS}.dlist.zip` | `manifest.json` + `fileset.json` + `filelist.json` |
+
+临时目录：`{target}/.tmp/`；卷写入顺序为“临时文件 → fsync → 原子改名 → 索引库提交”。成功运行结束后删除空 `.tmp/`。
+
+#### manifest.json
+
+```json
+{
+  "format": "autobackup/1",
+  "volume_type": "blocks",
+  "task_id": "dfk",
+  "created_at": "2026-12-08T03:00:00Z",
+  "blocksize": 1048576,
+  "hash_algorithm": "SHA256",
+  "compression": "zip"
+}
+```
+
+`volume_type`：`blocks` / `index` / `files`。
+
+#### dblock
+
+zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始块字节（由 zip deflate 压缩）。manifest 之外不写别的文件。
+
+#### dindex
+
+- `vol/<dblock 文件名>.json`：
+
+```json
+{
+  "volume": "dfk_b0123456789abcdef0123456789abcdef.dblock.zip",
+  "volume_hash": "<整个 dblock 文件的 SHA256 base64url>",
+  "volume_size": 52428800,
+  "blocks": [
+    {"hash": "<base64url>", "size": 1048576}
+  ]
+}
+```
+
+- `list/<blocklist hash 的 base64url>`：该 blocklist 块的原始内容（即若干 32 字节块哈希顺序拼接后的字节）。
+
+#### dlist
+
+- `fileset.json`：
+
+```json
+{
+  "timestamp": "2026-12-08T03:00:00Z",
+  "is_full": true,
+  "file_count": 193391,
+  "total_size": 147897548032
+}
+```
+
+- `filelist.json`：数组，每个文件/目录/符号链接一条：
+
+```json
+{
+  "path": "plugins/foo.jar",
+  "type": "file",
+  "size": 123456,
+  "mtime_ms": 1765000000123,
+  "mode": 420,
+  "attrs": 32,
+  "blockhash": "<base64url>"        // 0 < size <= blocksize 时存在
+}
+```
+
+大文件（`size > blocksize`）用 `blocklists` 代替 `blockhash`：
+
+```json
+{
+  "path": "world/region/r.0.0.mca",
+  "type": "file",
+  "size": 10485760,
+  "mtime_ms": 1765000000123,
+  "blocklists": ["<base64url>", "<base64url>"]
+}
+```
+
+目录：
+
+```json
+{"path": "plugins", "type": "dir", "size": 0, "mtime_ms": 1765000000123, "mode": 2147484141}
+```
+
+符号链接：
+
+```json
+{"path": "link", "type": "symlink", "size": 0, "mtime_ms": 1765000000123, "link_target": "target"}
+```
+
+空文件：不写 `blockhash`/`blocklists`，`size=0`；恢复时创建空文件。
+
+### 7.3 哈希与块算法
+
+- 块大小默认 1 MiB；文件按块大小顺序切分，最后一块可小于块大小。
+- 块哈希：SHA256(原始块字节)，base64url 无填充存储。
+- 文件完整哈希：SHA256(整个文件内容)，用于 `blockset.full_hash`。
+- blocklist：把所有数据块哈希的原始 32 字节按顺序拼接；按 `blocksize` 切分这个字节流，每段作为一个 blocklist 块，计算其块哈希并写入 dblock。
+- 单块文件不需要 blocklist；多块文件的 dlist 只记录 blocklist 块哈希。
+- 恢复时：dlist → blocklist 块 → 数据块哈希序列 → 数据块。
+- 元数据 `meta_json`：规范化 JSON（字段固定顺序）：
+  `{"type":"file","size":123,"mtime_ms":...,"mode":420,"attrs":32,"link_target":""}`
+  `meta_hash = base64url(SHA256(meta_json 字节))`。元数据不单独做块存储，直接放在 dlist/`filelookup` 中（v1 简化）。
+
+## 8. 全量备份流程
+
+状态机：`queued → scanning → compressing → finalizing → done | no_changes | cancelled | error`。
+
+1. **预检**：源目录存在；目标目录存在且可写；任务未在运行；获取任务锁。
+2. **扫描**：递归遍历源目录，应用深度、include/exclude 正则；统计文件数、总字节数；读取失败的文件记 warning 并跳过。
+3. **压缩**：再次遍历，按相同规则流式写入 `.tmp` zip；每写一个文件更新进度；文件被占用/无权限时跳过并 warning。
+4. **落盘**：关闭 zip、`fsync`、原子改名为正式文件。
+5. **清理**：`auto_delete` 开启时按 mtime 保留最新 `keep_count` 个；记录本次运行到 `run_history`。
+6. **取消**：任意阶段收到取消 → 关闭 zip、删除 `.tmp`、状态 `cancelled`；不影响已有备份。
+7. **启动清理**：删除 `<target>/{taskid}_*.zip.tmp`；执行一次 keep_count 清理。
+
+日志节奏（与原项目一致）：
+
+- `[扫描] 正在统计文件: <source>`
+- `[扫描] 完成，共 N 个文件，总大小 X MB`
+- `[压缩] 准备中...`
+- 每 3 秒：`[压缩] done/total 文件, pct%, <相对路径>`
+- 每 1 秒：`[遍历] <目录>`
+- 跳过：`跳过文件 <相对路径>: <错误>`
+- 结束：`[<taskid>] 完成 — N files, 用时 X, <输出路径>`
+
+## 9. 增量备份流程
+
+一次运行 = 一个新版本（完整快照）。未变化文件只在新版本登记引用，只有新增/变化的块写入新卷。
+
+状态机：`queued → precheck → scanning → processing → sealing → finalizing → retention → compacting → done | no_changes | cancelled | error`。
+
+### 9.1 预检
+
+- 打开/创建索引库；校验 `blocksize`、`hash_algorithm`、`format_version` 与库中记录一致；不一致直接报错，不猜测。
+- 校验源目录存在、目标目录可写、任务锁可用。
+- 读取上一个 `fileset`（最新版本）及其 `filesetentry`，建立 `path → filelookup` 映射。
+- 清理 `<target>/.tmp` 下本任务的残留临时卷（单实例前提下）。
+
+### 9.2 扫描与变化检测
+
+递归遍历源目录：
+
+- 应用 `depth`、include/exclude 正则（与全量同一套语义）。
+- 对每个条目 `lstat`（不跟随符号链接）；记录 `type/size/mtime_ms/mode/attrs`。
+- 计算 `meta_hash`。
+- 与上一版本同路径条目比较：`type`、`size`、`meta_hash` 全部相同 → 未变化，复用旧 `filelookup.id`。
+- 不存在于上一版本 → 新文件。
+- 上一版本存在但本次未扫描到 → 视为删除（不写入新版本）。
+
+### 9.3 处理变化文件
+
+对每个新增/变化文件：
+
+1. 打开文件，按 `blocksize` 顺序切块；同时计算完整文件 SHA256。
+2. 对每块计算 SHA256；查 `block(hash,size)`：
+   - 命中 → 复用 `block.id`，不写数据。
+   - 未命中 → 写入当前 dblock writer；记录待提交的块。
+3. 多块文件：生成 blocklist 流，按 `blocksize` 切分，将每个 blocklist 块按普通块处理（查重/写入），并在 `blocklisthash` 记录顺序。
+4. 文件级去重：查 `blockset(full_hash,length)`；命中则复用 `blockset.id`（即使路径/元数据不同）。
+5. 写入/复用 `filelookup`，加入本次 fileset 的待写列表。
+
+并发：文件读取/哈希/压缩用 worker pool（默认 `min(4, GOMAXPROCS/2)`），但 dblock 写入、索引库写入、fileset 组装保持单写者。
+
+### 9.4 封卷
+
+- 当前 dblock 的压缩后大小达到 `dblock_size - blocksize` 时封卷：
+  1. 关闭 zip、fsync、原子改名为最终 dblock 文件名。
+  2. 写对应 dindex（临时文件 → fsync → 改名）。
+  3. 在索引库事务中：插入 `remotevolume`（blocks、index）、`block` 行、`indexblocklink`；提交。
+- 运行结束或取消时，把未满的 dblock 按同样流程封卷（取消时不封卷，直接删除临时文件）。
+
+### 9.5 收尾
+
+- 若有任何新增/修改/删除：
+  1. 写 `dlist`（临时文件 → fsync → 改名）。
+  2. 索引库事务：插入 `remotevolume`（files）、`fileset`、`filesetentry`；提交。
+  3. 更新 `run_history` 和 `task_state`。
+- 若无变化：
+  - 不创建新版本、不写 dlist；记录 `no_changes`；删除本次产生的临时块卷（如有）。
+- 每次运行结束都执行 `retention`（如配置了保留策略）和按需 `compact`。
+
+### 9.6 失败与取消
+
+- 失败/取消发生在 fileset 提交前：
+  - 删除本次写出的临时卷；
+  - 回滚未提交事务；
+  - 删除本次已提交但尚未被任何 blockset 引用的 `block` 行（按本次 run 记录的 volume/block id）；
+  - 旧版本保持可用。
+- 崩溃恢复：启动时执行第 12 节对账。
+
+## 10. 保留、删除与 compact
+
+### 10.1 保留策略（增量）
+
+- `keep_versions > 0`：保留最新 N 个版本。
+- `keep_time` 非空：保留 `now - keep_time` 之后的版本；支持 `Nm/Nh/Nd`（如 `30d`）。
+- 两者同时配置时：满足任一条件即保留（即“更宽松”的并集）；最新版本永远保留。
+- 未配置任何策略：保留全部版本。
+
+### 10.2 删除版本
+
+删除一个 `fileset`：
+
+1. 删除 `filesetentry`、`fileset` 行、对应 dlist 文件与 `remotevolume` 行。
+2. 删除不再被任何 `filesetentry` 引用的 `filelookup`。
+3. 删除不再被任何 `filelookup` 引用的 `blockset`，以及其 `blocksetentry`、`blocklisthash`。
+4. 把不再被 `blocksetentry` 引用、也不匹配任何 `blocklisthash.hash` 的 `block` 行复制到 `deletedblock`，然后从 `block` 删除。
+
+### 10.3 compact
+
+触发条件（满足任一）：
+
+- 某个 dblock 的存活块数为 0；
+- 总浪费空间比例 ≥ `threshold`（默认 25%），且至少 2 个 dblock 有浪费；
+- 小卷（压缩后 < `dblock_size/5`）总大小 > `dblock_size`，或数量 > 20。
+
+执行：
+
+1. 读取有浪费的 dblock 中仍被 `block` 表引用的块，写入新 dblock（按原块大小与 dblock 策略）。
+2. 写新 dindex；事务插入新卷与块记录，更新 `block.volume_id`。
+3. 删除旧的 dblock/dindex 文件与 `remotevolume` 行、`indexblocklink`、`deletedblock` 中对应记录。
+4. 全程使用临时文件 + 原子改名；中断后旧卷仍完整，下次对账可继续。
+
+v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions` + `keep_time`。
+
+## 11. 调度与并发
+
+### 11.1 计划解析
+
+- `HH:MM`：每天固定时间（本地时区）。
+- `Nm/Nh/Nd`：从上次运行/启动时间起算的间隔。
+- `schedule_days`：仅对固定时间有效；`all` 或 `1,3,5`（1=周一，7=周日）。
+- 间隔任务：创建后首次运行立即执行，之后按间隔。
+- 固定任务：启动时若 `next_run` 已过且在 10 分钟容差内，立即补跑一次；超过容差则顺延到下一个有效时刻。
+
+### 11.2 队列
+
+- 全局队列，任务按入队顺序执行。
+- `mode=serial`：1 个 worker。
+- `mode=parallel`：最多 `parallel.max`（默认 4）个 worker；同一任务永不并发。
+- `mode=hybrid`：按 `serial` 处理，配置保留。
+- 手动运行：若任务未在队列/运行中，入队；否则忽略。
+- 取消：运行中设置 `context.CancelFunc`；排队中从队列原子移除。
+- 恢复任务优先于备份任务入队。
+
+### 11.3 防重复
+
+- 任务锁文件 `{data-dir}/locks/{taskid}.lock`（O_CREATE|O_EXCL + PID），运行结束释放。
+- 应用单实例锁 `{data-dir}/backupd.lock`。
+- 调度触发与手动触发共用同一队列去重逻辑。
+
+## 12. 启动对账
+
+程序启动时对每个增量任务执行：
+
+1. 删除 `<target>/.tmp` 下本任务的残留临时卷。
+2. 扫描目标目录中的卷文件，与 `remotevolume` 对比：
+   - DB 有记录、磁盘缺失 → 标记 `state=missing`，日志 error；该任务下次备份前提示。
+   - 磁盘有文件、DB 无记录 → 记录 warning，不自动删除（可能来自中断的运行）；提供后续 `verify` 命令处理。
+3. 清理逻辑孤儿：`block` 行若既不被 `blocksetentry` 引用，也不匹配任何 `blocklisthash.hash` → 移到 `deletedblock`。
+4. `remotevolume.state=temporary` 的行：删除对应记录与临时文件。
+5. 全量任务：删除 `{taskid}_*.zip.tmp`，执行 keep_count 清理。
+
+## 13. 日志规范
+
+- 文件：进程启动时创建 `logs/YYYY.M.D_HHMM.log`（月/日/时不补零）；同分钟冲突追加 `_2`。
+- 头部：
+
+```text
+# 启动时间 2026-12-08 12:00:00
+# 日志文件 2026.12.8_1200.log
+
+```
+
+- 正文：`[HH:MM:SS] [LEVEL] msg`，立即 flush。
+- 尾部：`# 关闭时间 2026-12-08 12:30:00`。
+- 级别：`TRACE/DEBUG/INFO/WARN/ERROR`，由 `log.level` 控制。
+- 内存环形缓冲 500 行，供 WebUI SSE 推送；历史日志从 `run_history` 读取。
+- 备份日志内容：
+  - 全量：见第 8 节。
+  - 增量：`[扫描]`、`[切块]`、`[去重]`、`[写卷]`、`[保留]`、`[压缩]`、`[恢复]`。
+  - 每次运行结束：`[<taskid>] 完成 — N files, 用时 X, <产物或版本>`；无变化：`[<taskid>] 无变化，跳过新版本`。
+
+## 14. WebUI 与 API
+
+### 14.1 页面
+
+| 路由 | 页面 | 内容 |
+|---|---|---|
+| `/` | 仪表盘 | 任务表、全局进度、消息模板、警告区 |
+| `/tasks/new` | 新建任务 | 先选类型 → 5 步向导 |
+| `/tasks/:id/edit` | 编辑任务 | 同一向导，预填现有配置 |
+| `/restore` | 恢复 | 任务 → 版本 → 文件树 → 目标 → 执行 |
+| `/logs` | 日志 | 全局/按任务、级别过滤、实时追加 |
+| `/settings` | 设置 | Web、日志、调度、消息、界面文本、导入/导出 |
+| `/about` | 关于 | 版本、构建信息、链接 |
+
+### 14.2 任务向导（5 步）
+
+1. **General**：名称、任务 ID、类型（full/incremental）、启用开关。
+2. **Destination**：备份目录、压缩级别；增量额外显示块大小、dblock 大小。
+3. **Source Data**：源目录、目录深度、include/exclude 正则（chip 输入）。
+4. **Schedule**：固定时间或间隔、星期过滤、启用计划。
+5. **Options**：全量 → `auto_delete`、`keep_count`；增量 → `keep_versions`、`keep_time`、compact 阈值。
+
+保存前在服务端重新校验全部字段；错误定位到具体步骤并返回字段路径。
+
+### 14.3 API
+
+统一前缀 `/api`，JSON，`Cache-Control: no-store`。成功 `{"ok":true,...}`，失败 `{"ok":false,"error":"..."}`。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/state` | 全量状态快照 |
+| GET | `/api/events` | SSE 状态流（0.5s 或事件触发） |
+| GET | `/api/tasks` | 任务列表 |
+| POST | `/api/tasks` | 新建任务 |
+| GET | `/api/tasks/{id}` | 任务详情 |
+| PUT | `/api/tasks/{id}` | 更新任务 |
+| DELETE | `/api/tasks/{id}` | 删除任务（可选删除索引库，不删备份文件） |
+| POST | `/api/tasks/{id}/run` | 立即运行 |
+| POST | `/api/tasks/{id}/cancel` | 取消运行/排队 |
+| POST | `/api/tasks/run` | 批量运行 |
+| POST | `/api/tasks/cancel` | 批量取消 |
+| GET | `/api/tasks/{id}/versions` | 增量版本列表 |
+| GET | `/api/tasks/{id}/files` | 版本文件树（`version`、`path`） |
+| POST | `/api/tasks/{id}/restore` | 启动恢复任务 |
+| GET | `/api/restore/{jobid}` | 恢复进度 |
+| POST | `/api/tasks/{id}/versions/{vid}/delete` | 删除版本（P4） |
+| GET | `/api/logs` | 历史日志（task/level/limit） |
+| GET | `/api/settings` | 全局设置 |
+| PUT | `/api/settings` | 更新设置 |
+| GET | `/api/config/export` | 导出任务为 YAML |
+| POST | `/api/config/import` | 从 YAML 导入任务（手动触发） |
+| POST | `/api/fs/list` | 目录浏览（路径选择器） |
+
+`/api/state` 载荷：
+
+```json
+{
+  "tasks": [{"id":"dfk","name":"dfk","type":"incremental","schedule":"02:00","source":"L:\\mc\\dfk","next_run":"2026.12.8 2:00","status":"idle","last_run":"3:00:02","last_elapsed":"12.3m"}],
+  "active": [{"task_id":"dfk","phase":"processing","files_total":1000,"files_done":120,"bytes_total":123,"bytes_done":45,"current_file":"world/level.dat","read_speed":0,"write_speed":0,"output_path":""}],
+  "logs": [{"time":"03:00:00","level":"info","msg":"..."}],
+  "warnings": ["..."],
+  "message": "本次任务结束...",
+  "error_count": 0,
+  "warning_count": 0
+}
+```
+
+## 15. 恢复
+
+### 15.1 全量恢复
+
+- 列出 `<target>/{taskid}_*.zip`，按 mtime 倒序。
+- 选择 zip → 解压到目标目录；冲突策略：`overwrite` / `skip` / `rename`。
+- 路径安全：拒绝绝对路径、`..`、Windows 盘符、UNC；解压后路径必须位于目标目录内。
+- 恢复文件 mtime；目录按需创建。
+
+### 15.2 增量恢复
+
+1. 选择任务与版本（`fileset`）。
+2. 浏览文件树：按 `filelookup.path` 的父目录聚合，支持分页/搜索。
+3. 选择恢复范围（整版本 / 目录 / 单个文件）。
+4. 选择目标目录与冲突策略。
+5. 解析 blockset：
+   - 单块文件：`blockhash` → `block` → dblock。
+   - 多块文件：`blocksetentry` 给出块顺序；按 `block.volume_id` 分组读取 dblock。
+   - 块读取后校验 SHA256；不一致则该文件失败并记录 error。
+6. 写入临时文件 → fsync → 原子改名；恢复 `mtime/mode/attrs`；符号链接按 `link_target` 重建（失败则告警）。
+7. 恢复任务进入队列且优先于备份；进度通过 `/api/events` 推送。
+
+索引库丢失时，v1 不提供恢复；P4 增加“从 dlist + dindex 重建索引”。
+
+## 16. 阶段计划
+
+> 每一步（Px-y）都是一个可验收、可提交、可推送的单元。主代理按依赖关系并发派发无冲突任务。
+
+### P0 地基
+
+| ID | 任务 | 交付物 |
+|---|---|---|
+| P0-1 | Go module、入口、参数、版本信息 | `go.mod`、`cmd/autobackup/main.go`、`internal/version` |
+| P0-2 | 应用库、迁移、设置/任务 DAO 骨架 | `internal/config/` |
+| P0-3 | 文件日志、内存日志、状态广播 | `internal/logfile/`、`internal/state/` |
+| P0-4 | 调度器骨架、队列、取消、计划解析 | `internal/scheduler/` |
+| P0-5 | HTTP 服务、SSE、占位 UI、embed | `internal/web/`、`web/dist/index.html` |
+| P0-6 | P0 测试与构建脚本 | 单元测试、`scripts/build.ps1` |
+
+**退出条件**：`go build ./...` 通过；程序启动生成日志；浏览器打开占位页；`/api/state` 返回任务与日志；调度器能触发/取消一个 dummy 任务；`go test ./...` 通过。
+
+### P1 全量与任务管理
+
+| ID | 任务 | 交付物 |
+|---|---|---|
+| P1-1 | 全量引擎（扫描、zip、进度、保留、启动清理） | `internal/backup/full/` |
+| P1-2 | 任务 CRUD、校验、运行历史 API | `internal/config/`、`internal/web/` |
+| P1-3 | 前端外壳、任务列表、全量任务表单、进度/日志面板 | `web/src/` |
+| P1-4 | 全量集成测试 | `internal/backup/full/*_test.go` |
+
+**退出条件**：通过 UI 创建 full 任务并运行；产物命名/内容/日志格式符合规格；过滤与深度生效；取消删除 `.tmp`；keep_count 清理正确；启动清理正确。
+
+### P2 增量引擎核心
+
+| ID | 任务 | 交付物 |
+|---|---|---|
+| P2-1 | 索引库 schema 与 DAO | `internal/backup/incr/index/` |
+| P2-2 | dblock/dindex/dlist 读写与 manifest | `internal/backup/incr/volume.go` |
+| P2-3 | 扫描、过滤、变化检测、metadata hash | `internal/backup/incr/scan.go` |
+| P2-4 | 切块、块哈希、blocklist、文件级去重 | `internal/backup/incr/chunk.go` |
+| P2-5 | 增量编排、封卷、进度、取消 | `internal/backup/incr/pipeline.go` |
+| P2-6 | 启动对账、失败清理 | `internal/backup/incr/reconcile.go` |
+| P2-7 | 增量集成测试与卷检查工具 | `internal/backup/incr/*_test.go` |
+
+依赖：P2-1 与 P2-2 可并行；P2-3/P2-4 可并行；P2-5 依赖前三者；P2-6/P2-7 依赖 P2-5。
+
+**退出条件**：首次运行写入全部块并生成 dlist；源无变化时二次运行不产生新版本/新数据卷；修改一个文件只上传变化块；删除文件后新版本不含该文件；取消后无临时卷、旧版本可恢复；块去重率可验证。
+
+### P3 恢复
+
+| ID | 任务 | 交付物 |
+|---|---|---|
+| P3-1 | 全量恢复（解压、路径安全、冲突策略） | `internal/backup/full/restore.go` |
+| P3-2 | 增量恢复（版本、文件树、块读取、校验） | `internal/backup/incr/restore.go` |
+| P3-3 | 恢复队列与 API | `internal/scheduler/`、`internal/web/` |
+| P3-4 | 恢复向导 UI | `web/src/` |
+| P3-5 | 恢复集成测试（逐字节/哈希比对） | `*_test.go` |
+
+**退出条件**：全量与增量恢复到空目录后与源逐字节一致；单文件/子目录恢复正确；覆盖/跳过/重命名策略生效；路径穿越被拒绝；恢复任务优先于备份。
+
+### P4 保留、删除与 compact
+
+| ID | 任务 | 交付物 |
+|---|---|---|
+| P4-1 | 保留策略与版本删除 | `internal/backup/incr/retention.go` |
+| P4-2 | compact（浪费计算、重打包、卷替换） | `internal/backup/incr/compact.go` |
+| P4-3 | 版本列表/删除 API 与 UI | `internal/web/`、`web/src/` |
+| P4-4 | 从 dlist+dindex 重建索引 | `internal/backup/incr/rebuild.go` |
+| P4-5 | 删除/compact/重建测试 | `*_test.go` |
+
+**退出条件**：超过 keep_versions/keep_time 的版本被删除；被引用块保留；compact 后浪费空间低于阈值；删除/compact 后旧版本仍可恢复；中断 compact 不损坏数据；索引可从卷重建。
+
+### P5 UI 完善
+
+| ID | 任务 | 交付物 |
+|---|---|---|
+| P5-1 | 任务向导完善（新建/编辑/校验/错误定位） | `web/src/` |
+| P5-2 | 设置页、YAML 导入/导出、界面文本、消息模板 | `web/src/`、`internal/web/` |
+| P5-3 | 日志页、批量运行、警告区、恢复进度 | `web/src/` |
+| P5-4 | UI 手工验收与修复 | 验收记录 |
+
+**退出条件**：所有页面可用；新建/编辑/删除/运行/取消/恢复/设置全流程通过；刷新/重连后状态正确；无控制台错误。
+
+### P6 发布与运维
+
+| ID | 任务 | 交付物 |
+|---|---|---|
+| P6-1 | 构建脚本、版本注入、单 exe 产物 | `scripts/`、`internal/version` |
+| P6-2 | Windows 服务安装/卸载（可选命令行子命令） | `internal/service/` |
+| P6-3 | 优雅退出、崩溃日志、单实例锁 | `internal/app/` |
+| P6-4 | 使用文档、发布说明 | `README.md`、`docs/` |
+
+**退出条件**：干净 Windows 环境解压即用；服务模式可开机自启；退出时任务取消且无残留；日志/数据目录正确。
+
+## 17. 测试策略
+
+- 单元测试：计划解析、校验、过滤器、深度、卷命名、blocklist 切分、保留策略计算。
+- 集成测试：`t.TempDir()` 构造目录树，跑 full/incr，检查 zip 条目、索引库、恢复结果。
+- 边界：空目录、空文件、大文件、长路径、中文/空格路径、只读文件、被占用文件、符号链接、删除/改名、重复运行。
+- 失败注入：取消、磁盘满（可用小分区/模拟 writer）、索引库损坏、卷缺失。
+- `go test -race ./...` 必须通过。
+- UI：浏览器手工验收关键路径；后续可加 Playwright。
+
+## 18. 构建与发布
+
+```powershell
+# 前端
+cd web
+npm ci
+npm run build
+
+# 后端
+go build -trimpath -ldflags "-s -w" -o bin/autobackup.exe ./cmd/autobackup
+```
+
+- `internal/version` 由 ldflags 注入：`Version`、`Commit`、`BuildDate`。
+- `web/dist` 提交到仓库，保证 `go build` 不依赖 npm。
+- 发布产物：`bin/autobackup.exe` + 空 `data/`、`logs/` 目录说明。
+
+## 19. 编码约定
+
+- 包名小写、短；接口在使用方定义。
+- 错误用 `fmt.Errorf("...: %w", err)` 包装；对外 API 返回可读中文错误。
+- 所有长任务接收 `context.Context`；循环内定期检查 `ctx.Err()`。
+- 文件写入统一 `writeTemp + fsync + rename`；路径用 `filepath`，zip/清单内用 `/`。
+- SQLite 查询参数化；事务边界清晰；禁止在事务中做磁盘 IO。
+- 日志不要打印敏感信息（v1 无凭据）。
+- 测试不依赖真实时钟：注入 clock 或使用可配置的 now 函数。
+
+## 20. 变更控制
+
+1. 锁定决策变更：先向用户说明，确认后更新本文第 2 节，再改代码。
+2. 格式变更：`manifest.format` 版本号递增（`autobackup/2`），并在本文记录迁移方案；不得静默改变已有卷语义。
+3. 数据库变更：新增 `schema_migrations` 版本与迁移函数；不得直接改旧迁移。
+4. 接口变更：同步更新第 14 节与前端；破坏性变更需在 PROGRESS.md 标注。
+5. 文档与实现冲突：以本文为准；若本文过期，先改本文再改代码。
