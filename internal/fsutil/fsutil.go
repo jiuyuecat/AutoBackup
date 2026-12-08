@@ -1,0 +1,100 @@
+// Package fsutil 收敛 AutoBackup 的全部平台差异：元数据读取与恢复、文件锁、
+// 长路径、目录同步、文件系统根与文件名校验。
+//
+// 包外代码不得 import syscall，也不得用 runtime.GOOS 判断平台；需要平台行为时
+// 调用本包在 build tag 文件中实现的同一套接口。当前支持 linux 与 windows。
+package fsutil
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// Meta 是平台无关的文件元数据快照，用于写入清单与索引库。
+//
+// 平台不支持的字段写 0/空串，保证同一份 Meta 的 JSON 编码稳定，便于计算
+// meta_hash。
+type Meta struct {
+	Type       string `json:"type"` // "file" | "dir" | "symlink"
+	Size       int64  `json:"size"`
+	MtimeNS    int64  `json:"mtime_ns"`
+	Mode       uint32 `json:"mode"`  // Unix 权限位；Windows 只读近似(0444/0644)
+	Attrs      uint32 `json:"attrs"` // Windows 文件属性；Unix 为 0
+	UID        uint32 `json:"uid"`
+	GID        uint32 `json:"gid"`
+	LinkTarget string `json:"link_target"`
+}
+
+// ErrLocked 表示锁已被其他持有者占用。
+var ErrLocked = errors.New("文件锁已被其他进程或任务占用")
+
+// Lock 是跨平台的非阻塞独占文件锁。
+//
+// Unlock 与 Close 都是幂等的；Close 之后再次 Lock 会返回错误。
+type Lock interface {
+	Lock() error
+	Unlock() error
+	Close() error
+}
+
+// Stat 返回路径的 lstat 元数据，不跟随符号链接。
+//
+// 符号链接的 LinkTarget 读取失败时不视为错误（置空），由恢复流程报告。
+func Stat(path string) (Meta, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return Meta{}, fmt.Errorf("读取文件元数据失败 %s: %w", path, err)
+	}
+
+	m := Meta{
+		Size:    fi.Size(),
+		MtimeNS: fi.ModTime().UnixNano(),
+	}
+	switch {
+	case fi.Mode()&os.ModeSymlink != 0:
+		m.Type = "symlink"
+		if target, err := os.Readlink(path); err == nil {
+			m.LinkTarget = target
+		}
+	case fi.IsDir():
+		m.Type = "dir"
+	default:
+		m.Type = "file"
+	}
+
+	if err := fillMeta(path, fi, &m); err != nil {
+		return Meta{}, err
+	}
+	return m, nil
+}
+
+// ApplyMeta 尽力恢复元数据，返回告警列表而不中断调用方。
+//
+// 文件不存在或权限不足时返回告警；符号链接只按 LinkTarget 重建，权限/属主/
+// 时间属于链接目标，不在本函数处理。
+func ApplyMeta(path string, meta Meta) []error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return []error{fmt.Errorf("恢复元数据失败 %s: %w", path, err)}
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	return applyMeta(path, meta)
+}
+
+// openLockFile 创建锁文件及其父目录（Unix 权限 0700/0600），不自动加锁。
+func openLockFile(path string) (*os.File, error) {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("创建锁文件目录失败 %s: %w", dir, err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("打开锁文件失败 %s: %w", path, err)
+	}
+	return f, nil
+}

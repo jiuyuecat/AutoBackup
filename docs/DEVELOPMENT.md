@@ -458,7 +458,7 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 目录：
 
 ```json
-{"path": "plugins", "type": "dir", "size": 0, "mtime_ns": 1765000000123000000, "mode": 2147484141, "attrs": 0}
+{"path": "plugins", "type": "dir", "size": 0, "mtime_ns": 1765000000123000000, "mode": 493, "attrs": 0}
 ```
 
 符号链接：
