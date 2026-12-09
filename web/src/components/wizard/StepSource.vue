@@ -111,12 +111,11 @@ function applyExcludeDir(path: string): void {
         <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
       </div>
       <div v-if="errors.source_path" class="field-error">{{ errors.source_path }}</div>
-      <div v-else class="hint">要备份的目录，必须是绝对路径。</div>
     </div>
 
     <div class="form-grid">
       <div class="field" :class="{ invalid: errors.depth }">
-        <label class="field-label" for="field-depth">目录深度</label>
+        <label class="field-label" for="field-depth">目录深度（0为不限深度）</label>
         <input
           id="field-depth"
           v-model.number="form.depth"
@@ -127,7 +126,6 @@ function applyExcludeDir(path: string): void {
           :aria-invalid="Boolean(errors.depth)"
         />
         <div v-if="errors.depth" class="field-error">{{ errors.depth }}</div>
-        <div v-else class="hint">0 表示不限深度。</div>
       </div>
     </div>
 
