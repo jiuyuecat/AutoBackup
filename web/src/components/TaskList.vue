@@ -114,9 +114,92 @@ function percentOf(id: string): number {
               </span>
             </span>
           </span>
-
-          <span class="task-id-chip">{{ row.id }}</span>
         </button>
+
+        <span class="task-id-chip">{{ row.id }}</span>
+
+        <div class="task-actions">
+          <div class="task-actions-group" role="group" :aria-label="`${row.name} 任务操作`">
+            <button
+              v-if="canCancel(row)"
+              type="button"
+              class="task-action"
+              :disabled="busy"
+              :aria-label="`取消运行任务 ${row.name}`"
+              title="取消运行"
+              @click="emit('cancel', row.id)"
+            >
+              <AppIcon name="stop" :size="13" />
+              <span>取消运行</span>
+            </button>
+            <button
+              v-else
+              type="button"
+              class="task-action"
+              :disabled="busy"
+              :aria-label="`立即运行任务 ${row.name}`"
+              title="立即运行"
+              @click="emit('run', row.id)"
+            >
+              <AppIcon name="play" :size="13" />
+              <span>立即运行</span>
+            </button>
+            <button
+              type="button"
+              class="task-action"
+              :disabled="busy"
+              :aria-label="`恢复任务 ${row.name} 的文件`"
+              title="恢复文件"
+              @click="emit('restore', row.id)"
+            >
+              <AppIcon name="restore" :size="13" />
+              <span>恢复文件</span>
+            </button>
+            <button
+              type="button"
+              class="task-action"
+              :disabled="busy"
+              :aria-label="`编辑任务 ${row.name}`"
+              title="编辑任务"
+              @click="emit('edit', row.id)"
+            >
+              <AppIcon name="edit" :size="13" />
+              <span>编辑任务</span>
+            </button>
+            <button
+              type="button"
+              class="task-action"
+              :aria-label="`查看任务 ${row.name} 的日志`"
+              title="查看日志"
+              @click="emit('logs', row.id)"
+            >
+              <AppIcon name="logs" :size="13" />
+              <span>查看日志</span>
+            </button>
+            <button
+              type="button"
+              class="task-action task-action-danger"
+              :disabled="busy"
+              :aria-label="`删除任务 ${row.name}`"
+              title="删除任务"
+              @click="emit('delete', row)"
+            >
+              <AppIcon name="trash" :size="13" />
+              <span>删除任务</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="task-expand"
+            :aria-expanded="expandedId === row.id"
+            :aria-controls="`task-panel-${row.id}`"
+            :aria-label="expandedId === row.id ? `收起任务 ${row.name}` : `展开任务 ${row.name}`"
+            @click="toggle(row.id)"
+          >
+            <AppIcon name="chevron-down" :size="18" class="task-chevron" />
+          </button>
+        </div>
       </div>
 
       <div
@@ -200,88 +283,6 @@ function percentOf(id: string): number {
         </div>
       </div>
 
-      <div class="task-actions">
-        <div class="task-actions-group" role="group" :aria-label="`${row.name} 任务操作`">
-          <button
-            v-if="canCancel(row)"
-            type="button"
-            class="task-action"
-            :disabled="busy"
-            :aria-label="`取消运行任务 ${row.name}`"
-            title="取消运行"
-            @click="emit('cancel', row.id)"
-          >
-            <AppIcon name="stop" :size="13" />
-            <span>取消运行</span>
-          </button>
-          <button
-            v-else
-            type="button"
-            class="task-action"
-            :disabled="busy"
-            :aria-label="`立即运行任务 ${row.name}`"
-            title="立即运行"
-            @click="emit('run', row.id)"
-          >
-            <AppIcon name="play" :size="13" />
-            <span>立即运行</span>
-          </button>
-          <button
-            type="button"
-            class="task-action"
-            :disabled="busy"
-            :aria-label="`恢复任务 ${row.name} 的文件`"
-            title="恢复文件"
-            @click="emit('restore', row.id)"
-          >
-            <AppIcon name="restore" :size="13" />
-            <span>恢复文件</span>
-          </button>
-          <button
-            type="button"
-            class="task-action"
-            :disabled="busy"
-            :aria-label="`编辑任务 ${row.name}`"
-            title="编辑任务"
-            @click="emit('edit', row.id)"
-          >
-            <AppIcon name="edit" :size="13" />
-            <span>编辑任务</span>
-          </button>
-          <button
-            type="button"
-            class="task-action"
-            :aria-label="`查看任务 ${row.name} 的日志`"
-            title="查看日志"
-            @click="emit('logs', row.id)"
-          >
-            <AppIcon name="logs" :size="13" />
-            <span>查看日志</span>
-          </button>
-          <button
-            type="button"
-            class="task-action task-action-danger"
-            :disabled="busy"
-            :aria-label="`删除任务 ${row.name}`"
-            title="删除任务"
-            @click="emit('delete', row)"
-          >
-            <AppIcon name="trash" :size="13" />
-            <span>删除任务</span>
-          </button>
-        </div>
-
-        <button
-          type="button"
-          class="task-expand"
-          :aria-expanded="expandedId === row.id"
-          :aria-controls="`task-panel-${row.id}`"
-          :aria-label="expandedId === row.id ? `收起任务 ${row.name}` : `展开任务 ${row.name}`"
-          @click="toggle(row.id)"
-        >
-          <AppIcon name="chevron-down" :size="18" class="task-chevron" />
-        </button>
-      </div>
     </article>
 
     <div v-if="rows.length === 0" class="tasklist-empty empty">没有可显示的任务。</div>
@@ -310,7 +311,7 @@ function percentOf(id: string): number {
 
 .task-head {
   display: flex;
-  align-items: stretch;
+  align-items: center;
   min-width: 0;
 }
 
@@ -423,8 +424,9 @@ function percentOf(id: string): number {
 }
 
 .task-id-chip {
-  flex-shrink: 1;
+  flex-shrink: 0;
   max-width: 170px;
+  margin-left: 4px;
   padding: 2px 7px;
   overflow: hidden;
   border: 1px solid var(--border-soft);
@@ -461,17 +463,17 @@ function percentOf(id: string): number {
 
 .task-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex: 0 0 auto;
   align-items: center;
-  gap: 6px 8px;
-  padding: 8px 12px;
-  border-top: 1px solid var(--border-soft);
-  background: var(--panel);
+  gap: 4px;
+  align-self: center;
+  padding: 0 8px 0 0;
+  background: transparent;
 }
 
 .task-actions-group {
   display: flex;
-  flex: 1;
+  flex: 0 1 auto;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
@@ -528,7 +530,7 @@ function percentOf(id: string): number {
   flex-shrink: 0;
   width: 30px;
   height: 30px;
-  margin-left: auto;
+  margin-left: 2px;
   padding: 0;
   border: 0;
   border-radius: 5px;
@@ -644,7 +646,26 @@ function percentOf(id: string): number {
   background: #f2f5fa;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 1180px) {
+  .task-head {
+    flex-wrap: wrap;
+  }
+
+  .task-toggle {
+    flex: 1 1 100%;
+    padding-bottom: 8px;
+  }
+
+  .task-id-chip {
+    margin-left: 58px;
+  }
+
+  .task-actions {
+    flex: 1 1 auto;
+    justify-content: flex-end;
+    padding: 0 10px 10px 0;
+  }
+
   .task-body {
     padding-left: 14px;
   }
@@ -673,6 +694,11 @@ function percentOf(id: string): number {
     display: none;
   }
 
+  .task-actions {
+    flex: 1 1 100%;
+    padding: 0 10px 10px;
+  }
+
   .task-meta-last {
     display: none;
   }
@@ -683,10 +709,6 @@ function percentOf(id: string): number {
 
   .task-body {
     padding: 10px;
-  }
-
-  .task-actions {
-    padding: 8px 10px;
   }
 
   .task-action {
