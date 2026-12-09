@@ -967,6 +967,8 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       memory_total: 32 * 1024 ** 3,
       memory_available: Math.round((14 + 2 * Math.sin(seconds / 7)) * 1024 ** 3),
       process_memory: Math.round((92 + 12 * Math.sin(seconds / 11)) * 1024 ** 2),
+      network_rx_speed: Math.round((2.4 + 1.2 * Math.sin(seconds / 4)) * 1024 ** 2),
+      network_tx_speed: Math.round((0.6 + 0.4 * Math.sin(seconds / 6)) * 1024 ** 2),
       sample_interval_ms: 1000,
       tasks_total: snapshot.tasks.length,
       active_tasks: snapshot.active.length,

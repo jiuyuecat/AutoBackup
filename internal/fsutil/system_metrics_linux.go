@@ -57,6 +57,7 @@ func readSystemCounters() (SystemCounters, error) {
 
 	readLinuxMemory(&counters)
 	readLinuxProcessMemory(&counters)
+	readLinuxNetwork(&counters)
 	return counters, nil
 }
 
@@ -109,4 +110,38 @@ func readLinuxProcessMemory(counters *SystemCounters) {
 		return
 	}
 	counters.ProcessMemory = pages * uint64(os.Getpagesize())
+}
+
+// readLinuxNetwork 汇总 /proc/net/dev 中所有非回环接口的累计收发字节。
+// 单行解析失败只跳过该接口，避免一个异常接口让整次采样失败。
+func readLinuxNetwork(counters *SystemCounters) {
+	data, err := os.ReadFile("/proc/net/dev")
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		name, rest, ok := strings.Cut(line, ":")
+		if !ok {
+			continue // 表头或空行
+		}
+		if strings.TrimSpace(name) == "lo" {
+			continue
+		}
+		fields := strings.Fields(rest)
+		// 每行 16 列：接收 8 列在前，发送 8 列在后；第 1 列是接收字节，
+		// 第 9 列是发送字节。
+		if len(fields) < 9 {
+			continue
+		}
+		received, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		sent, err := strconv.ParseUint(fields[8], 10, 64)
+		if err != nil {
+			continue
+		}
+		counters.NetworkBytesReceived += received
+		counters.NetworkBytesSent += sent
+	}
 }

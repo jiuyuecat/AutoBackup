@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"autobackup/internal/fsutil"
 	"autobackup/internal/state"
 )
 
@@ -104,6 +105,10 @@ func TestSystemStatus(t *testing.T) {
 	if body.ProcessCPUUsage < 0 || body.ProcessCPUUsage > 1 {
 		t.Errorf("process_cpu_usage = %f，期望 0..1", body.ProcessCPUUsage)
 	}
+	if body.NetworkRxSpeed < 0 || body.NetworkTxSpeed < 0 {
+		t.Errorf("network_rx_speed/network_tx_speed = %f/%f，期望 >= 0",
+			body.NetworkRxSpeed, body.NetworkTxSpeed)
+	}
 	if body.MachineMemoryTotal == 0 || body.MachineMemoryAvailable == 0 {
 		t.Errorf("机器内存应大于 0，实际 total=%d available=%d",
 			body.MachineMemoryTotal, body.MachineMemoryAvailable)
@@ -127,6 +132,8 @@ func TestSystemStatus(t *testing.T) {
 		`"heap_alloc":`,
 		`"cpu_usage":`,
 		`"process_cpu_usage":`,
+		`"network_rx_speed":`,
+		`"network_tx_speed":`,
 		`"memory_total":`,
 		`"process_memory":`,
 		`"sample_interval_ms":`,
@@ -136,6 +143,47 @@ func TestSystemStatus(t *testing.T) {
 		if !strings.Contains(raw, want) {
 			t.Errorf("响应缺少字段 %s", want)
 		}
+	}
+}
+
+func TestSampleSystemNetworkSpeed(t *testing.T) {
+	s := New(Options{})
+	t0 := time.Unix(1000, 0)
+
+	first := s.sampleSystem(fsutil.SystemCounters{
+		MachineCPUBusyTicks:  50,
+		MachineCPUTotalTicks: 100,
+		NetworkBytesReceived: 1000,
+		NetworkBytesSent:     500,
+	}, t0)
+	if first.networkRxSpeed != 0 || first.networkTxSpeed != 0 {
+		t.Errorf("首次采样速率应为 0，实际 rx=%f tx=%f",
+			first.networkRxSpeed, first.networkTxSpeed)
+	}
+
+	second := s.sampleSystem(fsutil.SystemCounters{
+		MachineCPUBusyTicks:  550,
+		MachineCPUTotalTicks: 1100,
+		NetworkBytesReceived: 3000,
+		NetworkBytesSent:     1500,
+	}, t0.Add(2*time.Second))
+	if second.networkRxSpeed != 1000 {
+		t.Errorf("network_rx_speed = %f，期望 1000 字节/秒", second.networkRxSpeed)
+	}
+	if second.networkTxSpeed != 500 {
+		t.Errorf("network_tx_speed = %f，期望 500 字节/秒", second.networkTxSpeed)
+	}
+
+	// 计数器回绕或减小时沿用上一次速率，不能输出负数或抖动。
+	third := s.sampleSystem(fsutil.SystemCounters{
+		MachineCPUBusyTicks:  600,
+		MachineCPUTotalTicks: 1200,
+		NetworkBytesReceived: 10,
+		NetworkBytesSent:     5,
+	}, t0.Add(3*time.Second))
+	if third.networkRxSpeed != 1000 || third.networkTxSpeed != 500 {
+		t.Errorf("计数器回绕后速率应沿用上一次，实际 rx=%f tx=%f",
+			third.networkRxSpeed, third.networkTxSpeed)
 	}
 }
 

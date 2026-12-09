@@ -134,7 +134,7 @@ sudo systemctl daemon-reload
 | 主页 | 备份/恢复快捷卡片、我的备份列表、运行/取消、进度；右下角全局通知 |
 | 新建/编辑 | 5 步向导：常规、数据源、目标、计划、选项 |
 | 恢复 | 选择任务 → 版本 → 整版本或文件树 → 目标目录/冲突策略 → 执行与进度；目标步骤支持“使用原路径”与导出单版本 zip |
-| 系统状态 | 运行中任务、任务队列、CPU/内存/源读取实时曲线、服务器运行时信息 |
+| 系统状态 | 运行中任务、任务队列、CPU/内存/网络/源读取实时曲线、服务器运行时信息 |
 | 日志 | 实时日志、任务/级别筛选、暂停滚动 |
 | 设置 | Web/日志、YAML 导入导出 |
 
@@ -178,7 +178,7 @@ scripts/build.sh --skip-web      # 使用已提交的 web/dist
 scripts/build.ps1 -SkipWeb       # PowerShell 等价
 ```
 
-版本信息由 git tag/commit 通过 `-ldflags -X autobackup/internal/version.*` 注入；发布前建议打 tag（如 `V1.12`）再构建。
+版本信息由 git tag/commit 通过 `-ldflags -X autobackup/internal/version.*` 注入；发布前建议打 tag（如 `V1.13`）再构建。
 
 发布前检查：
 

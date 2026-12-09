@@ -27,6 +27,8 @@ type systemBody struct {
 	Sys                    uint64  `json:"sys"`
 	CPUUsage               float64 `json:"cpu_usage"`
 	ProcessCPUUsage        float64 `json:"process_cpu_usage"`
+	NetworkRxSpeed         float64 `json:"network_rx_speed"`
+	NetworkTxSpeed         float64 `json:"network_tx_speed"`
 	MachineMemoryTotal     uint64  `json:"memory_total"`
 	MachineMemoryAvailable uint64  `json:"memory_available"`
 	ProcessMemory          uint64  `json:"process_memory"`
@@ -53,7 +55,7 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 	snap := s.bus.Snapshot()
 
 	counters, _ := fsutil.ReadSystemCounters()
-	cpuUsage, processCPUUsage := s.sampleCPU(counters, now)
+	sample := s.sampleSystem(counters, now)
 	processMemory := counters.ProcessMemory
 	if processMemory == 0 {
 		processMemory = mem.Sys
@@ -85,8 +87,10 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		HeapAlloc:              mem.HeapAlloc,
 		HeapSys:                mem.HeapSys,
 		Sys:                    mem.Sys,
-		CPUUsage:               cpuUsage,
-		ProcessCPUUsage:        processCPUUsage,
+		CPUUsage:               sample.cpuUsage,
+		ProcessCPUUsage:        sample.processCPUUsage,
+		NetworkRxSpeed:         sample.networkRxSpeed,
+		NetworkTxSpeed:         sample.networkTxSpeed,
 		MachineMemoryTotal:     counters.MachineMemoryTotal,
 		MachineMemoryAvailable: counters.MachineMemoryAvailable,
 		ProcessMemory:          processMemory,
@@ -98,9 +102,19 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// sampleCPU 保存上一采样点并计算机器级/进程级 CPU 使用率。
-// 过短的采样间隔返回上一次结果，避免多个客户端同时请求时基线抖动。
-func (s *Server) sampleCPU(counters fsutil.SystemCounters, now time.Time) (float64, float64) {
+// systemSample 是一次采样计算出的瞬时指标：CPU 使用率为 0..1，
+// 网络速率为字节/秒。
+type systemSample struct {
+	cpuUsage        float64
+	processCPUUsage float64
+	networkRxSpeed  float64
+	networkTxSpeed  float64
+}
+
+// sampleSystem 保存上一采样点并计算机器级/进程级 CPU 使用率与网络速率。
+// CPU 过短采样间隔返回上一次结果，避免多个客户端同时请求时基线抖动；
+// 网络计数器回绕或减小时同样沿用上一次速率，首次采样速率为 0。
+func (s *Server) sampleSystem(counters fsutil.SystemCounters, now time.Time) systemSample {
 	s.metricsMu.Lock()
 	defer s.metricsMu.Unlock()
 
@@ -109,31 +123,52 @@ func (s *Server) sampleCPU(counters fsutil.SystemCounters, now time.Time) (float
 	s.lastMetrics = counters
 	s.lastMetricsAt = now
 
+	result := systemSample{
+		cpuUsage:        s.lastCPUUsage,
+		processCPUUsage: s.lastProcessCPUUsage,
+		networkRxSpeed:  s.lastNetworkRxSpeed,
+		networkTxSpeed:  s.lastNetworkTxSpeed,
+	}
 	if previousAt.IsZero() {
-		return 0, 0
+		return systemSample{}
 	}
 	elapsed := now.Sub(previousAt)
-	if elapsed < 250*time.Millisecond ||
-		counters.MachineCPUTotalTicks <= previous.MachineCPUTotalTicks {
-		return s.lastCPUUsage, s.lastProcessCPUUsage
+	if elapsed <= 0 {
+		return result
 	}
 
-	totalDelta := counters.MachineCPUTotalTicks - previous.MachineCPUTotalTicks
-	machine := 0.0
-	if counters.MachineCPUBusyTicks >= previous.MachineCPUBusyTicks {
-		busyDelta := counters.MachineCPUBusyTicks - previous.MachineCPUBusyTicks
-		machine = float64(busyDelta) / float64(totalDelta)
+	seconds := elapsed.Seconds()
+	if counters.NetworkBytesReceived >= previous.NetworkBytesReceived {
+		result.networkRxSpeed = float64(counters.NetworkBytesReceived-previous.NetworkBytesReceived) / seconds
+	}
+	if counters.NetworkBytesSent >= previous.NetworkBytesSent {
+		result.networkTxSpeed = float64(counters.NetworkBytesSent-previous.NetworkBytesSent) / seconds
 	}
 
-	process := 0.0
-	if counters.ProcessCPUTime > previous.ProcessCPUTime && elapsed > 0 {
-		cpuDelta := (counters.ProcessCPUTime - previous.ProcessCPUTime).Seconds()
-		process = cpuDelta / (elapsed.Seconds() * float64(runtime.NumCPU()))
+	if elapsed >= 250*time.Millisecond &&
+		counters.MachineCPUTotalTicks > previous.MachineCPUTotalTicks {
+		totalDelta := counters.MachineCPUTotalTicks - previous.MachineCPUTotalTicks
+		machine := 0.0
+		if counters.MachineCPUBusyTicks >= previous.MachineCPUBusyTicks {
+			busyDelta := counters.MachineCPUBusyTicks - previous.MachineCPUBusyTicks
+			machine = float64(busyDelta) / float64(totalDelta)
+		}
+
+		process := 0.0
+		if counters.ProcessCPUTime > previous.ProcessCPUTime {
+			cpuDelta := (counters.ProcessCPUTime - previous.ProcessCPUTime).Seconds()
+			process = cpuDelta / (seconds * float64(runtime.NumCPU()))
+		}
+
+		result.cpuUsage = clamp01(machine)
+		result.processCPUUsage = clamp01(process)
 	}
 
-	s.lastCPUUsage = clamp01(machine)
-	s.lastProcessCPUUsage = clamp01(process)
-	return s.lastCPUUsage, s.lastProcessCPUUsage
+	s.lastCPUUsage = result.cpuUsage
+	s.lastProcessCPUUsage = result.processCPUUsage
+	s.lastNetworkRxSpeed = result.networkRxSpeed
+	s.lastNetworkTxSpeed = result.networkTxSpeed
+	return result
 }
 
 func clamp01(value float64) float64 {

@@ -179,29 +179,6 @@ onBeforeUnmount(() => {
 <template>
   <div class="logs-page">
     <section class="card logs-card" aria-label="日志">
-      <div class="logs-filterbar">
-        <label class="logs-filter">
-          <span class="logs-filter-label">任务</span>
-          <select v-model="taskFilter" class="text-input logs-select">
-            <option value="">全部任务</option>
-            <option v-if="taskFilterMissing" :value="taskFilter">
-              任务 {{ taskFilter }}（未在列表中）
-            </option>
-            <option v-for="task in taskOptions" :key="task.id" :value="task.id">
-              {{ task.name }}（{{ task.id }}）
-            </option>
-          </select>
-        </label>
-        <label class="logs-filter">
-          <span class="logs-filter-label">级别</span>
-          <select v-model="levelFilter" class="text-input logs-select logs-select-level">
-            <option v-for="level in LEVELS" :key="level.value" :value="level.value">
-              {{ level.label }}
-            </option>
-          </select>
-        </label>
-      </div>
-
       <LogPanel
         ref="panelRef"
         :entries="mergedEntries"
@@ -209,6 +186,31 @@ onBeforeUnmount(() => {
         fill
         :empty-text="emptyText"
       >
+        <template #filters>
+          <div class="logs-filterbar">
+            <label class="logs-filter">
+              <span class="logs-filter-label">任务</span>
+              <select v-model="taskFilter" class="text-input logs-select">
+                <option value="">全部任务</option>
+                <option v-if="taskFilterMissing" :value="taskFilter">
+                  任务 {{ taskFilter }}（未在列表中）
+                </option>
+                <option v-for="task in taskOptions" :key="task.id" :value="task.id">
+                  {{ task.name }}（{{ task.id }}）
+                </option>
+              </select>
+            </label>
+            <label class="logs-filter">
+              <span class="logs-filter-label">级别</span>
+              <select v-model="levelFilter" class="text-input logs-select logs-select-level">
+                <option v-for="level in LEVELS" :key="level.value" :value="level.value">
+                  {{ level.label }}
+                </option>
+              </select>
+            </label>
+          </div>
+        </template>
+
         <template #actions>
           <button
             type="button"
@@ -256,8 +258,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 9px 14px;
-  margin-bottom: 11px;
+  gap: 8px 14px;
+  margin-bottom: 0;
 }
 
 .logs-filter {
@@ -297,14 +299,6 @@ onBeforeUnmount(() => {
     flex: 1;
     width: auto;
     min-width: 0;
-  }
-
-  .logs-actions {
-    width: 100%;
-  }
-
-  .logs-actions .btn {
-    flex: 1;
   }
 }
 </style>

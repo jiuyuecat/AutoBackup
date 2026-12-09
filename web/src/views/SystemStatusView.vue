@@ -17,9 +17,8 @@ import {
 
 const REFRESH_MS = 1000
 const HISTORY_WINDOW_MS = 15 * 60 * 1000
-const WINDOWS = { '1m': 60_000, '5m': 300_000, '15m': 900_000 } as const
-type HistoryWindow = keyof typeof WINDOWS
-const windowOptions: HistoryWindow[] = ['1m', '5m', '15m']
+const DISPLAY_WINDOW_MS = 5 * 60 * 1000
+const historyWindowMs = DISPLAY_WINDOW_MS
 
 const store = useAppStore()
 
@@ -30,6 +29,8 @@ interface HistorySample {
   processMemory: number | null
   heapAlloc: number | null
   readSpeed: number | null
+  networkRx: number | null
+  networkTx: number | null
 }
 
 interface StatCard {
@@ -64,15 +65,12 @@ interface ChartSeries {
 }
 
 const status = ref<SystemStatus | null>(null)
-const loading = ref(true)
-const historyWindow = ref<HistoryWindow>('5m')
 const history = ref<HistorySample[]>([])
 
 let timer: number | undefined
 let disposed = false
 let inFlight = false
 
-const historyWindowMs = computed(() => WINDOWS[historyWindow.value])
 const maxGapMs = REFRESH_MS * 5
 
 const taskNames = computed(() => {
@@ -98,7 +96,7 @@ const latestSample = computed<HistorySample | null>(() => {
 const visibleHistory = computed(() => {
   const list = history.value
   if (list.length === 0) return list
-  const start = list[list.length - 1].time - historyWindowMs.value
+  const start = list[list.length - 1].time - historyWindowMs
   return list.filter((item) => item.time >= start)
 })
 
@@ -151,6 +149,21 @@ const readSeries = computed<ChartSeries[]>(() => [
   },
 ])
 
+const networkSeries = computed<ChartSeries[]>(() => [
+  {
+    label: '下载',
+    color: 'var(--accent)',
+    fill: true,
+    points: pointsOf((sample) => sample.networkRx),
+  },
+  {
+    label: '上传',
+    color: 'var(--warn)',
+    fill: true,
+    points: pointsOf((sample) => sample.networkTx),
+  },
+])
+
 const stats = computed<StatCard[]>(() => {
   const current = status.value
   return [
@@ -196,6 +209,7 @@ const serverGroups = computed<ServerGroup[]>(() => {
         { label: '运行时长', value: current ? formatUptime(current.uptime_seconds) : '—' },
         { label: '数据目录', value: current?.data_dir || '—', mono: true },
         { label: '监听地址', value: current?.listen || '—', mono: true },
+        { label: '构建', value: 'Go · Vue 3 · SQLite' },
       ],
     },
     {
@@ -282,6 +296,8 @@ async function loadStatus(): Promise<void> {
       processMemory: data.process_memory > 0 ? data.process_memory : null,
       heapAlloc: data.heap_alloc > 0 ? data.heap_alloc : null,
       readSpeed: currentReadSpeed.value,
+      networkRx: data.network_rx_speed,
+      networkTx: data.network_tx_speed,
     }
     history.value = [
       ...history.value.filter((item) => now - item.time <= HISTORY_WINDOW_MS),
@@ -291,7 +307,6 @@ async function loadStatus(): Promise<void> {
     // 顶部连接状态已提示断线；保留上一次采样继续展示。
   } finally {
     inFlight = false
-    if (!disposed) loading.value = false
   }
 }
 
@@ -313,29 +328,6 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="system-page">
-    <section class="sys-head">
-      <div class="sys-head-right">
-        <div class="sys-window-switch" role="group" aria-label="统计时间范围">
-          <button
-            v-for="option in windowOptions"
-            :key="option"
-            type="button"
-            :class="{ active: historyWindow === option }"
-            :aria-pressed="historyWindow === option"
-            @click="historyWindow = option"
-          >
-            {{ option }}
-          </button>
-        </div>
-        <span class="hint">数据来自 /api/system</span>
-      </div>
-    </section>
-
-    <div v-if="loading && status === null" class="card sys-loading" role="status">
-      <AppIcon name="loader" :size="15" />
-      <span>正在读取系统状态…</span>
-    </div>
-
     <section class="sys-stats" aria-label="系统状态概览">
       <article
         v-for="stat in stats"
@@ -471,7 +463,53 @@ onBeforeUnmount(() => {
 
       <article class="card sys-hw-card">
         <div class="sys-hw-head">
-          <h2><AppIcon name="server" :size="15" /> 源读取</h2>
+          <h2><AppIcon name="server" :size="15" /> 网络</h2>
+          <span class="hint">全部网卡合计</span>
+        </div>
+        <div class="sys-hw-metrics">
+          <span class="sys-metric">
+            <span class="sys-dot dot-accent"></span>
+            <span>下载</span>
+            <strong>{{ formatSpeed(status?.network_rx_speed ?? 0) }}</strong>
+          </span>
+          <span class="sys-metric">
+            <span class="sys-dot dot-warn"></span>
+            <span>上传</span>
+            <strong>{{ formatSpeed(status?.network_tx_speed ?? 0) }}</strong>
+          </span>
+        </div>
+        <StatusChart
+          :series="networkSeries"
+          :window-ms="historyWindowMs"
+          :min-max="1024"
+          :format-value="formatSpeed"
+          :max-gap-ms="maxGapMs"
+        />
+      </article>
+    </section>
+
+    <div class="sys-server-grid">
+      <section class="card sys-server-card" aria-labelledby="sys-server-title">
+      <div class="card-h">
+        <h2 id="sys-server-title">服务器信息</h2>
+        <span class="hint">程序路径与运行时</span>
+      </div>
+      <div class="sys-server-groups">
+        <section v-for="group in serverGroups" :key="group.title" class="sys-server-group">
+          <h3>{{ group.title }}</h3>
+          <dl class="sys-server">
+            <div v-for="row in group.rows" :key="row.label" class="sys-server-row">
+              <dt>{{ row.label }}</dt>
+              <dd :class="{ mono: row.mono }">{{ row.value }}</dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+    </section>
+
+      <article class="card sys-hw-card sys-read-card">
+        <div class="sys-hw-head">
+          <h2><AppIcon name="pulse" :size="15" /> 源读取</h2>
           <span class="hint">当前备份任务</span>
         </div>
         <div class="sys-hw-metrics">
@@ -494,25 +532,7 @@ onBeforeUnmount(() => {
           :max-gap-ms="maxGapMs"
         />
       </article>
-    </section>
-
-    <section class="card sys-server-card" aria-labelledby="sys-server-title">
-      <div class="card-h">
-        <h2 id="sys-server-title">服务器信息</h2>
-        <span class="hint">程序路径与运行时</span>
-      </div>
-      <div class="sys-server-groups">
-        <section v-for="group in serverGroups" :key="group.title" class="sys-server-group">
-          <h3>{{ group.title }}</h3>
-          <dl class="sys-server">
-            <div v-for="row in group.rows" :key="row.label" class="sys-server-row">
-              <dt>{{ row.label }}</dt>
-              <dd :class="{ mono: row.mono }">{{ row.value }}</dd>
-            </div>
-          </dl>
-        </section>
-      </div>
-    </section>
+    </div>
   </div>
 </template>
 
@@ -522,57 +542,6 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 14px;
   width: 100%;
-}
-
-.sys-head {
-  display: flex;
-  justify-content: flex-end;
-}
-
-.sys-head-right {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-}
-
-.sys-window-switch {
-  display: inline-flex;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--panel-2);
-}
-
-.sys-window-switch button {
-  padding: 4px 10px;
-  border: 0;
-  border-right: 1px solid var(--border);
-  background: transparent;
-  color: var(--muted);
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.sys-window-switch button:last-child {
-  border-right: 0;
-}
-
-.sys-window-switch button:hover {
-  color: var(--text);
-}
-
-.sys-window-switch button.active {
-  background: var(--accent-soft);
-  color: var(--accent-2);
-}
-
-.sys-loading {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--muted);
-  font-size: 12px;
 }
 
 .sys-stats {
@@ -905,8 +874,20 @@ onBeforeUnmount(() => {
   background: var(--warn);
 }
 
-.sys-server-card {
+.sys-server-grid {
+  display: grid;
   order: 3;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.sys-server-card {
+  grid-column: span 2;
+}
+
+.sys-read-card {
+  grid-column: span 1;
 }
 
 .sys-server-groups {
@@ -970,6 +951,15 @@ onBeforeUnmount(() => {
 @media (max-width: 1100px) {
   .sys-hw-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sys-server-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sys-server-card,
+  .sys-read-card {
+    grid-column: auto;
   }
 
   .sys-server-groups {

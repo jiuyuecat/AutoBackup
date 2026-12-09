@@ -117,10 +117,6 @@ const themeToggleLabel = computed(() =>
         <span class="build-label">版本</span>
         <span class="build-value">{{ version || '读取中…' }}</span>
       </div>
-      <div class="sidebar-build">
-        <span class="build-label">构建</span>
-        <span class="build-value">Go · Vue 3 · SQLite</span>
-      </div>
     </div>
   </aside>
 </template>

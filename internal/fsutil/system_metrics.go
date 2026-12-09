@@ -15,6 +15,10 @@ type SystemCounters struct {
 	MachineMemoryAvailable uint64
 	// ProcessMemory 是当前进程的工作集（Windows）或常驻内存（Linux）。
 	ProcessMemory uint64
+	// NetworkBytesReceived / NetworkBytesSent 是所有非回环网卡合计的累计
+	// 收发字节数。计数为 0 表示未采集到（例如平台不支持或读取失败）。
+	NetworkBytesReceived uint64
+	NetworkBytesSent     uint64
 }
 
 // ReadSystemCounters 读取当前平台的累计资源计数器。

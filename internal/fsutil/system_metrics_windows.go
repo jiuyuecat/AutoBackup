@@ -94,7 +94,37 @@ func readSystemCounters() (SystemCounters, error) {
 		counters.ProcessMemory = uint64(processMemory.WorkingSetSize)
 	}
 
+	readWindowsNetwork(&counters)
+
 	return counters, nil
+}
+
+// readWindowsNetwork 汇总所有已启用非回环网卡的累计收发字节。
+// GetIfTable2Ex 返回的是变长结构，NumEntries 之后的内存也属于同一块分配；
+// 失败时静默跳过，网络速率缺失不应影响其他系统指标。
+func readWindowsNetwork(counters *SystemCounters) {
+	var table *windows.MibIfTable2
+	if err := windows.GetIfTable2Ex(windows.MibIfTableNormal, &table); err != nil || table == nil {
+		return
+	}
+	defer windows.FreeMibTable(unsafe.Pointer(table))
+
+	if table.NumEntries == 0 {
+		return
+	}
+	entries := unsafe.Slice(&table.Table[0], int(table.NumEntries))
+	var received, sent uint64
+	for i := range entries {
+		entry := &entries[i]
+		if entry.Type == windows.IF_TYPE_SOFTWARE_LOOPBACK ||
+			entry.OperStatus != windows.IfOperStatusUp {
+			continue
+		}
+		received += entry.InOctets
+		sent += entry.OutOctets
+	}
+	counters.NetworkBytesReceived = received
+	counters.NetworkBytesSent = sent
 }
 
 func filetimeTicks(value windows.Filetime) uint64 {

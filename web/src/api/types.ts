@@ -160,6 +160,8 @@ export interface SystemStatus {
   memory_total: number
   memory_available: number
   process_memory: number
+  network_rx_speed: number
+  network_tx_speed: number
   sample_interval_ms: number
   tasks_total: number
   active_tasks: number

@@ -673,7 +673,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | `/tasks/new` | 新建任务 | 先选类型 → 5 步向导 |
 | `/tasks/:id/edit` | 编辑任务 | 同一向导，预填现有配置 |
 | `/restore` | 恢复 | 任务 → 版本 → 文件树 → 目标 → 执行；目标步骤支持使用原路径与导出版本 zip |
-| `/system` | 系统状态 | 运行中任务、任务队列、CPU/内存/源读取曲线、服务器运行时信息 |
+| `/system` | 系统状态 | 运行中任务、任务队列、CPU/内存/网络/源读取曲线、服务器运行时信息 |
 | `/logs` | 日志 | 全局/按任务、级别过滤、实时追加 |
 | `/settings` | 设置 | Web、日志、导入/导出 |
 | `/about` | 关于 | 版本、构建信息、链接 |
@@ -698,7 +698,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 |---|---|---|
 | GET | `/api/state` | 全量状态快照 |
 | GET | `/api/events` | SSE 状态流（0.5s 或事件触发） |
-| GET | `/api/system` | 进程与机器资源信息（启动时间、uptime、数据目录、监听地址、Go 运行时、CPU/内存、任务/警告计数） |
+| GET | `/api/system` | 进程与机器资源信息（启动时间、uptime、数据目录、监听地址、Go 运行时、CPU/内存、网络收发速率、任务/警告计数） |
 | GET | `/api/tasks` | 任务列表 |
 | POST | `/api/tasks` | 新建任务 |
 | GET | `/api/tasks/{id}` | 任务详情 |

@@ -64,6 +64,8 @@ type Server struct {
 	lastMetricsAt       time.Time
 	lastCPUUsage        float64
 	lastProcessCPUUsage float64
+	lastNetworkRxSpeed  float64
+	lastNetworkTxSpeed  float64
 }
 
 // New 构造 Server；不会启动监听。

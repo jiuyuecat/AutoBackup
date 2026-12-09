@@ -478,6 +478,8 @@ export function normalizeSystemStatus(raw: unknown): SystemStatus {
     memory_total: numberField(record, 'memory_total'),
     memory_available: numberField(record, 'memory_available'),
     process_memory: numberField(record, 'process_memory'),
+    network_rx_speed: numberField(record, 'network_rx_speed'),
+    network_tx_speed: numberField(record, 'network_tx_speed'),
     sample_interval_ms: numberField(record, 'sample_interval_ms'),
     tasks_total: numberField(record, 'tasks_total'),
     active_tasks: numberField(record, 'active_tasks'),

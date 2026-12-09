@@ -124,6 +124,8 @@ onBeforeUnmount(() => {
           <span><strong>{{ running.length }}</strong> 个任务运行中</span>
         </div>
 
+        <div id="app-header-actions" class="header-actions"></div>
+
         <span
           class="badge header-connection"
           :class="connection.cls"
@@ -146,3 +148,16 @@ onBeforeUnmount(() => {
     <ReconnectDialog />
   </div>
 </template>
+
+<style scoped>
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.header-actions:empty {
+  display: none;
+}
+</style>
