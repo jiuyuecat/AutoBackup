@@ -18,6 +18,7 @@ import type {
   SettingsMap,
   SettingsUpdateResult,
   StateSnapshot,
+  SystemStatus,
   TaskDTO,
   TaskPayload,
 } from './types'
@@ -451,6 +452,35 @@ export async function cancelRestore(jobId: string): Promise<void> {
 export async function fetchVersion(): Promise<string> {
   const data = await request<{ ok: true; version?: string }>('/version')
   return data.version ?? ''
+}
+
+/** GET /api/system 的运行状态；缺失字段按空值/零处理，避免页面崩溃。 */
+export function normalizeSystemStatus(raw: unknown): SystemStatus {
+  const record = asRecord(raw)
+  return {
+    ok: record.ok !== false,
+    version: textField(record, 'version'),
+    started_at: textField(record, 'started_at'),
+    uptime_seconds: numberField(record, 'uptime_seconds'),
+    data_dir: textField(record, 'data_dir'),
+    listen: textField(record, 'listen'),
+    go_version: textField(record, 'go_version'),
+    os: textField(record, 'os'),
+    arch: textField(record, 'arch'),
+    num_cpu: numberField(record, 'num_cpu'),
+    goroutines: numberField(record, 'goroutines'),
+    heap_alloc: numberField(record, 'heap_alloc'),
+    heap_sys: numberField(record, 'heap_sys'),
+    sys: numberField(record, 'sys'),
+    tasks_total: numberField(record, 'tasks_total'),
+    active_tasks: numberField(record, 'active_tasks'),
+    warnings: numberField(record, 'warnings'),
+    errors: numberField(record, 'errors'),
+  }
+}
+
+export async function fetchSystemStatus(): Promise<SystemStatus> {
+  return normalizeSystemStatus(await request<unknown>('/system'))
 }
 
 // ---- 设置 ----

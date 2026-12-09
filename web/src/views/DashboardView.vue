@@ -1,17 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import TaskList from '../components/TaskList.vue'
 import {
   cancelTask as apiCancelTask,
-  cancelTasks as apiCancelTasks,
   deleteTask as apiDeleteTask,
   runTask as apiRunTask,
-  runTasks as apiRunTasks,
 } from '../api/client'
-import type { BatchResult, TaskRow } from '../api/types'
+import type { TaskRow } from '../api/types'
 import {
   messageOf,
   refreshState,
@@ -19,21 +17,12 @@ import {
   setBanner,
   useAppStore,
 } from '../stores/app'
-import { statusInfo } from '../utils/format'
-
-type TypeFilter = 'all' | 'full' | 'incremental'
-type StatusFilter = 'all' | 'running' | 'warn' | 'ok' | 'err' | 'idle' | 'disabled'
 
 const store = useAppStore()
 const router = useRouter()
 
-const selected = ref<string[]>([])
 const busy = ref(false)
 const pendingDelete = ref<TaskRow | null>(null)
-const search = ref('')
-const typeFilter = ref<TypeFilter>('all')
-const statusFilter = ref<StatusFilter>('all')
-const warningsOpen = ref(false)
 
 const rows = computed<TaskRow[]>(() => {
   const runtimeById = new Map(store.snapshot.tasks.map((task) => [task.id, task]))
@@ -63,65 +52,7 @@ const rows = computed<TaskRow[]>(() => {
     })
 })
 
-function statusBucket(row: TaskRow): StatusFilter {
-  const tone = statusInfo(row.status).tone
-  // 运行中/排队的任务即使被禁用，也应出现在“运行中/排队”筛选里。
-  if (tone === 'running' || tone === 'warn') return tone
-  if (!row.enabled) return 'disabled'
-  if (tone === 'ok' || tone === 'err') return tone
-  return 'idle'
-}
-
-const filteredRows = computed(() => {
-  const query = search.value.trim().toLowerCase()
-  return rows.value.filter((row) => {
-    if (typeFilter.value !== 'all' && row.type !== typeFilter.value) return false
-    if (statusFilter.value !== 'all' && statusBucket(row) !== statusFilter.value) return false
-    if (query === '') return true
-    const haystack = `${row.name}\n${row.id}\n${row.source}\n${row.target_path}`.toLowerCase()
-    return haystack.includes(query)
-  })
-})
-
 const activeRows = computed(() => store.snapshot.active)
-const warnings = computed(() => store.snapshot.warnings)
-
-const filteredIds = computed(() => filteredRows.value.map((row) => row.id))
-const allSelected = computed(
-  () =>
-    filteredIds.value.length > 0 &&
-    filteredIds.value.every((id) => selected.value.includes(id)),
-)
-const someSelected = computed(
-  () => filteredIds.value.some((id) => selected.value.includes(id)) && !allSelected.value,
-)
-const hasFilters = computed(
-  () => search.value.trim() !== '' || typeFilter.value !== 'all' || statusFilter.value !== 'all',
-)
-
-const statusOptions: { value: StatusFilter; label: string }[] = [
-  { value: 'all', label: '全部状态' },
-  { value: 'running', label: '运行中' },
-  { value: 'warn', label: '排队 / 已取消' },
-  { value: 'ok', label: '已完成' },
-  { value: 'err', label: '失败' },
-  { value: 'idle', label: '空闲' },
-  { value: 'disabled', label: '已禁用' },
-]
-
-const typeOptions: { value: TypeFilter; label: string }[] = [
-  { value: 'all', label: '全部' },
-  { value: 'full', label: '全量' },
-  { value: 'incremental', label: '增量' },
-]
-
-watch(
-  () => rows.value.map((row) => row.id).join('|'),
-  () => {
-    const existing = new Set(rows.value.map((row) => row.id))
-    selected.value = selected.value.filter((id) => existing.has(id))
-  },
-)
 
 onMounted(() => {
   if (!store.tasksLoading) void refreshTasks()
@@ -135,6 +66,10 @@ function openNew(): void {
   void router.push('/tasks/new')
 }
 
+function openRestorePage(): void {
+  void router.push('/restore')
+}
+
 function openEdit(id: string): void {
   void router.push({ name: 'task-edit', params: { id } })
 }
@@ -145,22 +80,6 @@ function openRestore(id: string): void {
 
 function openLogs(id: string): void {
   void router.push({ path: '/logs', query: { task: id } })
-}
-
-function toggleAll(event: Event): void {
-  const checked = (event.target as HTMLInputElement).checked
-  if (!checked) {
-    const visible = new Set(filteredIds.value)
-    selected.value = selected.value.filter((id) => !visible.has(id))
-    return
-  }
-  selected.value = [...new Set([...selected.value, ...filteredIds.value])]
-}
-
-function clearFilters(): void {
-  search.value = ''
-  typeFilter.value = 'all'
-  statusFilter.value = 'all'
 }
 
 function refreshAll(): void {
@@ -201,53 +120,6 @@ async function handleCancel(id: string): Promise<void> {
   })
 }
 
-function failedDetails(results: BatchResult[]): string[] {
-  return results
-    .filter((result) => !result.ok)
-    .map((result) => `${result.id}：${result.error ?? '未知错误'}`)
-}
-
-function showBatchResult(action: string, results: BatchResult[]): void {
-  const total = results.length
-  const failed = results.filter((result) => !result.ok)
-  if (failed.length === 0) {
-    setBanner('success', `${action}成功：${total} 个任务`)
-    return
-  }
-  const kind = failed.length === total ? 'error' : 'warning'
-  setBanner(
-    kind,
-    `${action}完成：成功 ${total - failed.length} 个，失败 ${failed.length} 个`,
-    failedDetails(results),
-  )
-}
-
-async function handleBatchRun(): Promise<void> {
-  const ids = [...selected.value]
-  if (ids.length === 0) return
-  await withBusy(async () => {
-    try {
-      showBatchResult('批量运行', await apiRunTasks(ids))
-    } catch (err) {
-      setBanner('error', `批量运行失败：${messageOf(err)}`)
-    }
-    await Promise.allSettled([refreshState(), refreshTasks()])
-  })
-}
-
-async function handleBatchCancel(): Promise<void> {
-  const ids = [...selected.value]
-  if (ids.length === 0) return
-  await withBusy(async () => {
-    try {
-      showBatchResult('批量取消', await apiCancelTasks(ids))
-    } catch (err) {
-      setBanner('error', `批量取消失败：${messageOf(err)}`)
-    }
-    await Promise.allSettled([refreshState(), refreshTasks()])
-  })
-}
-
 function requestDelete(row: TaskRow): void {
   pendingDelete.value = row
 }
@@ -258,7 +130,6 @@ async function confirmDelete(): Promise<void> {
   await withBusy(async () => {
     try {
       await apiDeleteTask(row.id)
-      selected.value = selected.value.filter((id) => id !== row.id)
       pendingDelete.value = null
       setBanner('success', `任务「${row.name}」已删除`)
     } catch (err) {
@@ -272,59 +143,43 @@ async function confirmDelete(): Promise<void> {
 
 <template>
   <div class="dashboard">
-    <section class="card dash-toolbar" aria-label="任务筛选与操作">
-      <div class="dash-search">
-        <AppIcon name="search" :size="15" class="dash-search-icon" />
-        <input
-          v-model="search"
-          type="search"
-          class="text-input dash-search-input"
-          placeholder="搜索名称、ID、源目录或目标…"
-          aria-label="搜索备份任务"
-        />
-        <button
-          v-if="search !== ''"
-          type="button"
-          class="dash-search-clear"
-          aria-label="清空搜索"
-          @click="search = ''"
-        >
-          <AppIcon name="close" :size="13" />
+    <div class="action-grid">
+      <section class="action-card" aria-labelledby="backup-card-title">
+        <span class="action-icon" aria-hidden="true">
+          <AppIcon name="database" :size="24" />
+        </span>
+        <div class="action-copy">
+          <h2 id="backup-card-title" class="action-title">备份</h2>
+          <p class="action-desc">在您选择的目的地确保您的数据安全。</p>
+        </div>
+        <button type="button" class="action-btn" @click="openNew">
+          创建
+          <AppIcon name="plus" :size="14" />
         </button>
-      </div>
+      </section>
 
-      <div class="segmented" role="group" aria-label="任务类型筛选">
-        <button
-          v-for="option in typeOptions"
-          :key="option.value"
-          type="button"
-          :class="{ active: typeFilter === option.value }"
-          :aria-pressed="typeFilter === option.value"
-          @click="typeFilter = option.value"
-        >
-          {{ option.label }}
+      <section class="action-card" aria-labelledby="restore-card-title">
+        <span class="action-icon" aria-hidden="true">
+          <AppIcon name="restore" :size="24" />
+        </span>
+        <div class="action-copy">
+          <h2 id="restore-card-title" class="action-title">恢复</h2>
+          <p class="action-desc">从任何备份集恢复文件。</p>
+        </div>
+        <button type="button" class="action-btn" @click="openRestorePage">
+          开始
+          <AppIcon name="arrow-left" :size="14" class="action-arrow" />
         </button>
-      </div>
+      </section>
+    </div>
 
-      <label class="dash-status">
-        <span class="dash-status-label">状态</span>
-        <select v-model="statusFilter" class="text-input dash-status-select" aria-label="状态筛选">
-          <option v-for="option in statusOptions" :key="option.value" :value="option.value">
-            {{ option.label }}
-          </option>
-        </select>
-      </label>
-
+    <div class="backups-head">
+      <h2 id="backups-title" class="backups-title">我的备份</h2>
       <span class="spacer"></span>
-
-      <span class="hint dash-count">
-        共 {{ filteredRows.length }} 个<template v-if="filteredRows.length !== rows.length">
-          / {{ rows.length }}</template
-        >
-      </span>
+      <span class="hint backups-count">{{ rows.length }} 个任务</span>
       <button
         type="button"
-        class="btn btn-ghost btn-icon"
+        class="btn btn-ghost backups-refresh"
         :disabled="store.tasksLoading"
         aria-label="刷新任务列表"
         title="刷新任务列表"
@@ -332,61 +187,9 @@ async function confirmDelete(): Promise<void> {
       >
         <AppIcon name="refresh" :size="15" :class="{ 'icon-busy': store.tasksLoading }" />
       </button>
-      <button type="button" class="btn btn-primary" @click="openNew">
-        <AppIcon name="plus" :size="14" />
-        新建备份
-      </button>
-    </section>
+    </div>
 
-    <section class="card task-card" aria-label="任务列表">
-      <div class="task-card-bar">
-        <label class="select-all">
-          <input
-            type="checkbox"
-            :checked="allSelected"
-            :indeterminate="someSelected"
-            :disabled="filteredRows.length === 0"
-            aria-label="全选当前筛选结果"
-            @change="toggleAll"
-          />
-          全选
-        </label>
-
-        <span v-if="selected.length" class="selection-note">已选 {{ selected.length }} 项</span>
-        <span v-else class="selection-note muted">未选择任务</span>
-
-        <div class="toolbar">
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost"
-            :disabled="busy || selected.length === 0"
-            @click="handleBatchRun"
-          >
-            <AppIcon name="play" :size="12" />
-            批量运行
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost"
-            :disabled="busy || selected.length === 0"
-            @click="handleBatchCancel"
-          >
-            <AppIcon name="stop" :size="12" />
-            批量取消
-          </button>
-          <button
-            v-if="selected.length"
-            type="button"
-            class="link-btn"
-            @click="selected = []"
-          >
-            清除选择
-          </button>
-        </div>
-
-        <span class="spacer"></span>
-      </div>
-
+    <section class="card task-card" aria-labelledby="backups-title">
       <div class="task-card-body">
         <div v-if="rows.length === 0 && store.tasksLoading" class="empty-state">
           <span class="empty-icon"><AppIcon name="loader" :size="26" /></span>
@@ -394,27 +197,16 @@ async function confirmDelete(): Promise<void> {
         </div>
 
         <div v-else-if="rows.length === 0" class="empty-state">
-          <span class="empty-icon"><AppIcon name="archive" :size="26" /></span>
-          <h3>还没有备份任务</h3>
-          <button type="button" class="btn btn-primary" @click="openNew">
-            <AppIcon name="plus" :size="14" />
-            新建备份
-          </button>
-        </div>
-
-        <div v-else-if="filteredRows.length === 0" class="empty-state">
-          <span class="empty-icon"><AppIcon name="search" :size="26" /></span>
-          <h3>没有匹配的任务</h3>
-          <p>当前搜索或筛选条件没有结果，尝试放宽类型、状态或关键字。</p>
-          <button v-if="hasFilters" type="button" class="btn btn-ghost" @click="clearFilters">
-            清除筛选
+          <h3>未找到备份</h3>
+          <button type="button" class="btn btn-primary empty-create" @click="openNew">
+            点击立即创建一个备份
+            <AppIcon name="plus" :size="24" />
           </button>
         </div>
 
         <TaskList
           v-else
-          v-model:selected="selected"
-          :rows="filteredRows"
+          :rows="rows"
           :active="activeRows"
           :busy="busy"
           @run="handleRun"
@@ -424,40 +216,6 @@ async function confirmDelete(): Promise<void> {
           @restore="openRestore"
           @logs="openLogs"
         />
-      </div>
-    </section>
-
-    <section class="card fold-card" aria-labelledby="warnings-title">
-      <button
-        type="button"
-        class="fold-head"
-        :aria-expanded="warningsOpen"
-        aria-controls="warnings-body"
-        @click="warningsOpen = !warningsOpen"
-      >
-        <span class="fold-title">
-          <AppIcon name="alert" :size="15" />
-          <span id="warnings-title">警告</span>
-        </span>
-        <span class="counts">
-          <span class="count count-err">错误 {{ store.snapshot.error_count }}</span>
-          <span class="count count-warn">警告 {{ store.snapshot.warning_count }}</span>
-        </span>
-        <span class="spacer"></span>
-        <span class="fold-hint">{{ warnings.length ? `${warnings.length} 条待查看` : '暂无警告' }}</span>
-        <AppIcon
-          name="chevron-down"
-          :size="16"
-          class="fold-chevron"
-          :class="{ open: warningsOpen }"
-        />
-      </button>
-
-      <div v-if="warningsOpen" id="warnings-body" class="fold-body">
-        <ul v-if="warnings.length" class="warning-list">
-          <li v-for="(warning, index) in warnings" :key="index">{{ warning }}</li>
-        </ul>
-        <div v-else class="empty">暂无警告。被占用或跳过的文件会汇总在这里。</div>
       </div>
     </section>
 
@@ -475,129 +233,89 @@ async function confirmDelete(): Promise<void> {
 </template>
 
 <style scoped>
-.dash-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 9px 12px;
-  padding: 10px 12px;
+.action-grid {
+  display: grid;
+  flex-shrink: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
 }
 
-.dash-search {
-  position: relative;
+.action-card {
   display: flex;
   align-items: center;
-  flex: 1 1 260px;
-  max-width: 360px;
-  min-width: 200px;
+  gap: 16px;
+  min-width: 0;
+  padding: 18px 20px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--panel-radius, 12px);
+  background: var(--panel);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
 }
 
-.dash-search-icon {
-  position: absolute;
-  left: 9px;
+.action-icon {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  background: #3478f6;
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(52, 120, 246, 0.28);
+}
+
+.action-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.action-title {
+  margin: 0;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.action-desc {
+  margin: 3px 0 0;
   color: var(--muted);
-  pointer-events: none;
+  font-size: 12.5px;
+  line-height: 1.45;
 }
 
-.dash-search-input {
-  padding-left: 30px;
-  padding-right: 28px;
-  min-height: 32px;
-}
-
-.dash-search-input::-webkit-search-cancel-button {
-  display: none;
-}
-
-.dash-search-clear {
-  position: absolute;
-  right: 5px;
+.action-btn {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: 0;
-  border-radius: 2px;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-}
-
-.dash-search-clear:hover {
-  background: var(--panel-3);
-  color: var(--text);
-}
-
-.segmented {
-  display: inline-flex;
-  overflow: hidden;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 16px;
   border: 1px solid var(--border);
-  border-radius: 3px;
-  background: #1b1b1d;
-}
-
-.segmented button {
-  padding: 5px 11px;
-  border: 0;
-  border-right: 1px solid var(--border);
+  border-radius: 8px;
   background: transparent;
-  color: var(--muted);
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.segmented button:last-child {
-  border-right: 0;
-}
-
-.segmented button:hover {
-  background: var(--panel-2);
   color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
-.segmented button.active {
+.action-btn:hover {
+  border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent-2);
 }
 
-.dash-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.action-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
-.dash-status-label {
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.dash-status-select {
-  width: auto;
-  min-height: 32px;
-  padding: 5px 8px;
-  font-size: 11.5px;
-}
-
-.dash-count {
-  white-space: nowrap;
-}
-
-.btn-icon {
-  width: 32px;
-  height: 32px;
-  padding: 0;
-}
-
-.icon-busy {
-  animation: dash-spin 1.1s linear infinite;
-}
-
-@keyframes dash-spin {
-  to {
-    transform: rotate(360deg);
-  }
+.action-arrow {
+  transform: rotate(180deg);
 }
 
 .task-card {
@@ -608,58 +326,47 @@ async function confirmDelete(): Promise<void> {
   padding: 0;
 }
 
-.task-card-bar {
+.backups-head {
+  display: flex;
   flex-shrink: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 0 2px;
+}
+
+.backups-title {
+  margin: 0;
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.backups-count {
+  white-space: nowrap;
+}
+
+.backups-refresh {
+  width: 30px;
+  height: 30px;
+  padding: 0;
 }
 
 .task-card-body {
+  display: flex;
   flex: 1;
+  flex-direction: column;
   min-height: 0;
   overflow-y: auto;
 }
 
-.task-card-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 7px 12px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border-soft);
-  background: #272729;
-  border-radius: 5px 5px 0 0;
-}
-
-.select-all {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--muted);
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.select-all input {
-  width: 14px;
-  height: 14px;
-  margin: 0;
-  accent-color: var(--accent-strong);
-}
-
-.selection-note {
-  color: var(--accent-2);
-  font-size: 11.5px;
-}
-
-.selection-note.muted {
-  color: var(--muted);
-}
-
 .empty-state {
   display: flex;
+  flex: 1;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 44px 20px;
+  justify-content: center;
+  gap: 20px;
+  padding: 32px 20px;
   text-align: center;
 }
 
@@ -675,126 +382,73 @@ async function confirmDelete(): Promise<void> {
 }
 
 .empty-state h3 {
-  margin: 2px 0 0;
+  margin: 0;
   color: var(--text);
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.empty-create {
+  min-height: 54px;
+  padding: 0 26px;
+  border-radius: 10px;
+  gap: 10px;
   font-size: 15px;
   font-weight: 600;
 }
 
-.empty-state p {
-  max-width: 430px;
-  margin: 0 0 6px;
-  color: var(--muted);
-  font-size: 12px;
+.icon-busy {
+  animation: dash-spin 1.1s linear infinite;
 }
 
-.fold-card {
-  padding: 0;
-}
-
-.fold-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 11px 14px;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.fold-head:hover {
-  background: #29292c;
-}
-
-.fold-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  color: #c9c9c9;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.7px;
-  text-transform: uppercase;
-}
-
-.fold-hint {
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.fold-chevron {
-  color: var(--muted);
-  transition: transform 0.16s ease;
-}
-
-.fold-chevron.open {
-  transform: rotate(180deg);
-}
-
-.fold-body {
-  padding: 0 14px 13px;
-}
-
-@media (max-width: 900px) {
-  .dash-toolbar {
-    align-items: stretch;
-  }
-
-  .dash-search {
-    max-width: none;
-    flex-basis: 100%;
-  }
-
-  .segmented {
-    flex: 1 1 auto;
-  }
-
-  .dash-count {
-    margin-left: auto;
-  }
-
-  .task-card-bar {
-    gap: 7px;
+@keyframes dash-spin {
+  to {
+    transform: rotate(360deg);
   }
 }
 
-@media (max-width: 560px) {
-  .dash-toolbar > .spacer {
-    display: none;
+:global(html[data-theme="light"] .action-card) {
+  border-color: var(--border-soft);
+  background: var(--panel);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05);
+}
+
+:global(html[data-theme="light"] .action-btn) {
+  border-color: #cfd5dd;
+  background: #ffffff;
+  color: #1f2937;
+}
+
+:global(html[data-theme="light"] .action-btn:hover) {
+  border-color: #b7c0cc;
+  background: #f3f5f8;
+  color: #111827;
+}
+
+@media (max-width: 1023px) {
+  .action-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .action-card {
+    gap: 12px;
+    padding: 14px;
   }
 
-  .dash-status {
-    flex: 1;
+  .action-icon {
+    width: 42px;
+    height: 42px;
+    border-radius: 10px;
   }
 
-  .dash-status-select {
-    flex: 1;
-    min-width: 0;
+  .action-btn {
+    padding: 0 13px;
   }
 
-  .segmented button {
-    flex: 1;
-    padding: 5px 7px;
-  }
-
-  .dash-count {
-    margin-left: auto;
-  }
-
-  .dash-toolbar > .btn-icon {
-    flex: 0 0 32px;
-    margin-left: auto;
-  }
-
-  .dash-toolbar > .btn-primary {
-    flex: 0 0 auto;
-  }
-
-  .task-card-bar > .spacer {
-    display: none;
+  .backups-head {
+    padding: 10px 12px;
   }
 }
 </style>

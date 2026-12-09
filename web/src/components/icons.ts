@@ -33,6 +33,8 @@ export type IconName =
   | 'arrow-left'
   | 'sun'
   | 'moon'
+  | 'bell'
+  | 'pulse'
   | 'file'
 
 export const ICON_PATHS: Record<IconName, string[]> = {
@@ -89,5 +91,7 @@ export const ICON_PATHS: Record<IconName, string[]> = {
     'M18.4 5.6l1.4-1.4',
   ],
   moon: ['M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z'],
+  bell: ['M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9', 'M10.3 21a1.94 1.94 0 0 0 3.4 0'],
+  pulse: ['M3 12h4l3-8 4 16 3-8h4'],
   file: ['M6 3h9l3 3v15H6z', 'M9 9h3', 'M9 13h6', 'M9 17h4'],
 }

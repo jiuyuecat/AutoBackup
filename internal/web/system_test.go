@@ -1,0 +1,166 @@
+package web
+
+import (
+	"encoding/json"
+	"net/http"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"autobackup/internal/state"
+)
+
+func TestSystemStatus(t *testing.T) {
+	bus := state.New(20)
+	bus.SetTasks([]state.TaskView{
+		{ID: "alpha", Name: "Alpha", Type: "full"},
+		{ID: "beta", Name: "Beta", Type: "incremental"},
+		{ID: "gamma", Name: "Gamma", Type: "full"},
+	})
+	bus.SetActive([]state.Active{{TaskID: "alpha", Phase: "processing"}})
+	bus.SetCounts(0, 2) // errors=0, warnings=2
+
+	startedAt := time.Now().Add(-90 * time.Second)
+	s := New(Options{
+		Bus:       bus,
+		Version:   "V1.2.3",
+		DataDir:   `D:\AutoBackupData`,
+		Listen:    "0.0.0.0:8234",
+		StartedAt: startedAt,
+	})
+
+	rec := doRequest(s, http.MethodGet, "/api/system")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d，期望 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+		t.Errorf("Content-Type = %q", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q", got)
+	}
+
+	var body systemBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("解析 /api/system 响应失败: %v", err)
+	}
+
+	if !body.OK {
+		t.Error("ok 应为 true")
+	}
+	if body.Version != "V1.2.3" {
+		t.Errorf("version = %q，期望 V1.2.3", body.Version)
+	}
+	if body.Listen != "0.0.0.0:8234" {
+		t.Errorf("listen = %q", body.Listen)
+	}
+	if body.DataDir != `D:\AutoBackupData` {
+		t.Errorf("data_dir = %q", body.DataDir)
+	}
+	if body.StartedAt != startedAt.UTC().Format(time.RFC3339) {
+		t.Errorf("started_at = %q，期望 %q", body.StartedAt, startedAt.UTC().Format(time.RFC3339))
+	}
+	if !strings.HasSuffix(body.StartedAt, "Z") {
+		t.Errorf("started_at 应为 UTC 时间，实际 %q", body.StartedAt)
+	}
+	if body.UptimeSeconds < 90 || body.UptimeSeconds > 120 {
+		t.Errorf("uptime_seconds = %d，期望约 90", body.UptimeSeconds)
+	}
+	if body.TasksTotal != 3 {
+		t.Errorf("tasks_total = %d，期望 3", body.TasksTotal)
+	}
+	if body.ActiveTasks != 1 {
+		t.Errorf("active_tasks = %d，期望 1", body.ActiveTasks)
+	}
+	if body.Warnings != 2 {
+		t.Errorf("warnings = %d，期望 2", body.Warnings)
+	}
+	if body.Errors != 0 {
+		t.Errorf("errors = %d，期望 0", body.Errors)
+	}
+
+	if body.GoVersion != runtime.Version() {
+		t.Errorf("go_version = %q，期望 %q", body.GoVersion, runtime.Version())
+	}
+	if body.OS != runtime.GOOS {
+		t.Errorf("os = %q，期望 %q", body.OS, runtime.GOOS)
+	}
+	if body.Arch != runtime.GOARCH {
+		t.Errorf("arch = %q，期望 %q", body.Arch, runtime.GOARCH)
+	}
+	if body.NumCPU != runtime.NumCPU() || body.NumCPU < 1 {
+		t.Errorf("num_cpu = %d，期望 %d", body.NumCPU, runtime.NumCPU())
+	}
+	if body.Goroutines < 1 {
+		t.Errorf("goroutines = %d，期望至少 1", body.Goroutines)
+	}
+	if body.HeapSys == 0 || body.Sys == 0 {
+		t.Errorf("heap_sys/sys 应为正数，实际 %d/%d", body.HeapSys, body.Sys)
+	}
+
+	// 契约要求 snake_case 字段名与数字类型直接输出，避免前端解析差异。
+	raw := rec.Body.String()
+	for _, want := range []string{
+		`"started_at":`,
+		`"uptime_seconds":`,
+		`"heap_alloc":`,
+		`"tasks_total":`,
+		`"active_tasks":`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("响应缺少字段 %s", want)
+		}
+	}
+}
+
+func TestSystemHead(t *testing.T) {
+	s := newTestServer(t, nil)
+	rec := doRequest(s, http.MethodHead, "/api/system")
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d，期望 200", rec.Code)
+	}
+	if rec.Body.Len() != 0 {
+		t.Errorf("HEAD 响应不应有 body，实际 %d 字节", rec.Body.Len())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+		t.Errorf("Content-Type = %q", got)
+	}
+	if got := rec.Header().Get("Content-Length"); got == "" || got == "0" {
+		t.Errorf("HEAD 应保留 Content-Length，实际 %q", got)
+	}
+}
+
+func TestSystemMethodNotAllowed(t *testing.T) {
+	s := newTestServer(t, nil)
+	rec := doRequest(s, http.MethodPost, "/api/system")
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("状态码 = %d，期望 405", rec.Code)
+	}
+	if got := rec.Header().Get("Allow"); got != "GET, HEAD" {
+		t.Errorf("Allow = %q，期望 GET, HEAD", got)
+	}
+	if got, want := rec.Body.String(), `{"ok":false,"error":"method not allowed"}`; got != want {
+		t.Errorf("响应体 = %q，期望 %q", got, want)
+	}
+}
+
+func TestSystemZeroStartedAt(t *testing.T) {
+	s := newTestServer(t, nil)
+	rec := doRequest(s, http.MethodGet, "/api/system")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d，期望 200", rec.Code)
+	}
+	var body systemBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("解析 /api/system 响应失败: %v", err)
+	}
+	if body.UptimeSeconds != 0 {
+		t.Errorf("started_at 为零值时 uptime_seconds = %d，期望 0", body.UptimeSeconds)
+	}
+	if _, err := time.Parse(time.RFC3339, body.StartedAt); err != nil {
+		t.Errorf("started_at = %q 不是 RFC3339: %v", body.StartedAt, err)
+	}
+}

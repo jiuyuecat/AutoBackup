@@ -4,6 +4,7 @@ import { RouterView, useRoute } from 'vue-router'
 import AppIcon from './components/AppIcon.vue'
 import AppSidebar from './components/AppSidebar.vue'
 import BannerView from './components/Banner.vue'
+import NotificationCenter from './components/NotificationCenter.vue'
 import { fetchVersion } from './api/client'
 import {
   clearBanner,
@@ -32,6 +33,7 @@ const pageMeta = computed<PageMeta>(() => {
   if (path.startsWith('/restore')) return { title: '恢复文件' }
   if (path.startsWith('/logs')) return { title: '日志' }
   if (path.startsWith('/settings')) return { title: '设置' }
+  if (path.startsWith('/system')) return { title: 'System status' }
   if (path.startsWith('/about')) return { title: '关于' }
   return { title: 'AutoBackup' }
 })
@@ -164,5 +166,7 @@ onBeforeUnmount(() => {
         <RouterView />
       </main>
     </div>
+
+    <NotificationCenter />
   </div>
 </template>

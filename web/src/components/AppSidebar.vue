@@ -19,7 +19,7 @@ interface NavItem {
   key: string
   to: string
   label: string
-  icon: 'home' | 'plus' | 'restore' | 'logs' | 'settings'
+  icon: 'home' | 'plus' | 'restore' | 'pulse' | 'logs' | 'settings'
   match: (path: string) => boolean
 }
 
@@ -44,6 +44,13 @@ const navItems: NavItem[] = [
     label: '恢复',
     icon: 'restore',
     match: (path) => path.startsWith('/restore'),
+  },
+  {
+    key: 'system',
+    to: '/system',
+    label: 'System status',
+    icon: 'pulse',
+    match: (path) => path.startsWith('/system'),
   },
   {
     key: 'logs',

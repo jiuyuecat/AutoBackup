@@ -16,7 +16,6 @@ import {
 const props = withDefaults(
   defineProps<{
     rows: TaskRow[]
-    selected: string[]
     active: ActiveProgress[]
     busy?: boolean
   }>(),
@@ -24,7 +23,6 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
-  (e: 'update:selected', ids: string[]): void
   (e: 'run', id: string): void
   (e: 'cancel', id: string): void
   (e: 'edit', id: string): void
@@ -37,18 +35,6 @@ const expandedId = ref('')
 
 function toggle(id: string): void {
   expandedId.value = expandedId.value === id ? '' : id
-}
-
-function isSelected(id: string): boolean {
-  return props.selected.includes(id)
-}
-
-function toggleOne(id: string, event: Event): void {
-  const checked = (event.target as HTMLInputElement).checked
-  const next = new Set(props.selected)
-  if (checked) next.add(id)
-  else next.delete(id)
-  emit('update:selected', [...next])
 }
 
 function canCancel(row: TaskRow): boolean {
@@ -94,15 +80,6 @@ function percentOf(id: string): number {
       :class="{ open: expandedId === row.id, disabled: !row.enabled }"
     >
       <div class="task-head">
-        <label class="task-check" @click.stop>
-          <input
-            type="checkbox"
-            :checked="isSelected(row.id)"
-            :aria-label="`选择任务 ${row.name}`"
-            @change="toggleOne(row.id, $event)"
-          />
-        </label>
-
         <button
           type="button"
           class="task-toggle"
@@ -318,7 +295,6 @@ function percentOf(id: string): number {
 .tasklist {
   display: flex;
   flex-direction: column;
-  border-top: 1px solid var(--border-soft);
 }
 
 .task-row {
@@ -344,28 +320,13 @@ function percentOf(id: string): number {
   background: #2b2b2f;
 }
 
-.task-check {
-  display: flex;
-  align-items: center;
-  padding: 0 2px 0 10px;
-  cursor: pointer;
-}
-
-.task-check input {
-  width: 14px;
-  height: 14px;
-  margin: 0;
-  accent-color: var(--accent-strong);
-  cursor: pointer;
-}
-
 .task-toggle {
   display: flex;
   align-items: center;
   gap: 10px;
   flex: 1;
   min-width: 0;
-  padding: 8px 10px 8px 6px;
+  padding: 8px 10px 8px 12px;
   border: 0;
   background: transparent;
   color: inherit;

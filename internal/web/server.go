@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"autobackup/internal/config"
 	"autobackup/internal/restorejob"
@@ -37,17 +38,24 @@ type Options struct {
 	// DataDir 是 {data-dir}，历史日志从这里读取 logs/*.log；为空时回退
 	// Restore.DataDir()，两者都为空时 /api/logs 返回空结果。
 	DataDir string
+	// Listen 是实际监听地址，由 /api/system 展示。
+	Listen string
+	// StartedAt 是进程启动时间，用于计算 /api/system 的 uptime；
+	// 零值表示未知，此时 uptime 为 0。
+	StartedAt time.Time
 }
 
 // Server 持有状态总线、前端资源、版本信息与任务访问入口。
 type Server struct {
-	bus     *state.Bus
-	assets  fs.FS
-	version string
-	store   *config.Store
-	sched   *scheduler.Scheduler
-	restore *restorejob.Manager
-	dataDir string
+	bus       *state.Bus
+	assets    fs.FS
+	version   string
+	store     *config.Store
+	sched     *scheduler.Scheduler
+	restore   *restorejob.Manager
+	dataDir   string
+	listen    string
+	startedAt time.Time
 }
 
 // New 构造 Server；不会启动监听。
@@ -61,13 +69,15 @@ func New(opts Options) *Server {
 		assets = webassets.Dist()
 	}
 	return &Server{
-		bus:     bus,
-		assets:  assets,
-		version: opts.Version,
-		store:   opts.Store,
-		sched:   opts.Sched,
-		restore: opts.Restore,
-		dataDir: opts.DataDir,
+		bus:       bus,
+		assets:    assets,
+		version:   opts.Version,
+		store:     opts.Store,
+		sched:     opts.Sched,
+		restore:   opts.Restore,
+		dataDir:   opts.DataDir,
+		listen:    opts.Listen,
+		startedAt: opts.StartedAt,
 	}
 }
 
@@ -84,6 +94,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleEvents(w, r)
 	case r.URL.Path == "/api/version":
 		s.handleVersion(w, r)
+	case r.URL.Path == "/api/system":
+		s.handleSystem(w, r)
 	case r.URL.Path == "/api/tasks":
 		s.handleTasks(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/tasks/"):

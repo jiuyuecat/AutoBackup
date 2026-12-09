@@ -136,6 +136,30 @@ export interface BatchResult {
   error?: string
 }
 
+// ---- 系统状态（GET /api/system） ----
+
+/** GET /api/system 的运行状态快照；字段均为 snake_case。 */
+export interface SystemStatus {
+  ok: boolean
+  version: string
+  started_at: string
+  uptime_seconds: number
+  data_dir: string
+  listen: string
+  go_version: string
+  os: string
+  arch: string
+  num_cpu: number
+  goroutines: number
+  heap_alloc: number
+  heap_sys: number
+  sys: number
+  tasks_total: number
+  active_tasks: number
+  warnings: number
+  errors: number
+}
+
 /** 任务表一行：完整配置与运行视图合并后的展示数据。 */
 export interface TaskRow {
   id: string

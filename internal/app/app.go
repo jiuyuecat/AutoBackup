@@ -40,6 +40,7 @@ type Options struct {
 
 // Run 启动应用并阻塞到 ctx 取消或发生致命错误。
 func Run(ctx context.Context, opts Options) error {
+	startedAt := time.Now()
 	if strings.TrimSpace(opts.DataDir) == "" {
 		return errors.New("数据目录不能为空")
 	}
@@ -154,12 +155,14 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	handler := web.New(web.Options{
-		Bus:     bus,
-		Version: version.Version,
-		Store:   store,
-		Sched:   sched,
-		Restore: restoreMgr,
-		DataDir: dataDir,
+		Bus:       bus,
+		Version:   version.Version,
+		Store:     store,
+		Sched:     sched,
+		Restore:   restoreMgr,
+		DataDir:   dataDir,
+		Listen:    addr,
+		StartedAt: startedAt,
 	}).Handler()
 	runErr := serveHTTP(runCtx, logger, handler, addr)
 

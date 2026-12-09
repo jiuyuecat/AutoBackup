@@ -941,6 +941,31 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
+  if (path === '/api/system') {
+    const snapshot = stateSnapshot()
+    sendJSON(res, 200, {
+      ok: true,
+      version: '0.1.0-dev-mock',
+      started_at: new Date(Date.now() - 3_600_000).toISOString(),
+      uptime_seconds: 3600,
+      data_dir: 'D:\\AutoBackupData',
+      listen: '0.0.0.0:8234',
+      go_version: 'go1.27.0',
+      os: 'windows',
+      arch: 'amd64',
+      num_cpu: 8,
+      goroutines: 38,
+      heap_alloc: 18_874_368,
+      heap_sys: 42_991_616,
+      sys: 67_108_864,
+      tasks_total: snapshot.tasks.length,
+      active_tasks: snapshot.active.length,
+      warnings: snapshot.warning_count,
+      errors: snapshot.error_count,
+    })
+    return
+  }
+
   const restoreMatch = /^\/api\/restore\/([^/]+)(?:\/(cancel))?$/.exec(path)
   if (restoreMatch !== null) {
     const jobId = decodeID(restoreMatch[1])
