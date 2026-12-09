@@ -99,10 +99,6 @@ const compressionOptions = [
       </div>
     </div>
 
-    <div v-else class="hint panel-note">
-      全量任务不使用块大小与数据卷参数；当前表单会保留默认值并在保存时一并提交。
-    </div>
-
     <FsPicker
       :open="pickerOpen"
       title="选择备份目标目录"

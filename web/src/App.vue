@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { RouterLink, RouterView, useRoute } from 'vue-router'
+import { RouterView, useRoute } from 'vue-router'
 import AppIcon from './components/AppIcon.vue'
 import AppSidebar from './components/AppSidebar.vue'
 import BannerView from './components/Banner.vue'
@@ -52,13 +52,13 @@ const isWizardPage = computed(
 const connection = computed(() => {
   switch (store.connection) {
     case 'sse':
-      return { label: 'SSE 已连接', cls: 'badge-ok' }
+      return { label: 'SSE 已连接', cls: 'badge-ok', detail: store.tasksError }
     case 'poll':
-      return { label: '轮询模式', cls: 'badge-warn' }
+      return { label: '轮询模式', cls: 'badge-warn', detail: store.tasksError }
     case 'offline':
-      return { label: '正在重连', cls: 'badge-bad' }
+      return { label: '正在重连', cls: 'badge-bad', detail: store.tasksError }
     default:
-      return { label: '连接中…', cls: 'badge-idle' }
+      return { label: '连接中…', cls: 'badge-idle', detail: store.tasksError }
   }
 })
 
@@ -136,6 +136,15 @@ onBeforeUnmount(() => {
         </div>
 
         <span
+          v-if="connection.detail"
+          class="header-connection-error"
+          :title="`任务列表加载失败：${connection.detail}`"
+          role="alert"
+        >
+          任务列表加载失败：{{ connection.detail }}
+        </span>
+
+        <span
           class="badge header-connection"
           :class="connection.cls"
           role="status"
@@ -145,16 +154,6 @@ onBeforeUnmount(() => {
           <span class="connection-dot"></span>
           <span class="connection-label">{{ connection.label }}</span>
         </span>
-
-        <RouterLink
-          v-if="!isTaskEditor && route.path !== '/'"
-          to="/tasks/new"
-          class="btn btn-primary header-new"
-          aria-label="新建备份任务"
-        >
-          <AppIcon name="plus" :size="15" />
-          <span class="header-new-label">新建备份</span>
-        </RouterLink>
       </header>
 
       <main

@@ -41,12 +41,10 @@ function selectWorkdays(form: TaskForm): void {
         <label class="radio-card" :class="{ active: form.schedule_mode === 'fixed' }">
           <input v-model="form.schedule_mode" type="radio" value="fixed" name="schedule-mode" />
           <span class="radio-title">固定时间</span>
-          <span class="radio-desc">每天（或指定星期）在某个时刻运行。</span>
         </label>
         <label class="radio-card" :class="{ active: form.schedule_mode === 'interval' }">
           <input v-model="form.schedule_mode" type="radio" value="interval" name="schedule-mode" />
           <span class="radio-title">间隔运行</span>
-          <span class="radio-desc">按上次运行时间起算的间隔触发。</span>
         </label>
       </div>
     </div>
@@ -62,7 +60,6 @@ function selectWorkdays(form: TaskForm): void {
           :aria-invalid="Boolean(errors.schedule)"
         />
         <div v-if="errors.schedule" class="field-error">{{ errors.schedule }}</div>
-        <div v-else class="hint">本地时间，格式 HH:MM。</div>
       </div>
     </div>
 
@@ -86,7 +83,6 @@ function selectWorkdays(form: TaskForm): void {
           </select>
         </div>
         <div v-if="errors.schedule" class="field-error">{{ errors.schedule }}</div>
-        <div v-else class="hint">从上次运行结束时间起算。例如 6h 表示每 6 小时。</div>
       </div>
     </div>
 
@@ -110,10 +106,7 @@ function selectWorkdays(form: TaskForm): void {
         <button type="button" class="link-btn" @click="selectWorkdays(form)">工作日</button>
       </div>
       <div v-if="errors.schedule_days" class="field-error">{{ errors.schedule_days }}</div>
-      <div v-else-if="form.schedule_mode === 'interval'" class="hint">
-        间隔计划按上次运行时间计算，不使用星期过滤（保存为 all）。
-      </div>
-      <div v-else class="hint">仅在选中的星期触发固定时间计划。</div>
+      <div v-else-if="form.schedule_mode === 'fixed'" class="hint">仅在选中的星期触发固定时间计划。</div>
     </div>
 
     <div class="field">
@@ -121,7 +114,6 @@ function selectWorkdays(form: TaskForm): void {
         <input type="checkbox" checked disabled />
         <span>启用计划</span>
       </label>
-      <div class="hint">P1 任务计划始终启用；如需停用，请在任务列表使用“禁用”。</div>
     </div>
   </div>
 </template>

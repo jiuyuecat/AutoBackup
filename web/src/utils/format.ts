@@ -57,13 +57,6 @@ export function typeLabel(type: string | null | undefined): string {
   return type ? String(type) : '—'
 }
 
-export function typeDescription(type: string | null | undefined): string {
-  if (type === 'incremental') {
-    return '块级去重备份：首次写入完整块，之后只写入变化的块；按版本保留。'
-  }
-  return '完整 zip 备份：每次运行生成独立压缩包，按保留份数清理旧文件。'
-}
-
 const PHASE_MAP: Record<string, string> = {
   idle: '空闲',
   queued: '排队',

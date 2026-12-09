@@ -54,6 +54,7 @@ function onKeydown(event: KeyboardEvent): void {
         :placeholder="placeholder"
         @keydown="onKeydown"
       />
+      <slot name="actions" />
       <button
         type="button"
         class="btn btn-ghost"

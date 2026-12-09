@@ -403,8 +403,15 @@ code,
   flex-shrink: 0;
 }
 
-.header-new {
-  flex-shrink: 0;
+.header-connection-error {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 420px;
+  overflow: hidden;
+  color: var(--err);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .badge {
@@ -2092,15 +2099,11 @@ select.text-input {
     display: none;
   }
 
-  .header-running {
+  .header-connection-error {
     display: none;
   }
 
-  .header-new {
-    padding: 6px 8px;
-  }
-
-  .header-new-label {
+  .header-running {
     display: none;
   }
 

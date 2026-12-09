@@ -98,14 +98,14 @@ function applyExcludeDir(path: string): void {
 <template>
   <div class="step-body">
     <div class="field" :class="{ invalid: errors.source_path }">
-      <label class="field-label" for="field-source_path">源目录</label>
+      <label class="field-label" for="field-source_path">需要备份的目录</label>
       <div class="path-input">
         <input
           id="field-source_path"
           v-model="form.source_path"
           type="text"
           class="text-input"
-          placeholder="例如：L:\mc\dfk 或 /srv/data"
+          placeholder="例如：D:\data 或 /srv/data"
           :aria-invalid="Boolean(errors.source_path)"
         />
         <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
@@ -136,7 +136,7 @@ function applyExcludeDir(path: string): void {
         :model-value="form.include"
         input-id="field-filter-include"
         label="包含规则（include）"
-        placeholder="例如 (?i)\.minecraft$"
+        placeholder="例如 (?i)\.data$"
         :errors="includeErrors"
         @update:model-value="setInclude"
       />
@@ -157,18 +157,18 @@ function applyExcludeDir(path: string): void {
         placeholder="例如 ^map$"
         :errors="excludeDirErrors"
         @update:model-value="setExcludeDirs"
-      />
-      <div class="filter-actions">
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm"
-          :disabled="form.source_path.trim() === ''"
-          @click="openExcludePicker"
-        >
-          从源目录选择文件夹…
-        </button>
-        <span class="hint">选择后自动生成精确的排除规则。</span>
-      </div>
+      >
+        <template #actions>
+          <button
+            type="button"
+            class="btn btn-ghost"
+            :disabled="form.source_path.trim() === ''"
+            @click="openExcludePicker"
+          >
+            从目录中选择文件夹
+          </button>
+        </template>
+      </PatternChips>
       <div v-if="excludeError" class="field-error">{{ excludeError }}</div>
     </div>
 
@@ -188,13 +188,3 @@ function applyExcludeDir(path: string): void {
     />
   </div>
 </template>
-
-<style scoped>
-.filter-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin: -2px 0 10px;
-}
-</style>
