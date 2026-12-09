@@ -33,7 +33,7 @@ const pageMeta = computed<PageMeta>(() => {
   if (path.startsWith('/restore')) return { title: '恢复文件' }
   if (path.startsWith('/logs')) return { title: '日志' }
   if (path.startsWith('/settings')) return { title: '设置' }
-  if (path.startsWith('/system')) return { title: 'System status' }
+  if (path.startsWith('/system')) return { title: '系统状态' }
   if (path.startsWith('/about')) return { title: '关于' }
   return { title: 'AutoBackup' }
 })

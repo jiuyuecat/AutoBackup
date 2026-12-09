@@ -58,12 +58,12 @@ onMounted(() => {
       id="notification-panel"
       class="notification-panel"
       role="dialog"
-      aria-label="Notifications"
+      aria-label="通知"
     >
       <header class="notification-head">
         <div class="notification-title">
           <AppIcon name="bell" :size="15" />
-          <span>Notifications</span>
+          <span>通知</span>
         </div>
         <div class="notification-head-right">
           <span class="notification-count count-error">错误 {{ errorCount }}</span>
@@ -94,8 +94,8 @@ onMounted(() => {
       <RouterLink
         to="/system"
         class="notification-button"
-        title="System status"
-        aria-label="System status"
+        title="系统状态"
+        aria-label="系统状态"
       >
         <AppIcon name="pulse" :size="18" />
       </RouterLink>
@@ -104,8 +104,8 @@ onMounted(() => {
         type="button"
         class="notification-button notification-bell"
         :class="{ active: open }"
-        title="Notifications"
-        aria-label="Notifications"
+        title="通知"
+        aria-label="通知"
         :aria-expanded="open"
         aria-controls="notification-panel"
         @click="toggle"

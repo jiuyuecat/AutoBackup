@@ -48,7 +48,7 @@ const navItems: NavItem[] = [
   {
     key: 'system',
     to: '/system',
-    label: 'System status',
+    label: '系统状态',
     icon: 'pulse',
     match: (path) => path.startsWith('/system'),
   },
