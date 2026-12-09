@@ -55,8 +55,11 @@ function isDone(index: number): boolean {
 
 <style scoped>
 .step-track-wrap {
-  min-height: 80px;
-  padding: 16px 24px;
+  display: flex;
+  align-items: center;
+  min-height: 64px;
+  margin: -24px -24px 0;
+  padding: 0 24px;
   border: 0;
   border-bottom: 1px solid var(--border-soft);
   border-radius: 0;
@@ -66,6 +69,7 @@ function isDone(index: number): boolean {
 .step-track {
   display: flex;
   align-items: flex-start;
+  width: 100%;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -171,8 +175,11 @@ function isDone(index: number): boolean {
 
 @media (max-width: 900px) {
   .step-track-wrap {
-    padding-left: 8px;
-    padding-right: 8px;
+    margin-top: -14px;
+    margin-left: -14px;
+    margin-right: -14px;
+    padding-left: 14px;
+    padding-right: 14px;
   }
 
   .step-label {

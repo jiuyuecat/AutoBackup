@@ -68,12 +68,6 @@ function onInput(event: Event): void {
         <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
       </div>
       <div v-if="error" class="field-error">{{ error }}</div>
-      <div v-else class="hint">
-        必须是绝对路径：Windows 盘符（如 D:\restore）或 / 开头（如 /srv/restore）。
-        <template v-if="sourcePath">
-          “使用原路径”会把恢复目标设为任务源目录 {{ sourcePath }}，请确认冲突策略。
-        </template>
-      </div>
     </div>
 
     <div v-if="exportHref" class="target-export">
@@ -110,7 +104,6 @@ function onInput(event: Event): void {
           <span class="radio-desc">{{ option.desc }}</span>
         </label>
       </div>
-      <div class="hint">策略只作用于恢复目标目录内已存在的文件。</div>
     </div>
 
     <FsPicker
