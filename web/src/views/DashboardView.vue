@@ -258,21 +258,29 @@ async function confirmDelete(): Promise<void> {
   appearance: none;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
   transition:
-    background 0.16s ease,
-    border-color 0.16s ease,
-    box-shadow 0.16s ease,
-    transform 0.16s ease;
+    background 0.1s linear,
+    border-color 0.1s linear,
+    box-shadow 0.1s linear;
+}
+
+.action-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px transparent;
+  pointer-events: none;
+  transition: box-shadow 0.1s linear;
 }
 
 .action-card:hover {
   border-color: var(--accent);
   background: var(--panel-2);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
-  transform: translateY(-1px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
 }
 
-.action-card:active {
-  transform: translateY(0);
+.action-card:hover::after {
+  box-shadow: inset 0 0 0 1px var(--accent-soft);
 }
 
 .action-card:focus-visible {
@@ -337,18 +345,10 @@ async function confirmDelete(): Promise<void> {
     color 0.15s ease;
 }
 
-.action-btn .app-icon {
-  transition: margin-left 0.18s ease;
-}
-
 .action-card:hover .action-btn {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent-2);
-}
-
-.action-card:hover .action-btn .app-icon {
-  margin-left: 4px;
 }
 
 .action-arrow {
@@ -455,7 +455,7 @@ async function confirmDelete(): Promise<void> {
 :global(html[data-theme="light"] .action-card:hover) {
   border-color: var(--accent);
   background: var(--panel-2);
-  box-shadow: 0 8px 22px rgba(16, 24, 40, 0.12);
+  box-shadow: 0 4px 14px rgba(16, 24, 40, 0.10);
 }
 
 :global(html[data-theme="light"] .action-btn) {

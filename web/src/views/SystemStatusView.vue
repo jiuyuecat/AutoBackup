@@ -577,6 +577,7 @@ onBeforeUnmount(() => {
 
 .sys-stats {
   display: grid;
+  order: 1;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
 }
@@ -648,9 +649,22 @@ onBeforeUnmount(() => {
 
 .sys-grid {
   display: grid;
+  order: 4;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
-  align-items: start;
+}
+
+.sys-grid > section {
+  display: flex;
+  flex-direction: column;
+}
+
+.sys-grid > section:first-child {
+  order: 2;
+}
+
+.sys-grid > section:last-child {
+  order: 1;
 }
 
 .sys-active-list {
@@ -811,6 +825,7 @@ onBeforeUnmount(() => {
 
 .sys-hw-grid {
   display: grid;
+  order: 2;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
 }
@@ -888,6 +903,10 @@ onBeforeUnmount(() => {
 
 .dot-warn {
   background: var(--warn);
+}
+
+.sys-server-card {
+  order: 3;
 }
 
 .sys-server-groups {
