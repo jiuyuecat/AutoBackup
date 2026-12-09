@@ -56,7 +56,6 @@ function isError(index: number): boolean {
         >
           <span class="step-circle">
             <AppIcon v-if="isDone(index)" name="check" :size="13" :stroke-width="2.2" />
-            <AppIcon v-else-if="isError(index)" name="x-circle" :size="14" :stroke-width="2.2" />
             <span v-else>{{ index + 1 }}</span>
           </span>
           <span class="step-label">{{ item.label }}</span>
@@ -70,7 +69,7 @@ function isError(index: number): boolean {
 .step-track-wrap {
   display: flex;
   align-items: center;
-  min-height: 64px;
+  min-height: 80px;
   margin: -24px -24px 0;
   padding: 0 24px;
   border: 0;
@@ -176,8 +175,8 @@ function isError(index: number): boolean {
 
 .step-track li.active.error .step-circle {
   border-color: var(--err);
-  background: var(--err);
-  color: #ffffff;
+  background: rgba(226, 106, 106, 0.12);
+  color: var(--err);
   box-shadow: 0 0 0 4px rgba(226, 106, 106, 0.14);
 }
 
@@ -197,10 +196,6 @@ function isError(index: number): boolean {
 
 .step-track li.done .step-label {
   color: #b9c9b9;
-}
-
-.step-track li.error .step-label {
-  color: var(--err);
 }
 
 @media (max-width: 900px) {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AppIcon from '../AppIcon.vue'
 import type { FieldErrors, TaskForm } from './form'
 
 defineProps<{
@@ -45,14 +46,20 @@ defineProps<{
 
     <div class="field">
       <span class="field-label field-label-strong">备份类型</span>
-      <div class="radio-cards radio-cards-task-type">
+      <div class="radio-cards radio-cards-task-type" role="radiogroup" aria-label="备份类型">
         <label class="radio-card" :class="{ active: form.type === 'full' }">
           <input v-model="form.type" type="radio" value="full" name="task-type" />
           <span class="radio-title">全量备份</span>
+          <span class="radio-info" title="每次运行都完整打包源目录">
+            <AppIcon name="info" :size="15" />
+          </span>
         </label>
         <label class="radio-card" :class="{ active: form.type === 'incremental' }">
           <input v-model="form.type" type="radio" value="incremental" name="task-type" />
           <span class="radio-title">增量备份</span>
+          <span class="radio-info" title="首次全量，之后只备份变化的块">
+            <AppIcon name="info" :size="15" />
+          </span>
         </label>
       </div>
       <div v-if="errors.type" class="field-error">{{ errors.type }}</div>

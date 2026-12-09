@@ -349,3 +349,62 @@ export function validateForm(form: TaskForm): ValidationResult {
 
   return { errors, firstStep }
 }
+
+function isBlankValue(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length === 0
+  if (value === null || value === undefined) return true
+  return String(value).trim() === ''
+}
+
+function isBlankField(form: TaskForm, field: string): boolean {
+  switch (field) {
+    case 'name':
+      return form.name.trim() === ''
+    case 'id':
+      return form.id.trim() === ''
+    case 'target_path':
+      return form.target_path.trim() === ''
+    case 'source_path':
+      return form.source_path.trim() === ''
+    case 'compression_level':
+      return isBlankValue(form.compression_level)
+    case 'blocksize':
+      return isBlankValue(form.blocksize_mb)
+    case 'dblock_size':
+      return isBlankValue(form.dblock_mb)
+    case 'depth':
+      return isBlankValue(form.depth)
+    case 'schedule':
+      return form.schedule_mode === 'fixed'
+        ? form.schedule_time.trim() === ''
+        : isBlankValue(form.interval_value)
+    case 'schedule_days':
+      return form.days.length === 0
+    case 'keep_count':
+      return isBlankValue(form.keep_count)
+    case 'keep_versions':
+      return isBlankValue(form.keep_versions)
+    case 'keep_time':
+      return form.keep_time.trim() === ''
+    default:
+      return false
+  }
+}
+
+/**
+ * 实时校验：过滤掉“空字段”的必填错误，只保留用户已经填入但格式不合法的
+ * 问题。这样空表不会提前飘红，输入中文任务 ID 等错误会立即标红。
+ */
+export function validateLiveForm(form: TaskForm): ValidationResult {
+  const result = validateForm(form)
+  const errors: FieldErrors = {}
+  for (const [field, message] of Object.entries(result.errors)) {
+    if (!isBlankField(form, field)) errors[field] = message
+  }
+  const fields = Object.keys(errors)
+  const firstStep =
+    fields.length === 0
+      ? 0
+      : fields.reduce((min, field) => Math.min(min, stepForField(field)), 4)
+  return { errors, firstStep }
+}

@@ -714,6 +714,14 @@ html[data-theme="light"] .step-track li.done .step-circle {
   color: var(--ok);
 }
 
+html[data-theme="light"] .step-track li.error .step-circle,
+html[data-theme="light"] .step-track li.active.error .step-circle {
+  border-color: var(--err);
+  background: rgba(198, 40, 40, 0.08);
+  color: var(--err);
+  box-shadow: 0 0 0 4px rgba(198, 40, 40, 0.12);
+}
+
 html[data-theme="light"] .step-label {
   color: var(--muted);
 }
@@ -800,6 +808,22 @@ html[data-theme="light"] .radio-card:hover {
 html[data-theme="light"] .radio-card.active {
   border-color: var(--accent);
   background: #eff6ff;
+}
+
+html[data-theme="light"] .radio-cards-task-type {
+  border-color: var(--border);
+  background: #eef1f4;
+}
+
+html[data-theme="light"] .radio-cards-task-type .radio-card:hover {
+  border-color: transparent;
+  background: rgba(0, 0, 0, 0.04);
+}
+
+html[data-theme="light"] .radio-cards-task-type .radio-card.active {
+  border-color: #d5dae1;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12);
 }
 
 html[data-theme="light"] .radio-title {

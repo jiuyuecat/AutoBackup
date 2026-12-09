@@ -241,6 +241,10 @@ body {
   padding: 24px;
 }
 
+.app-main-fluid {
+  max-width: none;
+}
+
 .app-main-fixed {
   overflow: hidden;
   padding-bottom: 20px;

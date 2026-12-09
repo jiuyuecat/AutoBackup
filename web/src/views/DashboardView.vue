@@ -401,7 +401,6 @@ async function confirmDelete(): Promise<void> {
         <div v-else-if="rows.length === 0" class="empty-state">
           <span class="empty-icon"><AppIcon name="archive" :size="26" /></span>
           <h3>还没有备份任务</h3>
-          <p>创建第一个任务，把重要目录完整打包或按块增量备份到本地磁盘。</p>
           <button type="button" class="btn btn-primary" @click="openNew">
             <AppIcon name="plus" :size="14" />
             新建备份

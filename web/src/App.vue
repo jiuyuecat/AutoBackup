@@ -44,6 +44,11 @@ const isViewportPage = computed(
   () => route.path === '/' || route.path.startsWith('/logs'),
 )
 
+// 向导页取消内容区最大宽度，让步骤条分隔线真正贴到内容卡片两侧。
+const isWizardPage = computed(
+  () => isTaskEditor.value || route.path.startsWith('/restore'),
+)
+
 const connection = computed(() => {
   switch (store.connection) {
     case 'sse':
@@ -152,7 +157,10 @@ onBeforeUnmount(() => {
         </RouterLink>
       </header>
 
-      <main class="app-main" :class="{ 'app-main-fixed': isViewportPage }">
+      <main
+        class="app-main"
+        :class="{ 'app-main-fixed': isViewportPage, 'app-main-fluid': isWizardPage }"
+      >
         <BannerView v-if="store.banner" :banner="store.banner" @close="clearBanner" />
         <RouterView />
       </main>

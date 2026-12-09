@@ -20,6 +20,7 @@ import {
   normalizeServerField,
   stepForField,
   validateForm,
+  validateLiveForm,
 } from './wizard/form'
 import type { FieldErrors, TaskForm } from './wizard/form'
 
@@ -41,18 +42,26 @@ const isEdit = computed(() => props.mode === 'edit')
 
 const steps = [
   { key: 'general', label: '常规', desc: '名称与类型' },
-  { key: 'source', label: '源数据', desc: '目录与过滤' },
+  { key: 'source', label: '数据源', desc: '目录与过滤' },
   { key: 'destination', label: '目标', desc: '备份目录' },
   { key: 'schedule', label: '计划', desc: '触发时间' },
   { key: 'options', label: '选项', desc: '保留策略' },
 ]
 
 const visitedSteps = ref<number[]>([])
+
+// 实时校验只报告“已填写但格式不合法”的错误；空字段留给下一步/保存提示。
+const liveErrors = computed<FieldErrors>(() => validateLiveForm(form).errors)
+
+// 服务端错误与实时错误合并展示，保证改错后红框能立即消失。
+const displayErrors = computed<FieldErrors>(() => ({ ...errors.value, ...liveErrors.value }))
+
 const stepStates = computed<('idle' | 'done' | 'error')[]>(() => {
   const allErrors = validateForm(form).errors
   return steps.map((_, index) => {
+    if (Object.keys(errorsForStep(liveErrors.value, index)).length > 0) return 'error'
+    if (Object.keys(errorsForStep(allErrors, index)).length > 0) return 'idle'
     if (!visitedSteps.value.includes(index)) return 'idle'
-    if (Object.keys(errorsForStep(allErrors, index)).length > 0) return 'error'
     if (index === step.value) return 'idle'
     return 'done'
   })
@@ -230,11 +239,11 @@ onMounted(() => {
         <div v-if="errorText" class="inline-banner" role="alert">{{ errorText }}</div>
 
         <form novalidate class="wizard-form" @submit.prevent="save">
-          <StepGeneral v-if="step === 0" :form="form" :errors="errors" :is-edit="isEdit" />
-          <StepSource v-else-if="step === 1" :form="form" :errors="errors" />
-          <StepDestination v-else-if="step === 2" :form="form" :errors="errors" />
-          <StepSchedule v-else-if="step === 3" :form="form" :errors="errors" />
-          <StepOptions v-else :form="form" :errors="errors" />
+          <StepGeneral v-if="step === 0" :form="form" :errors="displayErrors" :is-edit="isEdit" />
+          <StepSource v-else-if="step === 1" :form="form" :errors="displayErrors" />
+          <StepDestination v-else-if="step === 2" :form="form" :errors="displayErrors" />
+          <StepSchedule v-else-if="step === 3" :form="form" :errors="displayErrors" />
+          <StepOptions v-else :form="form" :errors="displayErrors" />
 
           <div class="wizard-actions">
             <button type="button" class="btn btn-ghost" :disabled="saving" @click="cancel">
