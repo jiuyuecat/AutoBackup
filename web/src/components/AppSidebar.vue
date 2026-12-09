@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
+import { useTheme } from '../stores/theme'
 import AppIcon from './AppIcon.vue'
 
 const props = defineProps<{
@@ -12,27 +13,28 @@ const props = defineProps<{
 const emit = defineEmits<{ (event: 'close'): void }>()
 
 const route = useRoute()
+const { theme, toggleTheme } = useTheme()
 
 interface NavItem {
   key: string
   to: string
   label: string
-  icon: 'home' | 'plus' | 'restore' | 'logs' | 'settings' | 'info'
+  icon: 'home' | 'plus' | 'restore' | 'logs' | 'settings'
   match: (path: string) => boolean
 }
 
-const allNavItems = computed<NavItem[]>(() => [
+const navItems: NavItem[] = [
   {
     key: 'tasks',
     to: '/',
-    label: '任务',
+    label: '主页',
     icon: 'home',
     match: (path) => path === '/',
   },
   {
     key: 'new',
     to: '/tasks/new',
-    label: '新建备份',
+    label: '新增备份',
     icon: 'plus',
     match: (path) => path === '/tasks/new' || /^\/tasks\/[^/]+\/edit$/.test(path),
   },
@@ -57,20 +59,10 @@ const allNavItems = computed<NavItem[]>(() => [
     icon: 'settings',
     match: (path) => path.startsWith('/settings'),
   },
-  {
-    key: 'about',
-    to: '/about',
-    label: '关于',
-    icon: 'info',
-    match: (path) => path.startsWith('/about'),
-  },
-])
+]
 
-const primaryNav = computed(() =>
-  allNavItems.value.filter((item) => item.key === 'tasks' || item.key === 'new' || item.key === 'restore'),
-)
-const systemNav = computed(() =>
-  allNavItems.value.filter((item) => item.key === 'logs' || item.key === 'settings' || item.key === 'about'),
+const themeToggleLabel = computed(() =>
+  theme.value === 'dark' ? '切换到浅色主题' : '切换到深色主题',
 )
 
 const connectionLabel = computed(() => {
@@ -111,29 +103,23 @@ const connectionTone = computed(() => {
           <span class="sidebar-title">AutoBackup</span>
         </span>
       </RouterLink>
+      <button
+        type="button"
+        class="sidebar-theme"
+        :aria-label="themeToggleLabel"
+        :title="themeToggleLabel"
+        @click="toggleTheme"
+      >
+        <AppIcon :name="theme === 'dark' ? 'moon' : 'sun'" :size="18" />
+      </button>
       <button type="button" class="sidebar-close" aria-label="关闭导航" @click="emit('close')">
         <AppIcon name="close" :size="18" />
       </button>
     </div>
 
     <nav class="sidebar-nav" aria-label="主菜单">
-      <div class="sidebar-group-label">备份</div>
       <RouterLink
-        v-for="item in primaryNav"
-        :key="item.key"
-        :to="item.to"
-        class="nav-item"
-        :class="{ active: item.match(route.path) }"
-        :aria-current="item.match(route.path) ? 'page' : undefined"
-        @click="emit('close')"
-      >
-        <AppIcon :name="item.icon" :size="17" />
-        <span class="nav-label">{{ item.label }}</span>
-      </RouterLink>
-
-      <div class="sidebar-group-label">系统</div>
-      <RouterLink
-        v-for="item in systemNav"
+        v-for="item in navItems"
         :key="item.key"
         :to="item.to"
         class="nav-item"
@@ -147,6 +133,16 @@ const connectionTone = computed(() => {
     </nav>
 
     <div class="sidebar-foot">
+      <RouterLink
+        to="/about"
+        class="sidebar-about"
+        :aria-current="route.path.startsWith('/about') ? 'page' : undefined"
+        @click="emit('close')"
+      >
+        <AppIcon name="info" :size="16" />
+        <span class="nav-label">关于 AutoBackup</span>
+      </RouterLink>
+      <div class="sidebar-divider" role="presentation"></div>
       <div class="sidebar-connection" :class="`tone-${connectionTone}`" role="status" aria-live="polite">
         <span class="connection-dot"></span>
         <span class="connection-text">{{ connectionLabel }}</span>

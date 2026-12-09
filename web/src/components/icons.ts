@@ -31,6 +31,8 @@ export type IconName =
   | 'download'
   | 'upload'
   | 'arrow-left'
+  | 'sun'
+  | 'moon'
   | 'file'
 
 export const ICON_PATHS: Record<IconName, string[]> = {
@@ -71,5 +73,17 @@ export const ICON_PATHS: Record<IconName, string[]> = {
   download: ['M12 4v10', 'M8 10l4 4 4-4', 'M4 19h16'],
   upload: ['M12 20V10', 'M8 14l4-4 4 4', 'M4 5h16'],
   'arrow-left': ['M19 12H5', 'M11 6l-6 6 6 6'],
+  sun: [
+    'M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z',
+    'M12 2v2',
+    'M12 20v2',
+    'M4.2 4.2l1.4 1.4',
+    'M18.4 18.4l1.4 1.4',
+    'M2 12h2',
+    'M20 12h2',
+    'M4.2 19.8l1.4-1.4',
+    'M18.4 5.6l1.4-1.4',
+  ],
+  moon: ['M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z'],
   file: ['M6 3h9l3 3v15H6z', 'M9 9h3', 'M9 13h6', 'M9 17h4'],
 }
