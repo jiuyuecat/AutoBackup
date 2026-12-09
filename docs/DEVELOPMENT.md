@@ -721,6 +721,10 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | POST | `/api/config/import` | 从 YAML 导入任务（手动触发） |
 | GET/POST | `/api/fs/list` | 目录浏览（Windows 盘符 / Linux 根目录，由 `fsutil` 提供） |
 
+`/api/system` 的采样由服务端从进程启动起独立执行，每秒一次，内存中保留最近 5 分钟（约 300 个点）。
+响应中的 `history` 数组按时间正序返回这些点（`time` 为毫秒时间戳，含 CPU/进程 CPU/进程内存/Go 堆/网络收发/源读取），
+浏览器切到后台、刷新页面或重新打开时都能直接回填曲线，不依赖前端定时器是否被节流。
+
 `/api/state` 载荷：
 
 ```json

@@ -946,6 +946,21 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     const now = Date.now()
     const seconds = now / 1000
     const clamp = (value: number) => Math.max(0, Math.min(1, value))
+    // 与真实服务端一致：返回最近 5 分钟、每秒一个点的历史，刷新页面也能立刻出图。
+    const history = Array.from({ length: 300 }, (_, index) => {
+      const time = now - (299 - index) * 1000
+      const stamp = time / 1000
+      return {
+        time,
+        cpu_usage: clamp(0.23 + 0.13 * Math.sin(stamp / 9)),
+        process_cpu_usage: clamp(0.045 + 0.03 * Math.sin(stamp / 5)),
+        process_memory: Math.round((92 + 12 * Math.sin(stamp / 11)) * 1024 ** 2),
+        heap_alloc: Math.round((18 + 1.4 * Math.sin(stamp / 13)) * 1024 ** 2),
+        network_rx_speed: Math.round((2.4 + 1.2 * Math.sin(stamp / 4)) * 1024 ** 2),
+        network_tx_speed: Math.round((0.6 + 0.4 * Math.sin(stamp / 6)) * 1024 ** 2),
+        read_speed: Math.round(Math.max(0, Math.sin(stamp / 17)) * 6 * 1024 ** 2),
+      }
+    })
     sendJSON(res, 200, {
       ok: true,
       version: '0.1.0-dev-mock',
@@ -974,6 +989,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       active_tasks: snapshot.active.length,
       warnings: snapshot.warning_count,
       errors: snapshot.error_count,
+      history,
     })
     return
   }

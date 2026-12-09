@@ -158,7 +158,7 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	handler := web.New(web.Options{
+	webServer := web.New(web.Options{
 		Bus:       bus,
 		Version:   version.Version,
 		Store:     store,
@@ -167,8 +167,9 @@ func Run(ctx context.Context, opts Options) error {
 		DataDir:   dataDir,
 		Listen:    addr,
 		StartedAt: startedAt,
-	}).Handler()
-	runErr := serveHTTP(runCtx, logger, handler, addr)
+	})
+	webServer.StartSystemSampling(runCtx)
+	runErr := serveHTTP(runCtx, logger, webServer.Handler(), addr)
 
 	// 先取消内部上下文，确保恢复/调度/同步协程都退出后再返回，
 	// 避免日志关闭后仍有协程写入。

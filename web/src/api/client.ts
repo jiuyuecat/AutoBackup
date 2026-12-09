@@ -18,6 +18,7 @@ import type {
   SettingsMap,
   SettingsUpdateResult,
   StateSnapshot,
+  SystemHistoryPoint,
   SystemStatus,
   TaskDTO,
   TaskPayload,
@@ -454,6 +455,29 @@ export async function fetchVersion(): Promise<string> {
   return data.version ?? ''
 }
 
+function normalizeSystemHistory(raw: unknown): SystemHistoryPoint[] {
+  if (!Array.isArray(raw)) return []
+  const points: SystemHistoryPoint[] = []
+  for (const item of raw) {
+    const record = asRecord(item)
+    const time = Number(record.time)
+    if (!Number.isFinite(time) || time <= 0) continue
+    points.push({
+      time,
+      cpu_usage: numberField(record, 'cpu_usage'),
+      process_cpu_usage: numberField(record, 'process_cpu_usage'),
+      process_memory: numberField(record, 'process_memory'),
+      heap_alloc: numberField(record, 'heap_alloc'),
+      network_rx_speed: numberField(record, 'network_rx_speed'),
+      network_tx_speed: numberField(record, 'network_tx_speed'),
+      read_speed: numberField(record, 'read_speed'),
+    })
+  }
+  // 服务端已按时间正序返回；这里再排一次，避免旧版本代理或缓存打乱顺序。
+  points.sort((a, b) => a.time - b.time)
+  return points
+}
+
 /** GET /api/system 的运行状态；缺失字段按空值/零处理，避免页面崩溃。 */
 export function normalizeSystemStatus(raw: unknown): SystemStatus {
   const record = asRecord(raw)
@@ -485,6 +509,7 @@ export function normalizeSystemStatus(raw: unknown): SystemStatus {
     active_tasks: numberField(record, 'active_tasks'),
     warnings: numberField(record, 'warnings'),
     errors: numberField(record, 'errors'),
+    history: normalizeSystemHistory(record.history),
   }
 }
 

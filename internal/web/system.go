@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"net/http"
 	"runtime"
 	"time"
@@ -8,48 +9,94 @@ import (
 	"autobackup/internal/fsutil"
 )
 
-// systemBody 是 /api/system 的响应结构，供前端系统状态页展示只读运行信息。
-type systemBody struct {
-	OK                     bool    `json:"ok"`
-	Version                string  `json:"version"`
-	StartedAt              string  `json:"started_at"`
-	SampledAt              string  `json:"sampled_at"`
-	UptimeSeconds          int64   `json:"uptime_seconds"`
-	DataDir                string  `json:"data_dir"`
-	Listen                 string  `json:"listen"`
-	GoVersion              string  `json:"go_version"`
-	OS                     string  `json:"os"`
-	Arch                   string  `json:"arch"`
-	NumCPU                 int     `json:"num_cpu"`
-	Goroutines             int     `json:"goroutines"`
-	HeapAlloc              uint64  `json:"heap_alloc"`
-	HeapSys                uint64  `json:"heap_sys"`
-	Sys                    uint64  `json:"sys"`
-	CPUUsage               float64 `json:"cpu_usage"`
-	ProcessCPUUsage        float64 `json:"process_cpu_usage"`
-	NetworkRxSpeed         float64 `json:"network_rx_speed"`
-	NetworkTxSpeed         float64 `json:"network_tx_speed"`
-	MachineMemoryTotal     uint64  `json:"memory_total"`
-	MachineMemoryAvailable uint64  `json:"memory_available"`
-	ProcessMemory          uint64  `json:"process_memory"`
-	SampleIntervalMS       int     `json:"sample_interval_ms"`
-	TasksTotal             int     `json:"tasks_total"`
-	ActiveTasks            int     `json:"active_tasks"`
-	Warnings               int     `json:"warnings"`
-	Errors                 int     `json:"errors"`
+const (
+	systemSampleInterval = time.Second
+	systemHistoryWindow  = 5 * time.Minute
+)
+
+// systemHistoryPoint 是系统状态历史中的一个采样点，字段名与前端图表对应。
+type systemHistoryPoint struct {
+	Time            int64   `json:"time"`
+	CPUUsage        float64 `json:"cpu_usage"`
+	ProcessCPUUsage float64 `json:"process_cpu_usage"`
+	ProcessMemory   uint64  `json:"process_memory"`
+	HeapAlloc       uint64  `json:"heap_alloc"`
+	NetworkRxSpeed  float64 `json:"network_rx_speed"`
+	NetworkTxSpeed  float64 `json:"network_tx_speed"`
+	ReadSpeed       float64 `json:"read_speed"`
 }
 
-const systemSampleInterval = time.Second
+// systemBody 是 /api/system 的响应结构，供前端系统状态页展示只读运行信息。
+type systemBody struct {
+	OK                     bool                 `json:"ok"`
+	Version                string               `json:"version"`
+	StartedAt              string               `json:"started_at"`
+	SampledAt              string               `json:"sampled_at"`
+	UptimeSeconds          int64                `json:"uptime_seconds"`
+	DataDir                string               `json:"data_dir"`
+	Listen                 string               `json:"listen"`
+	GoVersion              string               `json:"go_version"`
+	OS                     string               `json:"os"`
+	Arch                   string               `json:"arch"`
+	NumCPU                 int                  `json:"num_cpu"`
+	Goroutines             int                  `json:"goroutines"`
+	HeapAlloc              uint64               `json:"heap_alloc"`
+	HeapSys                uint64               `json:"heap_sys"`
+	Sys                    uint64               `json:"sys"`
+	CPUUsage               float64              `json:"cpu_usage"`
+	ProcessCPUUsage        float64              `json:"process_cpu_usage"`
+	NetworkRxSpeed         float64              `json:"network_rx_speed"`
+	NetworkTxSpeed         float64              `json:"network_tx_speed"`
+	MachineMemoryTotal     uint64               `json:"memory_total"`
+	MachineMemoryAvailable uint64               `json:"memory_available"`
+	ProcessMemory          uint64               `json:"process_memory"`
+	SampleIntervalMS       int                  `json:"sample_interval_ms"`
+	TasksTotal             int                  `json:"tasks_total"`
+	ActiveTasks            int                  `json:"active_tasks"`
+	Warnings               int                  `json:"warnings"`
+	Errors                 int                  `json:"errors"`
+	History                []systemHistoryPoint `json:"history"`
+}
+
+// StartSystemSampling 启动后台采样循环。它只启动一次，并在进程退出时随 ctx 结束。
+// 采样独立于 WebUI 请求，浏览器切到后台或关闭页面时仍会持续填充最近 5 分钟历史。
+func (s *Server) StartSystemSampling(ctx context.Context) {
+	s.systemStartOnce.Do(func() {
+		s.collectSystem(time.Now())
+		go func() {
+			ticker := time.NewTicker(systemSampleInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case now := <-ticker.C:
+					s.collectSystem(now)
+				}
+			}
+		}()
+	})
+}
 
 // handleSystem 输出进程、机器资源与运行时概况。数据全部来自只读查询，
-// 不触发任何作业；CPU 使用率由前后两次累计 tick 差值计算。
+// 不触发任何作业；历史点由后台采样循环维护。
 func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, r, "GET, HEAD")
 		return
 	}
 
-	now := time.Now()
+	body, history, latestAt, ok := s.currentSystem()
+	if !ok || time.Since(latestAt) > 2*systemSampleInterval {
+		body = s.collectSystem(time.Now())
+		_, history, _, _ = s.currentSystem()
+	}
+	body.History = history
+	writeJSON(w, r, http.StatusOK, body)
+}
+
+// collectSystem 采集一次完整指标并写入最新值与 5 分钟历史。
+func (s *Server) collectSystem(now time.Time) systemBody {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	snap := s.bus.Snapshot()
@@ -59,6 +106,10 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 	processMemory := counters.ProcessMemory
 	if processMemory == 0 {
 		processMemory = mem.Sys
+	}
+	var readSpeed float64
+	for _, active := range snap.Active {
+		readSpeed += active.ReadSpeed
 	}
 
 	// 零值表示启动时间未知：started_at 仍输出合法的零时刻，uptime 归零，
@@ -71,7 +122,7 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, r, http.StatusOK, systemBody{
+	body := systemBody{
 		OK:                     true,
 		Version:                s.version,
 		StartedAt:              s.startedAt.UTC().Format(time.RFC3339),
@@ -99,7 +150,42 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		ActiveTasks:            len(snap.Active),
 		Warnings:               snap.WarningCount,
 		Errors:                 snap.ErrorCount,
-	})
+	}
+	point := systemHistoryPoint{
+		Time:            now.UnixMilli(),
+		CPUUsage:        sample.cpuUsage,
+		ProcessCPUUsage: sample.processCPUUsage,
+		ProcessMemory:   processMemory,
+		HeapAlloc:       mem.HeapAlloc,
+		NetworkRxSpeed:  sample.networkRxSpeed,
+		NetworkTxSpeed:  sample.networkTxSpeed,
+		ReadSpeed:       readSpeed,
+	}
+
+	s.systemMu.Lock()
+	s.systemLatest = &body
+	s.systemLatestAt = now
+	cutoff := now.Add(-systemHistoryWindow).UnixMilli()
+	kept := s.systemHistory[:0]
+	for _, item := range s.systemHistory {
+		if item.Time >= cutoff {
+			kept = append(kept, item)
+		}
+	}
+	s.systemHistory = append(kept, point)
+	s.systemMu.Unlock()
+
+	return body
+}
+
+func (s *Server) currentSystem() (systemBody, []systemHistoryPoint, time.Time, bool) {
+	s.systemMu.Lock()
+	defer s.systemMu.Unlock()
+	if s.systemLatest == nil {
+		return systemBody{}, nil, time.Time{}, false
+	}
+	history := append([]systemHistoryPoint(nil), s.systemHistory...)
+	return *s.systemLatest, history, s.systemLatestAt, true
 }
 
 // systemSample 是一次采样计算出的瞬时指标：CPU 使用率为 0..1，

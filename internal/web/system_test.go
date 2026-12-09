@@ -122,6 +122,18 @@ func TestSystemStatus(t *testing.T) {
 	if _, err := time.Parse(time.RFC3339, body.SampledAt); err != nil {
 		t.Errorf("sampled_at = %q 不是 RFC3339: %v", body.SampledAt, err)
 	}
+	if len(body.History) != 1 {
+		t.Fatalf("history 长度 = %d，首次请求期望 1", len(body.History))
+	}
+	if body.History[0].Time <= 0 {
+		t.Errorf("history[0].time = %d，期望毫秒时间戳", body.History[0].Time)
+	}
+	if body.History[0].CPUUsage < 0 || body.History[0].CPUUsage > 1 {
+		t.Errorf("history[0].cpu_usage = %f，期望 0..1", body.History[0].CPUUsage)
+	}
+	if body.History[0].ProcessMemory == 0 {
+		t.Error("history[0].process_memory 应大于 0")
+	}
 
 	// 契约要求 snake_case 字段名与数字类型直接输出，避免前端解析差异。
 	raw := rec.Body.String()
@@ -139,10 +151,35 @@ func TestSystemStatus(t *testing.T) {
 		`"sample_interval_ms":`,
 		`"tasks_total":`,
 		`"active_tasks":`,
+		`"history":`,
 	} {
 		if !strings.Contains(raw, want) {
 			t.Errorf("响应缺少字段 %s", want)
 		}
+	}
+}
+
+func TestSystemHistoryRetention(t *testing.T) {
+	s := New(Options{})
+
+	t0 := time.Now()
+	s.collectSystem(t0)
+	first, _, _, ok := s.currentSystem()
+	if !ok || len(first.History) != 0 {
+		t.Fatalf("collectSystem 返回的 body 不应内嵌历史，ok=%v len=%d", ok, len(first.History))
+	}
+
+	// 6 分钟后的新采样应把 5 分钟窗口之外的旧点裁掉。
+	s.collectSystem(t0.Add(6 * time.Minute))
+	_, history, _, ok := s.currentSystem()
+	if !ok {
+		t.Fatal("currentSystem 应返回已采样的数据")
+	}
+	if len(history) != 1 {
+		t.Fatalf("history 长度 = %d，期望裁剪后仅剩 1", len(history))
+	}
+	if history[0].Time != t0.Add(6*time.Minute).UnixMilli() {
+		t.Errorf("history[0].time = %d，期望最新采样时间", history[0].Time)
 	}
 }
 

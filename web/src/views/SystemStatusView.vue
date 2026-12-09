@@ -4,7 +4,7 @@ import AppIcon from '../components/AppIcon.vue'
 import StatusChart from '../components/StatusChart.vue'
 import type { IconName } from '../components/icons'
 import { fetchSystemStatus } from '../api/client'
-import type { ActiveProgress, SystemStatus } from '../api/types'
+import type { ActiveProgress, SystemHistoryPoint, SystemStatus } from '../api/types'
 import { useAppStore } from '../stores/app'
 import {
   formatBytes,
@@ -281,6 +281,19 @@ function formatStartedAt(value: string): string {
   return date.toLocaleString('zh-CN', { hour12: false })
 }
 
+function historyPointOf(point: SystemHistoryPoint): HistorySample {
+  return {
+    time: point.time,
+    machineCpu: clamp01(point.cpu_usage),
+    processCpu: clamp01(point.process_cpu_usage),
+    processMemory: point.process_memory > 0 ? point.process_memory : null,
+    heapAlloc: point.heap_alloc > 0 ? point.heap_alloc : null,
+    readSpeed: Number.isFinite(point.read_speed) ? point.read_speed : null,
+    networkRx: Number.isFinite(point.network_rx_speed) ? point.network_rx_speed : null,
+    networkTx: Number.isFinite(point.network_tx_speed) ? point.network_tx_speed : null,
+  }
+}
+
 async function loadStatus(): Promise<void> {
   if (inFlight) return
   inFlight = true
@@ -288,6 +301,13 @@ async function loadStatus(): Promise<void> {
     const data = await fetchSystemStatus()
     if (disposed) return
     status.value = data
+    // 服务端每秒采样并保留最近 5 分钟：切到后台、刷新页面或重新打开网页后，
+    // 直接用完整历史回填图表，不再依赖浏览器定时器是否被节流。
+    if (data.history.length > 0) {
+      history.value = data.history.map(historyPointOf)
+      return
+    }
+    // 兼容未提供 history 的旧服务端：退回浏览器本地累积。
     const now = Date.now()
     const sample: HistorySample = {
       time: now,

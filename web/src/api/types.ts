@@ -138,6 +138,19 @@ export interface BatchResult {
 
 // ---- 系统状态（GET /api/system） ----
 
+/** GET /api/system 的历史采样点，服务端保留最近 5 分钟。 */
+export interface SystemHistoryPoint {
+  /** 毫秒时间戳，与前端图表坐标一致。 */
+  time: number
+  cpu_usage: number
+  process_cpu_usage: number
+  process_memory: number
+  heap_alloc: number
+  network_rx_speed: number
+  network_tx_speed: number
+  read_speed: number
+}
+
 /** GET /api/system 的运行状态快照；字段均为 snake_case。 */
 export interface SystemStatus {
   ok: boolean
@@ -167,6 +180,8 @@ export interface SystemStatus {
   active_tasks: number
   warnings: number
   errors: number
+  /** 最近 5 分钟的采样历史，按时间正序；页面刷新或后台恢复后直接回填图表。 */
+  history: SystemHistoryPoint[]
 }
 
 /** 任务表一行：完整配置与运行视图合并后的展示数据。 */

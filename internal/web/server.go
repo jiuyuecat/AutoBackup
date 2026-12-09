@@ -66,6 +66,12 @@ type Server struct {
 	lastProcessCPUUsage float64
 	lastNetworkRxSpeed  float64
 	lastNetworkTxSpeed  float64
+
+	systemMu        sync.Mutex
+	systemLatest    *systemBody
+	systemLatestAt  time.Time
+	systemHistory   []systemHistoryPoint
+	systemStartOnce sync.Once
 }
 
 // New 构造 Server；不会启动监听。
