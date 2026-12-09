@@ -93,7 +93,7 @@ defineExpose({ captureScroll, restoreScroll, togglePause, isPaused })
 
 <template>
   <div class="log-panel" :class="{ 'log-panel-fill': fill }">
-    <div v-if="showPause || $slots.filters" class="log-toolbar">
+    <div v-if="showPause || $slots.filters || $slots.actions" class="log-toolbar">
       <div class="log-toolbar-left">
         <slot name="filters"></slot>
       </div>
@@ -107,6 +107,7 @@ defineExpose({ captureScroll, restoreScroll, togglePause, isPaused })
       >
         {{ paused ? '继续滚动' : '暂停滚动' }}
       </button>
+      <slot name="actions"></slot>
     </div>
     <div
       ref="bodyRef"

@@ -4,10 +4,9 @@ import { useRoute } from 'vue-router'
 import { useTheme } from '../stores/theme'
 import AppIcon from './AppIcon.vue'
 
-const props = defineProps<{
+defineProps<{
   open: boolean
   version: string
-  connection: 'connecting' | 'sse' | 'poll' | 'offline'
 }>()
 
 const emit = defineEmits<{ (event: 'close'): void }>()
@@ -71,32 +70,6 @@ const navItems: NavItem[] = [
 const themeToggleLabel = computed(() =>
   theme.value === 'dark' ? '切换到浅色主题' : '切换到深色主题',
 )
-
-const connectionLabel = computed(() => {
-  switch (props.connection) {
-    case 'sse':
-      return '实时连接已建立'
-    case 'poll':
-      return '轮询模式'
-    case 'offline':
-      return '连接中断，正在重试'
-    default:
-      return '正在连接服务…'
-  }
-})
-
-const connectionTone = computed(() => {
-  switch (props.connection) {
-    case 'sse':
-      return 'ok'
-    case 'poll':
-      return 'warn'
-    case 'offline':
-      return 'err'
-    default:
-      return 'idle'
-  }
-})
 </script>
 
 <template>
@@ -140,20 +113,6 @@ const connectionTone = computed(() => {
     </nav>
 
     <div class="sidebar-foot">
-      <RouterLink
-        to="/about"
-        class="sidebar-about"
-        :aria-current="route.path.startsWith('/about') ? 'page' : undefined"
-        @click="emit('close')"
-      >
-        <AppIcon name="info" :size="16" />
-        <span class="nav-label">关于 AutoBackup</span>
-      </RouterLink>
-      <div class="sidebar-divider" role="presentation"></div>
-      <div class="sidebar-connection" :class="`tone-${connectionTone}`" role="status" aria-live="polite">
-        <span class="connection-dot"></span>
-        <span class="connection-text">{{ connectionLabel }}</span>
-      </div>
       <div class="sidebar-build">
         <span class="build-label">版本</span>
         <span class="build-value">{{ version || '读取中…' }}</span>

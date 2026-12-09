@@ -38,17 +38,8 @@ const pageMeta = computed<PageMeta>(() => {
   return { title: 'AutoBackup' }
 })
 
-const isTaskEditor = computed(
-  () => route.path === '/tasks/new' || /^\/tasks\/[^/]+\/edit$/.test(route.path),
-)
-
 const isViewportPage = computed(
   () => route.path === '/' || route.path.startsWith('/logs'),
-)
-
-// 向导页取消内容区最大宽度，让步骤条分隔线真正贴到内容卡片两侧。
-const isWizardPage = computed(
-  () => isTaskEditor.value || route.path.startsWith('/restore'),
 )
 
 const connection = computed(() => {
@@ -99,12 +90,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell" :class="{ 'sidebar-open': menuOpen }">
-    <AppSidebar
-      :open="menuOpen"
-      :version="store.version"
-      :connection="store.connection"
-      @close="closeMenu"
-    />
+    <AppSidebar :open="menuOpen" :version="store.version" @close="closeMenu" />
 
     <div v-if="menuOpen" class="sidebar-overlay" @click="closeMenu"></div>
 
@@ -149,10 +135,7 @@ onBeforeUnmount(() => {
         </span>
       </header>
 
-      <main
-        class="app-main"
-        :class="{ 'app-main-fixed': isViewportPage, 'app-main-fluid': isWizardPage }"
-      >
+      <main class="app-main" :class="{ 'app-main-fixed': isViewportPage }">
         <BannerView v-if="store.banner" :banner="store.banner" @close="clearBanner" />
         <RouterView />
       </main>

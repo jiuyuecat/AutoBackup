@@ -313,10 +313,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="system-page">
-    <section class="page-head">
-      <div>
-        <h1 class="page-title">系统概览</h1>
-      </div>
+    <section class="sys-head">
       <div class="sys-head-right">
         <div class="sys-window-switch" role="group" aria-label="统计时间范围">
           <button
@@ -525,6 +522,11 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 14px;
   width: 100%;
+}
+
+.sys-head {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .sys-head-right {

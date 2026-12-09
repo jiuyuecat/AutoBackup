@@ -179,30 +179,6 @@ onBeforeUnmount(() => {
 <template>
   <div class="logs-page">
     <section class="card logs-card" aria-label="日志">
-      <div class="logs-toolbar">
-        <div class="toolbar logs-actions">
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost"
-            :disabled="loadingHistory"
-            @click="reloadHistory()"
-          >
-            <AppIcon name="refresh" :size="12" :class="{ 'icon-busy': loadingHistory }" />
-            {{ loadingHistory ? '加载中…' : '刷新历史' }}
-          </button>
-          <button
-            v-if="hasMore"
-            type="button"
-            class="btn btn-sm btn-primary"
-            :disabled="loadingHistory || loadingMore"
-            @click="loadMore()"
-          >
-            <AppIcon name="download" :size="12" />
-            {{ loadingMore ? '加载中…' : '加载更多' }}
-          </button>
-        </div>
-      </div>
-
       <div class="logs-filterbar">
         <label class="logs-filter">
           <span class="logs-filter-label">任务</span>
@@ -232,7 +208,29 @@ onBeforeUnmount(() => {
         :limit="0"
         fill
         :empty-text="emptyText"
-      />
+      >
+        <template #actions>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            :disabled="loadingHistory"
+            @click="reloadHistory()"
+          >
+            <AppIcon name="refresh" :size="12" :class="{ 'icon-busy': loadingHistory }" />
+            {{ loadingHistory ? '加载中…' : '刷新历史' }}
+          </button>
+          <button
+            v-if="hasMore"
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="loadingHistory || loadingMore"
+            @click="loadMore()"
+          >
+            <AppIcon name="download" :size="12" />
+            {{ loadingMore ? '加载中…' : '加载更多' }}
+          </button>
+        </template>
+      </LogPanel>
     </section>
   </div>
 </template>
@@ -242,21 +240,6 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-height: 0;
-}
-
-.logs-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 9px 14px;
-  margin-bottom: 10px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--border-soft);
-}
-
-.logs-actions {
-  flex-shrink: 0;
 }
 
 .icon-busy {

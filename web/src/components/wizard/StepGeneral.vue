@@ -38,7 +38,7 @@ defineProps<{
         class="text-input"
         :disabled="isEdit"
         maxlength="64"
-        placeholder="例如：dfk"
+        placeholder="例如：任务1"
         :aria-invalid="Boolean(errors.id)"
       />
       <div v-if="errors.id" class="field-error">{{ errors.id }}</div>

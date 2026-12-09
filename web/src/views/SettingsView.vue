@@ -234,9 +234,6 @@ onMounted(() => {
 <template>
   <div class="settings-page">
     <div class="settings-head">
-      <p class="settings-intro">
-        全局设置保存在 SQLite；YAML 仅用于手动导入/导出任务，不会作为运行时配置读取。
-      </p>
       <div class="settings-head-actions">
         <button type="button" class="btn btn-ghost" :disabled="loading || saving" @click="load">
           重置
@@ -324,20 +321,18 @@ onMounted(() => {
             <h2>任务配置导入 / 导出</h2>
           </div>
 
-      <div class="export-row">
-        <button
-          type="button"
-          class="btn"
-          :disabled="exporting || loading"
-          @click="downloadConfig"
-        >
-          {{ exporting ? '导出中…' : '导出任务 YAML' }}
-        </button>
-        <span class="hint">导出全部任务，文件名为 autobackup-tasks.yaml。</span>
-      </div>
-
       <div class="import-block">
         <div class="export-row">
+          <button
+            type="button"
+            class="btn"
+            :disabled="exporting || loading"
+            title="导出全部任务配置为 autobackup-tasks.yaml"
+            aria-label="导出全部任务配置为 autobackup-tasks.yaml"
+            @click="downloadConfig"
+          >
+            {{ exporting ? '导出中…' : '导出任务 YAML' }}
+          </button>
           <button
             type="button"
             class="btn btn-ghost"
@@ -421,13 +416,6 @@ onMounted(() => {
   border-bottom: 1px solid var(--border-soft);
 }
 
-.settings-intro {
-  margin: 0;
-  max-width: 760px;
-  color: var(--muted);
-  font-size: 11.5px;
-}
-
 .settings-head-actions {
   display: flex;
   align-items: center;
@@ -476,9 +464,6 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  margin-top: 6px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
 }
 
 .file-input {
