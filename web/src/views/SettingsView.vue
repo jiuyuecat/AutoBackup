@@ -252,10 +252,6 @@ onMounted(() => {
       </div>
     </div>
 
-    <div v-if="loadError" class="inline-banner" role="alert">
-      读取设置失败：{{ loadError }}
-    </div>
-
     <div v-if="banner" class="banner" :class="`banner-${banner.kind}`" role="status">
       <span class="banner-text">{{ banner.text }}</span>
       <button type="button" class="banner-close" aria-label="关闭提示" @click="banner = null">

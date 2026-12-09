@@ -77,14 +77,18 @@ func Run(ctx context.Context, opts Options) error {
 	bus := state.New(0)
 
 	var console io.Writer
+	consoleColor := false
 	if opts.Console {
 		console = os.Stdout
+		// 只有标准输出直连终端时才启用颜色；重定向或服务模式保持纯文本。
+		consoleColor = fsutil.EnableConsoleColor()
 	}
 	logger, err := logfile.Open(logfile.Options{
-		Dir:     filepath.Join(dataDir, "logs"),
-		Level:   settings["log.level"],
-		Sink:    bus,
-		Console: console,
+		Dir:          filepath.Join(dataDir, "logs"),
+		Level:        settings["log.level"],
+		Sink:         bus,
+		Console:      console,
+		ConsoleColor: consoleColor,
 	})
 	if err != nil {
 		return fmt.Errorf("初始化日志失败: %w", err)

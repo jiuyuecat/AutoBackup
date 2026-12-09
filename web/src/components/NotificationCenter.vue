@@ -120,8 +120,8 @@ onMounted(() => {
 <style scoped>
 .notification-center {
   position: fixed;
-  right: 20px;
-  bottom: 20px;
+  right: 40px;
+  bottom: 40px;
   z-index: 90;
   display: flex;
   flex-direction: column;

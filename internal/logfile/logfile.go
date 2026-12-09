@@ -41,6 +41,10 @@ type Options struct {
 	// Console 非 nil 时把通过过滤的日志同时写到该 Writer（通常为 os.Stdout），
 	// 让双击运行的终端能看到启动与运行状态；服务模式应传 nil。
 	Console io.Writer
+	// ConsoleColor 为 true 时给控制台整行加 ANSI 级别颜色；只影响 Console，
+	// 文件与 Sink 保持原格式。调用方应先确认目标确实是支持 ANSI 的终端
+	// （见 fsutil.EnableConsoleColor），重定向输出时应为 false。
+	ConsoleColor bool
 }
 
 // 级别阈值，值越大越严重。
@@ -58,6 +62,18 @@ var levelNames = [...]string{"trace", "debug", "info", "warn", "error"}
 // levelLabels 用于日志文件正文（参考实现使用大写级别名）。
 var levelLabels = [...]string{"TRACE", "DEBUG", "INFO", "WARN", "ERROR"}
 
+// levelColors 是控制台整行着色用的 ANSI 前缀，下标与级别阈值一一对应。
+var levelColors = [...]string{
+	"\x1b[90m", // trace：灰色
+	"\x1b[90m", // debug：灰色
+	"\x1b[36m", // info：青色
+	"\x1b[33m", // warn：黄色
+	"\x1b[31m", // error：红色
+}
+
+// ansiReset 在着色行末尾关闭颜色，避免污染后续终端输出。
+const ansiReset = "\x1b[0m"
+
 const (
 	timeLayout = "15:04:05"
 	headLayout = "2006-01-02 15:04:05"
@@ -73,6 +89,7 @@ type Logger struct {
 	min     int
 	sink    Sink
 	console io.Writer
+	color   bool
 	closed  bool
 }
 
@@ -108,6 +125,7 @@ func Open(opts Options) (*Logger, error) {
 		min:     parseLevel(opts.Level),
 		sink:    opts.Sink,
 		console: opts.Console,
+		color:   opts.ConsoleColor,
 	}, nil
 }
 
@@ -203,11 +221,16 @@ func (l *Logger) log(level int, format string, args ...any) {
 		msg = fmt.Sprintf(format, args...)
 	}
 	timeStr := l.now().Format(timeLayout)
-	line := fmt.Sprintf("[%s] [%s] %s\n", timeStr, levelLabels[level], msg)
-	_, _ = io.WriteString(l.file, line)
+	body := fmt.Sprintf("[%s] [%s] %s", timeStr, levelLabels[level], msg)
+	// 文件始终写无颜色正文，保持原有格式。
+	_, _ = io.WriteString(l.file, body+"\n")
 	if l.console != nil {
+		consoleLine := body
+		if l.color {
+			consoleLine = levelColors[level] + body + ansiReset
+		}
 		// 控制台写失败（例如窗口已关闭）不影响文件日志。
-		_, _ = io.WriteString(l.console, line)
+		_, _ = io.WriteString(l.console, consoleLine+"\n")
 	}
 
 	if l.sink != nil {

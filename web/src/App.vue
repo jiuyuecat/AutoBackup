@@ -54,13 +54,13 @@ const isWizardPage = computed(
 const connection = computed(() => {
   switch (store.connection) {
     case 'sse':
-      return { label: 'SSE 已连接', cls: 'badge-ok', detail: store.tasksError }
+      return { label: 'SSE 已连接', cls: 'badge-ok' }
     case 'poll':
-      return { label: '轮询模式', cls: 'badge-warn', detail: store.tasksError }
+      return { label: '轮询模式', cls: 'badge-warn' }
     case 'offline':
-      return { label: '正在重连', cls: 'badge-bad', detail: store.tasksError }
+      return { label: '正在重连', cls: 'badge-bad' }
     default:
-      return { label: '连接中…', cls: 'badge-idle', detail: store.tasksError }
+      return { label: '连接中…', cls: 'badge-idle' }
   }
 })
 
@@ -136,15 +136,6 @@ onBeforeUnmount(() => {
           <AppIcon name="loader" :size="15" />
           <span><strong>{{ running.length }}</strong> 个任务运行中</span>
         </div>
-
-        <span
-          v-if="connection.detail"
-          class="header-connection-error"
-          :title="`任务列表加载失败：${connection.detail}`"
-          role="alert"
-        >
-          任务列表加载失败：{{ connection.detail }}
-        </span>
 
         <span
           class="badge header-connection"

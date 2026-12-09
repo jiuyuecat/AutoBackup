@@ -143,6 +143,7 @@ export interface SystemStatus {
   ok: boolean
   version: string
   started_at: string
+  sampled_at: string
   uptime_seconds: number
   data_dir: string
   listen: string
@@ -154,6 +155,12 @@ export interface SystemStatus {
   heap_alloc: number
   heap_sys: number
   sys: number
+  cpu_usage: number
+  process_cpu_usage: number
+  memory_total: number
+  memory_available: number
+  process_memory: number
+  sample_interval_ms: number
   tasks_total: number
   active_tasks: number
   warnings: number

@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
 	"autobackup/internal/restorejob"
 	"autobackup/internal/scheduler"
 	"autobackup/internal/state"
@@ -56,6 +58,12 @@ type Server struct {
 	dataDir   string
 	listen    string
 	startedAt time.Time
+
+	metricsMu           sync.Mutex
+	lastMetrics         fsutil.SystemCounters
+	lastMetricsAt       time.Time
+	lastCPUUsage        float64
+	lastProcessCPUUsage float64
 }
 
 // New 构造 Server；不会启动监听。

@@ -98,13 +98,38 @@ func TestSystemStatus(t *testing.T) {
 	if body.HeapSys == 0 || body.Sys == 0 {
 		t.Errorf("heap_sys/sys 应为正数，实际 %d/%d", body.HeapSys, body.Sys)
 	}
+	if body.CPUUsage < 0 || body.CPUUsage > 1 {
+		t.Errorf("cpu_usage = %f，期望 0..1", body.CPUUsage)
+	}
+	if body.ProcessCPUUsage < 0 || body.ProcessCPUUsage > 1 {
+		t.Errorf("process_cpu_usage = %f，期望 0..1", body.ProcessCPUUsage)
+	}
+	if body.MachineMemoryTotal == 0 || body.MachineMemoryAvailable == 0 {
+		t.Errorf("机器内存应大于 0，实际 total=%d available=%d",
+			body.MachineMemoryTotal, body.MachineMemoryAvailable)
+	}
+	if body.ProcessMemory == 0 {
+		t.Error("process_memory 应大于 0")
+	}
+	if body.SampleIntervalMS != 1000 {
+		t.Errorf("sample_interval_ms = %d，期望 1000", body.SampleIntervalMS)
+	}
+	if _, err := time.Parse(time.RFC3339, body.SampledAt); err != nil {
+		t.Errorf("sampled_at = %q 不是 RFC3339: %v", body.SampledAt, err)
+	}
 
 	// 契约要求 snake_case 字段名与数字类型直接输出，避免前端解析差异。
 	raw := rec.Body.String()
 	for _, want := range []string{
 		`"started_at":`,
+		`"sampled_at":`,
 		`"uptime_seconds":`,
 		`"heap_alloc":`,
+		`"cpu_usage":`,
+		`"process_cpu_usage":`,
+		`"memory_total":`,
+		`"process_memory":`,
+		`"sample_interval_ms":`,
 		`"tasks_total":`,
 		`"active_tasks":`,
 	} {

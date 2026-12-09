@@ -654,6 +654,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 ```
 
 - 正文：`[HH:MM:SS] [LEVEL] msg`，立即 flush。
+- 控制台副本：输出直连终端且支持 ANSI 时按级别着色（trace/debug 灰、info 青、warn 黄、error 红）；文件与内存日志保持纯文本。
 - 尾部：`# 关闭时间 2026-12-08 12:30:00`。
 - 级别：`TRACE/DEBUG/INFO/WARN/ERROR`，由 `log.level` 控制。
 - 内存环形缓冲 500 行，供 WebUI SSE 推送；历史日志从 `logs/*.log` 读取（最近 10 个文件 / 2MB / 5000 行窗口，分页返回）。
@@ -672,7 +673,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | `/tasks/new` | 新建任务 | 先选类型 → 5 步向导 |
 | `/tasks/:id/edit` | 编辑任务 | 同一向导，预填现有配置 |
 | `/restore` | 恢复 | 任务 → 版本 → 文件树 → 目标 → 执行；目标步骤支持使用原路径与导出版本 zip |
-| `/system` | 系统状态 | 运行中任务、任务队列、服务器运行时信息、最新日志 |
+| `/system` | 系统状态 | 运行中任务、任务队列、CPU/内存/源读取曲线、服务器运行时信息 |
 | `/logs` | 日志 | 全局/按任务、级别过滤、实时追加 |
 | `/settings` | 设置 | Web、日志、导入/导出 |
 | `/about` | 关于 | 版本、构建信息、链接 |
@@ -697,7 +698,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 |---|---|---|
 | GET | `/api/state` | 全量状态快照 |
 | GET | `/api/events` | SSE 状态流（0.5s 或事件触发） |
-| GET | `/api/system` | 进程运行时信息（启动时间、uptime、数据目录、监听地址、Go 运行时、任务/警告计数） |
+| GET | `/api/system` | 进程与机器资源信息（启动时间、uptime、数据目录、监听地址、Go 运行时、CPU/内存、任务/警告计数） |
 | GET | `/api/tasks` | 任务列表 |
 | POST | `/api/tasks` | 新建任务 |
 | GET | `/api/tasks/{id}` | 任务详情 |

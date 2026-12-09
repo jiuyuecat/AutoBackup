@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
+import StatusChart from '../components/StatusChart.vue'
 import type { IconName } from '../components/icons'
 import { fetchSystemStatus } from '../api/client'
 import type { ActiveProgress, SystemStatus } from '../api/types'
-import { messageOf, useAppStore } from '../stores/app'
+import { useAppStore } from '../stores/app'
 import {
   formatBytes,
   formatSpeed,
@@ -14,18 +15,22 @@ import {
   typeLabel,
 } from '../utils/format'
 
-const REFRESH_MS = 3000
-const LOG_LIMIT = 12
+const REFRESH_MS = 1000
+const HISTORY_WINDOW_MS = 15 * 60 * 1000
+const WINDOWS = { '1m': 60_000, '5m': 300_000, '15m': 900_000 } as const
+type HistoryWindow = keyof typeof WINDOWS
+const windowOptions: HistoryWindow[] = ['1m', '5m', '15m']
 
 const store = useAppStore()
 
-const status = ref<SystemStatus | null>(null)
-const loading = ref(true)
-const loadError = ref('')
-
-let timer: number | undefined
-let disposed = false
-let inFlight = false
+interface HistorySample {
+  time: number
+  machineCpu: number | null
+  processCpu: number | null
+  processMemory: number | null
+  heapAlloc: number | null
+  readSpeed: number | null
+}
 
 interface StatCard {
   key: string
@@ -41,6 +46,35 @@ interface ServerRow {
   mono?: boolean
 }
 
+interface ServerGroup {
+  title: string
+  rows: ServerRow[]
+}
+
+interface ChartPoint {
+  time: number
+  value: number | null
+}
+
+interface ChartSeries {
+  label: string
+  color: string
+  fill?: boolean
+  points: ChartPoint[]
+}
+
+const status = ref<SystemStatus | null>(null)
+const loading = ref(true)
+const historyWindow = ref<HistoryWindow>('5m')
+const history = ref<HistorySample[]>([])
+
+let timer: number | undefined
+let disposed = false
+let inFlight = false
+
+const historyWindowMs = computed(() => WINDOWS[historyWindow.value])
+const maxGapMs = REFRESH_MS * 5
+
 const taskNames = computed(() => {
   const names = new Map<string, string>()
   for (const task of store.snapshot.tasks) {
@@ -51,7 +85,71 @@ const taskNames = computed(() => {
 
 const activeTasks = computed(() => store.snapshot.active)
 const queue = computed(() => store.snapshot.tasks)
-const latestLogs = computed(() => store.snapshot.logs.slice(-LOG_LIMIT))
+
+const currentReadSpeed = computed(() =>
+  activeTasks.value.reduce((sum, item) => sum + (Number(item.read_speed) || 0), 0),
+)
+
+const latestSample = computed<HistorySample | null>(() => {
+  const list = history.value
+  return list.length > 0 ? list[list.length - 1] : null
+})
+
+const visibleHistory = computed(() => {
+  const list = history.value
+  if (list.length === 0) return list
+  const start = list[list.length - 1].time - historyWindowMs.value
+  return list.filter((item) => item.time >= start)
+})
+
+const averageRead = computed(() => {
+  const values = visibleHistory.value
+    .map((item) => item.readSpeed)
+    .filter((value): value is number => value !== null)
+  if (values.length === 0) return 0
+  return values.reduce((sum, value) => sum + value, 0) / values.length
+})
+
+function pointsOf(pick: (sample: HistorySample) => number | null): ChartPoint[] {
+  return visibleHistory.value.map((sample) => ({ time: sample.time, value: pick(sample) }))
+}
+
+const cpuSeries = computed<ChartSeries[]>(() => [
+  {
+    label: '系统总计',
+    color: 'var(--muted)',
+    points: pointsOf((sample) => sample.machineCpu),
+  },
+  {
+    label: '服务进程',
+    color: 'var(--accent)',
+    fill: true,
+    points: pointsOf((sample) => sample.processCpu),
+  },
+])
+
+const memorySeries = computed<ChartSeries[]>(() => [
+  {
+    label: '进程内存',
+    color: 'var(--ok)',
+    fill: true,
+    points: pointsOf((sample) => sample.processMemory),
+  },
+  {
+    label: 'Go 堆',
+    color: 'var(--muted)',
+    points: pointsOf((sample) => sample.heapAlloc),
+  },
+])
+
+const readSeries = computed<ChartSeries[]>(() => [
+  {
+    label: '源读取',
+    color: 'var(--warn)',
+    fill: true,
+    points: pointsOf((sample) => sample.readSpeed),
+  },
+])
 
 const stats = computed<StatCard[]>(() => {
   const current = status.value
@@ -87,42 +185,37 @@ const stats = computed<StatCard[]>(() => {
   ]
 })
 
-const serverRows = computed<ServerRow[]>(() => {
+const serverGroups = computed<ServerGroup[]>(() => {
   const current = status.value
   return [
-    { label: '版本', value: current?.version || '—' },
     {
-      label: '启动时间',
-      value: current ? formatStartedAt(current.started_at) : '—',
+      title: '程序',
+      rows: [
+        { label: '版本', value: current?.version || '—' },
+        { label: '启动时间', value: current ? formatStartedAt(current.started_at) : '—' },
+        { label: '运行时长', value: current ? formatUptime(current.uptime_seconds) : '—' },
+        { label: '数据目录', value: current?.data_dir || '—', mono: true },
+        { label: '监听地址', value: current?.listen || '—', mono: true },
+      ],
     },
     {
-      label: '运行时长',
-      value: current ? formatUptime(current.uptime_seconds) : '—',
-    },
-    { label: '数据目录', value: current?.data_dir || '—', mono: true },
-    { label: '监听地址', value: current?.listen || '—', mono: true },
-    { label: 'Go 版本', value: current?.go_version || '—', mono: true },
-    {
-      label: '平台',
-      value: current ? `${current.os || '—'} / ${current.arch || '—'}` : '—',
-    },
-    {
-      label: 'CPU 核心数',
-      value: current ? String(current.num_cpu) : '—',
-    },
-    {
-      label: 'Goroutine',
-      value: current ? String(current.goroutines) : '—',
-    },
-    {
-      label: '堆内存',
-      value: current
-        ? `${formatBytes(current.heap_alloc)} / ${formatBytes(current.heap_sys)}`
-        : '—',
-    },
-    {
-      label: '系统内存',
-      value: current ? formatBytes(current.sys) : '—',
+      title: '运行时',
+      rows: [
+        { label: 'Go 版本', value: current?.go_version || '—', mono: true },
+        {
+          label: '平台',
+          value: current ? `${current.os || '—'} / ${current.arch || '—'}` : '—',
+        },
+        { label: 'CPU 核心数', value: current ? String(current.num_cpu) : '—' },
+        { label: 'Goroutine', value: current ? String(current.goroutines) : '—' },
+        {
+          label: '堆内存',
+          value: current
+            ? `${formatBytes(current.heap_alloc)} / ${formatBytes(current.heap_sys)}`
+            : '—',
+        },
+        { label: '系统内存', value: current ? formatBytes(current.sys) : '—' },
+      ],
     },
   ]
 })
@@ -143,13 +236,14 @@ function filesTotal(item: ActiveProgress): number {
   return Number(item.files_total) || 0
 }
 
-/** 日志级别归一化，未知级别按 info 着色。 */
-function levelKey(level: string | null | undefined): string {
-  const key = String(level ?? 'info').toLowerCase()
-  if (key === 'warning') return 'warn'
-  if (key === 'fatal' || key === 'critical') return 'error'
-  if (['trace', 'debug', 'info', 'warn', 'error'].includes(key)) return key
-  return 'info'
+function clamp01(value: number): number {
+  if (!Number.isFinite(value) || value < 0) return 0
+  if (value > 1) return 1
+  return value
+}
+
+function formatPercent(value: number): string {
+  return `${Math.round(clamp01(value) * 100)}%`
 }
 
 function formatUptime(seconds: number): string {
@@ -180,10 +274,21 @@ async function loadStatus(): Promise<void> {
     const data = await fetchSystemStatus()
     if (disposed) return
     status.value = data
-    loadError.value = ''
-  } catch (err) {
-    if (disposed) return
-    loadError.value = messageOf(err)
+    const now = Date.now()
+    const sample: HistorySample = {
+      time: now,
+      machineCpu: clamp01(data.cpu_usage),
+      processCpu: clamp01(data.process_cpu_usage),
+      processMemory: data.process_memory > 0 ? data.process_memory : null,
+      heapAlloc: data.heap_alloc > 0 ? data.heap_alloc : null,
+      readSpeed: currentReadSpeed.value,
+    }
+    history.value = [
+      ...history.value.filter((item) => now - item.time <= HISTORY_WINDOW_MS),
+      sample,
+    ]
+  } catch {
+    // 顶部连接状态已提示断线；保留上一次采样继续展示。
   } finally {
     inFlight = false
     if (!disposed) loading.value = false
@@ -211,19 +316,27 @@ onBeforeUnmount(() => {
     <section class="page-head">
       <div>
         <h1 class="page-title">系统概览</h1>
-        <p class="sys-sub">服务器运行状态、任务队列与最近日志，每 3 秒自动刷新。</p>
       </div>
-      <span class="hint">数据来自 /api/system 与实时推送</span>
+      <div class="sys-head-right">
+        <div class="sys-window-switch" role="group" aria-label="统计时间范围">
+          <button
+            v-for="option in windowOptions"
+            :key="option"
+            type="button"
+            :class="{ active: historyWindow === option }"
+            :aria-pressed="historyWindow === option"
+            @click="historyWindow = option"
+          >
+            {{ option }}
+          </button>
+        </div>
+        <span class="hint">数据来自 /api/system</span>
+      </div>
     </section>
 
     <div v-if="loading && status === null" class="card sys-loading" role="status">
       <AppIcon name="loader" :size="15" />
       <span>正在读取系统状态…</span>
-    </div>
-
-    <div v-if="loadError !== ''" class="sys-alert" role="alert">
-      <AppIcon name="alert" :size="15" />
-      <span>无法读取系统状态：{{ loadError }}（页面继续显示实时推送数据）</span>
     </div>
 
     <section class="sys-stats" aria-label="系统状态概览">
@@ -302,42 +415,107 @@ onBeforeUnmount(() => {
           </li>
         </ul>
       </section>
-
-      <section class="card" aria-labelledby="sys-server-title">
-        <div class="card-h">
-          <h2 id="sys-server-title">服务器</h2>
-          <span class="hint">运行时信息</span>
-        </div>
-        <dl class="sys-server">
-          <div v-for="row in serverRows" :key="row.label" class="sys-server-row">
-            <dt>{{ row.label }}</dt>
-            <dd :class="{ mono: row.mono }">{{ row.value }}</dd>
-          </div>
-        </dl>
-      </section>
-
-      <section class="card sys-logs-card" aria-labelledby="sys-logs-title">
-        <div class="card-h">
-          <h2 id="sys-logs-title">最新日志</h2>
-          <span class="hint">最近 {{ latestLogs.length }} 条</span>
-        </div>
-        <div v-if="latestLogs.length === 0" class="empty">暂无日志</div>
-        <ul v-else class="sys-log-list">
-          <li
-            v-for="(entry, index) in latestLogs"
-            :key="index"
-            class="sys-log-line"
-            :class="`lvl-${levelKey(entry.level)}`"
-          >
-            <span class="sys-log-time">{{ entry.time }}</span>
-            <span class="sys-log-level" :class="`lvl-${levelKey(entry.level)}`">
-              {{ String(entry.level || 'info').toUpperCase() }}
-            </span>
-            <span class="sys-log-msg">{{ entry.msg }}</span>
-          </li>
-        </ul>
-      </section>
     </div>
+
+    <section class="sys-hw-grid" aria-label="硬件占用">
+      <article class="card sys-hw-card">
+        <div class="sys-hw-head">
+          <h2><AppIcon name="pulse" :size="15" /> CPU</h2>
+          <span class="hint">{{ status?.num_cpu ?? 0 }} 核</span>
+        </div>
+        <div class="sys-hw-metrics">
+          <span class="sys-metric">
+            <span class="sys-dot dot-accent"></span>
+            <span>服务进程</span>
+            <strong>{{ formatPercent(status?.process_cpu_usage ?? 0) }}</strong>
+          </span>
+          <span class="sys-metric">
+            <span class="sys-dot dot-muted"></span>
+            <span>系统总计</span>
+            <strong>{{ formatPercent(status?.cpu_usage ?? 0) }}</strong>
+          </span>
+        </div>
+        <StatusChart
+          :series="cpuSeries"
+          :window-ms="historyWindowMs"
+          :max="1"
+          :format-value="formatPercent"
+          :max-gap-ms="maxGapMs"
+        />
+      </article>
+
+      <article class="card sys-hw-card">
+        <div class="sys-hw-head">
+          <h2><AppIcon name="database" :size="15" /> 内存</h2>
+          <span class="hint">
+            {{ status && status.memory_total > 0 ? `${formatBytes(status.memory_total)} 已安装` : '—' }}
+          </span>
+        </div>
+        <div class="sys-hw-metrics">
+          <span class="sys-metric">
+            <span class="sys-dot dot-success"></span>
+            <span>进程内存</span>
+            <strong>{{ formatBytes(status?.process_memory ?? 0) }}</strong>
+          </span>
+          <span class="sys-metric">
+            <span class="sys-dot dot-muted"></span>
+            <span>可用</span>
+            <strong>{{ status && status.memory_available > 0 ? formatBytes(status.memory_available) : '—' }}</strong>
+          </span>
+        </div>
+        <StatusChart
+          :series="memorySeries"
+          :window-ms="historyWindowMs"
+          :min-max="64 * 1024 * 1024"
+          :format-value="formatBytes"
+          :max-gap-ms="maxGapMs"
+        />
+      </article>
+
+      <article class="card sys-hw-card">
+        <div class="sys-hw-head">
+          <h2><AppIcon name="server" :size="15" /> 源读取</h2>
+          <span class="hint">当前备份任务</span>
+        </div>
+        <div class="sys-hw-metrics">
+          <span class="sys-metric">
+            <span class="sys-dot dot-warn"></span>
+            <span>当前</span>
+            <strong>{{ formatSpeed(latestSample?.readSpeed ?? currentReadSpeed) }}</strong>
+          </span>
+          <span class="sys-metric">
+            <span class="sys-dot dot-muted"></span>
+            <span>平均</span>
+            <strong>{{ formatSpeed(averageRead) }}</strong>
+          </span>
+        </div>
+        <StatusChart
+          :series="readSeries"
+          :window-ms="historyWindowMs"
+          :min-max="1024"
+          :format-value="formatSpeed"
+          :max-gap-ms="maxGapMs"
+        />
+      </article>
+    </section>
+
+    <section class="card sys-server-card" aria-labelledby="sys-server-title">
+      <div class="card-h">
+        <h2 id="sys-server-title">服务器信息</h2>
+        <span class="hint">程序路径与运行时</span>
+      </div>
+      <div class="sys-server-groups">
+        <section v-for="group in serverGroups" :key="group.title" class="sys-server-group">
+          <h3>{{ group.title }}</h3>
+          <dl class="sys-server">
+            <div v-for="row in group.rows" :key="row.label" class="sys-server-row">
+              <dt>{{ row.label }}</dt>
+              <dd :class="{ mono: row.mono }">{{ row.value }}</dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -347,14 +525,44 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 14px;
   width: 100%;
-  max-width: 1120px;
-  margin: 0 auto;
 }
 
-.sys-sub {
-  margin: 0;
+.sys-head-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.sys-window-switch {
+  display: inline-flex;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+
+.sys-window-switch button {
+  padding: 4px 10px;
+  border: 0;
+  border-right: 1px solid var(--border);
+  background: transparent;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.sys-window-switch button:last-child {
+  border-right: 0;
+}
+
+.sys-window-switch button:hover {
+  color: var(--text);
+}
+
+.sys-window-switch button.active {
+  background: var(--accent-soft);
+  color: var(--accent-2);
 }
 
 .sys-loading {
@@ -362,18 +570,6 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   color: var(--muted);
-  font-size: 12px;
-}
-
-.sys-alert {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 9px 12px;
-  border: 1px solid var(--warn);
-  border-radius: 4px;
-  background: var(--panel-2);
-  color: var(--warn);
   font-size: 12px;
 }
 
@@ -611,6 +807,105 @@ onBeforeUnmount(() => {
   color: var(--idle);
 }
 
+.sys-hw-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.sys-hw-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 250px;
+}
+
+.sys-hw-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.sys-hw-head h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sys-hw-head .hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sys-hw-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+
+.sys-metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.sys-metric strong {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.sys-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.dot-accent {
+  background: var(--accent);
+}
+
+.dot-muted {
+  background: var(--muted);
+}
+
+.dot-success {
+  background: var(--ok);
+}
+
+.dot-warn {
+  background: var(--warn);
+}
+
+.sys-server-groups {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 32px;
+}
+
+.sys-server-group {
+  min-width: 0;
+}
+
+.sys-server-group h3 {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+}
+
 .sys-server {
   display: flex;
   flex-direction: column;
@@ -619,9 +914,9 @@ onBeforeUnmount(() => {
 
 .sys-server-row {
   display: grid;
-  grid-template-columns: 92px minmax(0, 1fr);
+  grid-template-columns: 104px minmax(0, 1fr);
   gap: 10px;
-  padding: 7px 0;
+  padding: 6px 0;
   border-bottom: 1px solid var(--border-soft);
 }
 
@@ -651,82 +946,14 @@ onBeforeUnmount(() => {
   font-size: 10.5px;
 }
 
-.sys-logs-card {
-  grid-column: 1 / -1;
-}
+@media (max-width: 1100px) {
+  .sys-hw-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 
-.sys-log-list {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.sys-log-line {
-  display: grid;
-  grid-template-columns: 64px 52px minmax(0, 1fr);
-  gap: 8px;
-  padding: 3px 6px;
-  border-left: 2px solid transparent;
-  font-family: var(--mono);
-  font-size: 11px;
-  line-height: 1.5;
-}
-
-.sys-log-line.lvl-warn {
-  border-left-color: var(--warn);
-}
-
-.sys-log-line.lvl-error {
-  border-left-color: var(--err);
-}
-
-.sys-log-time {
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-.sys-log-level {
-  font-size: 10px;
-  font-weight: 600;
-}
-
-.sys-log-level.lvl-info {
-  color: var(--accent-2);
-}
-
-.sys-log-level.lvl-warn {
-  color: var(--warn);
-}
-
-.sys-log-level.lvl-error {
-  color: var(--err);
-}
-
-.sys-log-level.lvl-debug,
-.sys-log-level.lvl-trace {
-  color: var(--idle);
-}
-
-.sys-log-msg {
-  min-width: 0;
-  color: var(--text);
-  word-break: break-word;
-}
-
-.sys-log-line.lvl-warn .sys-log-msg {
-  color: var(--warn);
-}
-
-.sys-log-line.lvl-error .sys-log-msg {
-  color: var(--err);
-}
-
-.sys-log-line.lvl-debug .sys-log-msg,
-.sys-log-line.lvl-trace .sys-log-msg {
-  color: var(--muted);
+  .sys-server-groups {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (max-width: 900px) {
@@ -736,10 +963,6 @@ onBeforeUnmount(() => {
 
   .sys-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .sys-logs-card {
-    grid-column: auto;
   }
 }
 
@@ -751,11 +974,6 @@ onBeforeUnmount(() => {
   .sys-server-row {
     grid-template-columns: minmax(0, 1fr);
     gap: 1px;
-  }
-
-  .sys-log-line {
-    grid-template-columns: 54px 46px minmax(0, 1fr);
-    gap: 6px;
   }
 }
 </style>

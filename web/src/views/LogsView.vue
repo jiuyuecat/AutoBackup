@@ -5,7 +5,7 @@ import AppIcon from '../components/AppIcon.vue'
 import LogPanel from '../components/LogPanel.vue'
 import { fetchLogs } from '../api/client'
 import type { LogEntry } from '../api/types'
-import { messageOf, useAppStore } from '../stores/app'
+import { useAppStore } from '../stores/app'
 
 const PAGE_SIZE = 500
 
@@ -20,11 +20,9 @@ const taskFilter = ref(queryTaskId())
 const levelFilter = ref('')
 
 const history = ref<LogEntry[]>([])
-const historyTotal = ref(0)
 const hasMore = ref(false)
 const loadingHistory = ref(false)
 const loadingMore = ref(false)
-const loadError = ref('')
 const panelRef = ref<InstanceType<typeof LogPanel> | null>(null)
 
 // 每次筛选变化递增；异步请求返回时据此丢弃过期结果。
@@ -100,11 +98,6 @@ const liveVisible = computed(() => {
 
 const mergedEntries = computed(() => [...filteredHistory.value, ...liveVisible.value])
 
-const statusText = computed(
-  () =>
-    `历史 ${filteredHistory.value.length} / ${historyTotal.value} 条 · 实时 ${liveVisible.value.length} 条`,
-)
-
 const emptyText = computed(() => {
   if (loadingHistory.value) return '正在加载历史日志…'
   if (taskFilter.value !== '' || levelFilter.value !== '') return '当前筛选条件下没有日志'
@@ -124,20 +117,16 @@ async function reloadHistory(): Promise<void> {
   const current = ++generation
   loadedOffset = 0
   history.value = []
-  historyTotal.value = 0
   hasMore.value = false
-  loadError.value = ''
   loadingHistory.value = true
   try {
     const page = await fetchLogs(queryFor(0))
     if (current !== generation) return
     history.value = page.logs
-    historyTotal.value = page.total
     hasMore.value = page.has_more
     loadedOffset = page.logs.length
-  } catch (err) {
-    if (current !== generation) return
-    loadError.value = messageOf(err)
+  } catch {
+    // 顶部连接状态已提示断线，页面不再重复展示错误条。
   } finally {
     if (current === generation) loadingHistory.value = false
   }
@@ -148,7 +137,6 @@ async function loadMore(): Promise<void> {
   const current = generation
   const anchor = panelRef.value?.captureScroll() ?? null
   loadingMore.value = true
-  loadError.value = ''
   try {
     const page = await fetchLogs(queryFor(loadedOffset))
     if (current !== generation) return
@@ -156,12 +144,11 @@ async function loadMore(): Promise<void> {
     const older = page.logs.filter((entry) => !existing.has(historyKey(entry)))
     if (older.length > 0) history.value = [...older, ...history.value]
     loadedOffset += page.logs.length
-    historyTotal.value = page.total
     hasMore.value = page.has_more
     await nextTick()
     panelRef.value?.restoreScroll(anchor)
-  } catch (err) {
-    if (current === generation) loadError.value = messageOf(err)
+  } catch {
+    // 顶部连接状态已提示断线，页面不再重复展示错误条。
   } finally {
     loadingMore.value = false
   }
@@ -191,15 +178,8 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="logs-page">
-    <section class="card logs-card" aria-labelledby="logs-title">
+    <section class="card logs-card" aria-label="日志">
       <div class="logs-toolbar">
-        <div class="logs-toolbar-left">
-          <h2 id="logs-title" class="logs-title">
-            <AppIcon name="logs" :size="15" />
-            历史与实时日志
-          </h2>
-          <span class="logs-status">{{ statusText }}</span>
-        </div>
         <div class="toolbar logs-actions">
           <button
             type="button"
@@ -244,14 +224,6 @@ onBeforeUnmount(() => {
             </option>
           </select>
         </label>
-        <span class="hint logs-filter-hint">
-          任务筛选用日志文本匹配任务 ID 或名称；历史日志显示文件日期，实时日志按当前时间。
-        </span>
-      </div>
-
-      <div v-if="loadError" class="inline-banner" role="alert">
-        历史日志加载失败：{{ loadError }}
-        <button type="button" class="link-btn" @click="reloadHistory()">重试</button>
       </div>
 
       <LogPanel
@@ -276,36 +248,11 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 9px 14px;
   margin-bottom: 10px;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--border-soft);
-}
-
-.logs-toolbar-left {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 6px 12px;
-  min-width: 0;
-}
-
-.logs-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  margin: 0;
-  color: #c9c9c9;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.7px;
-  text-transform: uppercase;
-}
-
-.logs-status {
-  color: var(--muted);
-  font-size: 11px;
 }
 
 .logs-actions {
@@ -351,11 +298,6 @@ onBeforeUnmount(() => {
 
 .logs-select-level {
   min-width: 120px;
-}
-
-.logs-filter-hint {
-  flex: 1 1 280px;
-  min-width: 200px;
 }
 
 @media (max-width: 640px) {

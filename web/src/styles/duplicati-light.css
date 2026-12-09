@@ -597,8 +597,6 @@ html[data-theme="light"] .log-toolbar {
 }
 
 html[data-theme="light"] .log-body {
-  border-color: var(--border-soft);
-  background: #ffffff;
   color: #1f2937;
 }
 

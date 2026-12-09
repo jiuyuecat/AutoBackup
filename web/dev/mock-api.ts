@@ -943,10 +943,14 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
 
   if (path === '/api/system') {
     const snapshot = stateSnapshot()
+    const now = Date.now()
+    const seconds = now / 1000
+    const clamp = (value: number) => Math.max(0, Math.min(1, value))
     sendJSON(res, 200, {
       ok: true,
       version: '0.1.0-dev-mock',
-      started_at: new Date(Date.now() - 3_600_000).toISOString(),
+      started_at: new Date(now - 3_600_000).toISOString(),
+      sampled_at: new Date(now).toISOString(),
       uptime_seconds: 3600,
       data_dir: 'D:\\AutoBackupData',
       listen: '0.0.0.0:8234',
@@ -958,6 +962,12 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       heap_alloc: 18_874_368,
       heap_sys: 42_991_616,
       sys: 67_108_864,
+      cpu_usage: clamp(0.23 + 0.13 * Math.sin(seconds / 9)),
+      process_cpu_usage: clamp(0.045 + 0.03 * Math.sin(seconds / 5)),
+      memory_total: 32 * 1024 ** 3,
+      memory_available: Math.round((14 + 2 * Math.sin(seconds / 7)) * 1024 ** 3),
+      process_memory: Math.round((92 + 12 * Math.sin(seconds / 11)) * 1024 ** 2),
+      sample_interval_ms: 1000,
       tasks_total: snapshot.tasks.length,
       active_tasks: snapshot.active.length,
       warnings: snapshot.warning_count,
