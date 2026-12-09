@@ -11,7 +11,7 @@ defineProps<{
 <template>
   <div class="step-body">
     <div class="field" :class="{ invalid: errors.name }">
-      <label class="field-label" for="field-name">
+      <label class="field-label field-label-strong" for="field-name">
         备份名称（可随时修改） <span class="required-mark">*</span>
       </label>
       <input
@@ -27,7 +27,7 @@ defineProps<{
     </div>
 
     <div class="field" :class="{ invalid: errors.id }">
-      <label class="field-label" for="field-id">
+      <label class="field-label field-label-strong" for="field-id">
         任务ID（字母、数字、下划线、点和短横线，1-64 位） <span class="required-mark">*</span>
       </label>
       <input
@@ -44,7 +44,7 @@ defineProps<{
     </div>
 
     <div class="field">
-      <span class="field-label">备份类型</span>
+      <span class="field-label field-label-strong">备份类型</span>
       <div class="radio-cards radio-cards-task-type">
         <label class="radio-card" :class="{ active: form.type === 'full' }">
           <input v-model="form.type" type="radio" value="full" name="task-type" />
