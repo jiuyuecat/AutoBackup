@@ -137,7 +137,6 @@ function applyExcludeDir(path: string): void {
         input-id="field-filter-include"
         label="包含规则（include）"
         placeholder="例如 (?i)\.minecraft$"
-        hint="只备份匹配任一包含规则的文件；留空表示不过滤。"
         :errors="includeErrors"
         @update:model-value="setInclude"
       />
@@ -147,7 +146,6 @@ function applyExcludeDir(path: string): void {
         input-id="field-filter-exclude"
         label="排除规则（exclude）"
         placeholder="例如 (?i)\.tmp$"
-        hint="匹配任一排除规则的文件会被跳过；排除优先于包含。"
         :errors="excludeErrors"
         @update:model-value="setExclude"
       />
@@ -157,7 +155,6 @@ function applyExcludeDir(path: string): void {
         input-id="field-filter-exclude_dir"
         label="排除文件夹（exclude_dir）"
         placeholder="例如 ^map$"
-        hint="匹配相对源目录的文件夹路径；整个文件夹（含子目录和文件）都不备份。^map$ 只排除根层 map，(^|/)map$ 排除任意层级。"
         :errors="excludeDirErrors"
         @update:model-value="setExcludeDirs"
       />

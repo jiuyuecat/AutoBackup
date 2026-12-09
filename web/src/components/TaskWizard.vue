@@ -47,6 +47,23 @@ const steps = [
   { key: 'options', label: '选项', desc: '保留策略' },
 ]
 
+const visitedSteps = ref<number[]>([])
+const stepStates = computed<('idle' | 'done' | 'error')[]>(() => {
+  const allErrors = validateForm(form).errors
+  return steps.map((_, index) => {
+    if (!visitedSteps.value.includes(index)) return 'idle'
+    if (Object.keys(errorsForStep(allErrors, index)).length > 0) return 'error'
+    if (index === step.value) return 'idle'
+    return 'done'
+  })
+})
+
+function markVisited(index: number): void {
+  if (!visitedSteps.value.includes(index)) {
+    visitedSteps.value = [...visitedSteps.value, index]
+  }
+}
+
 function focusField(field: string): void {
   const id = focusTargetForField(field)
   const el = document.getElementById(id)
@@ -61,6 +78,7 @@ function focusFirst(issues: FieldErrors): void {
 }
 
 function validateCurrentStep(): boolean {
+  markVisited(step.value)
   const result = validateForm(form)
   const current = errorsForStep(result.errors, step.value)
   errors.value = current
@@ -84,6 +102,7 @@ function next(): void {
 
 function prev(): void {
   if (saving.value) return
+  markVisited(step.value)
   if (step.value > 0) step.value -= 1
   errors.value = {}
   errorText.value = ''
@@ -93,6 +112,7 @@ function prev(): void {
 function goStep(index: number): void {
   if (saving.value || loading.value) return
   if (index < 0 || index >= steps.length) return
+  markVisited(step.value)
   step.value = index
   errors.value = {}
   errorText.value = ''
@@ -122,6 +142,7 @@ async function load(): Promise<void> {
   try {
     const task: TaskDTO = await getTask(props.taskId ?? '')
     Object.assign(form, formFromTask(task))
+    visitedSteps.value = steps.map((_, index) => index)
   } catch (err) {
     loadError.value = messageOf(err)
   } finally {
@@ -150,6 +171,7 @@ async function handleServerError(err: unknown): Promise<void> {
 async function save(): Promise<void> {
   if (saving.value || loading.value) return
   const result = validateForm(form)
+  visitedSteps.value = steps.map((_, index) => index)
   errors.value = result.errors
   if (Object.keys(result.errors).length > 0) {
     step.value = result.firstStep
@@ -198,6 +220,7 @@ onMounted(() => {
       <StepIndicator
         :steps="steps"
         :current="step"
+        :states="stepStates"
         :disabled="saving"
         aria-label="任务配置步骤"
         @select="goStep"

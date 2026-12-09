@@ -5,10 +5,12 @@ const props = withDefaults(
   defineProps<{
     steps: { key: string; label: string; desc?: string }[]
     current: number
+    states?: ('idle' | 'done' | 'error')[]
     disabled?: boolean
     ariaLabel?: string
   }>(),
   {
+    states: () => [],
     disabled: false,
     ariaLabel: '步骤导航',
   },
@@ -21,8 +23,18 @@ function select(index: number): void {
   emit('select', index)
 }
 
+function stateFor(index: number): 'idle' | 'done' | 'error' {
+  const state = props.states[index]
+  if (state !== undefined) return state
+  return index < props.current ? 'done' : 'idle'
+}
+
 function isDone(index: number): boolean {
-  return index < props.current
+  return stateFor(index) === 'done'
+}
+
+function isError(index: number): boolean {
+  return stateFor(index) === 'error'
 }
 </script>
 
@@ -32,18 +44,19 @@ function isDone(index: number): boolean {
       <li
         v-for="(item, index) in steps"
         :key="item.key"
-        :class="{ active: current === index, done: isDone(index) }"
+        :class="{ active: current === index, done: isDone(index), error: isError(index) }"
       >
         <button
           type="button"
           class="step-tab"
           :disabled="disabled"
           :aria-current="current === index ? 'step' : undefined"
-          :aria-label="`第 ${index + 1} 步：${item.label}${isDone(index) ? '（已完成）' : ''}`"
+          :aria-label="`第 ${index + 1} 步：${item.label}${isDone(index) ? '（已完成）' : isError(index) ? '（有错误）' : ''}`"
           @click="select(index)"
         >
           <span class="step-circle">
             <AppIcon v-if="isDone(index)" name="check" :size="13" :stroke-width="2.2" />
+            <AppIcon v-else-if="isError(index)" name="x-circle" :size="14" :stroke-width="2.2" />
             <span v-else>{{ index + 1 }}</span>
           </span>
           <span class="step-label">{{ item.label }}</span>
@@ -155,6 +168,19 @@ function isDone(index: number): boolean {
   color: var(--ok);
 }
 
+.step-track li.error .step-circle {
+  border-color: var(--err);
+  background: rgba(226, 106, 106, 0.12);
+  color: var(--err);
+}
+
+.step-track li.active.error .step-circle {
+  border-color: var(--err);
+  background: var(--err);
+  color: #ffffff;
+  box-shadow: 0 0 0 4px rgba(226, 106, 106, 0.14);
+}
+
 .step-label {
   max-width: 100%;
   overflow: hidden;
@@ -171,6 +197,10 @@ function isDone(index: number): boolean {
 
 .step-track li.done .step-label {
   color: #b9c9b9;
+}
+
+.step-track li.error .step-label {
+  color: var(--err);
 }
 
 @media (max-width: 900px) {

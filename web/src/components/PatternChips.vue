@@ -7,13 +7,11 @@ const props = withDefaults(
     label: string
     inputId?: string
     placeholder?: string
-    hint?: string
     errors?: Record<number, string>
   }>(),
   {
     inputId: 'pattern-input',
     placeholder: '输入正则表达式后按 Enter 添加',
-    hint: '',
     errors: () => ({}),
   },
 )
@@ -78,10 +76,8 @@ function onKeydown(event: KeyboardEvent): void {
         </button>
       </span>
     </div>
-    <div v-else class="hint">尚未添加规则。</div>
     <div v-for="(message, index) in errors" :key="index" class="field-error">
       第 {{ Number(index) + 1 }} 条：{{ message }}
     </div>
-    <div v-if="hint" class="hint">{{ hint }}</div>
   </div>
 </template>
