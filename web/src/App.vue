@@ -142,7 +142,7 @@ onBeforeUnmount(() => {
         </span>
 
         <RouterLink
-          v-if="!isTaskEditor"
+          v-if="!isTaskEditor && route.path !== '/'"
           to="/tasks/new"
           class="btn btn-primary header-new"
           aria-label="新建备份任务"

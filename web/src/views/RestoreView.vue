@@ -454,7 +454,7 @@ onBeforeUnmount(() => {
       @select="goStep"
     />
 
-    <div class="card wizard-card">
+    <div class="wizard-card">
       <div class="card-h">
         <div class="card-title-group">
           <h2>恢复向导</h2>

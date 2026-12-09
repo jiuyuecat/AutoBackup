@@ -56,10 +56,11 @@ function isDone(index: number): boolean {
 
 <style scoped>
 .step-track-wrap {
-  padding: 16px 18px 12px;
-  border: 1px solid var(--border-soft);
-  border-radius: 5px;
-  background: var(--panel);
+  padding: 14px 18px 16px;
+  border: 0;
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: 0;
+  background: transparent;
 }
 
 .step-track {

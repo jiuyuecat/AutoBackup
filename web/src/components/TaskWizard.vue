@@ -38,7 +38,6 @@ const saving = ref(false)
 const errorText = ref('')
 
 const isEdit = computed(() => props.mode === 'edit')
-const title = computed(() => (isEdit.value ? '编辑任务' : '新建任务'))
 
 const steps = [
   { key: 'general', label: '常规', desc: '名称与类型' },
@@ -204,21 +203,10 @@ onMounted(() => {
         @select="goStep"
       />
 
-      <div class="card wizard-card">
-        <div class="card-h">
-          <div class="card-title-group">
-            <h2>{{ title }}</h2>
-            <span class="hint">第 {{ step + 1 }} 步 · {{ steps[step].label }}</span>
-          </div>
-          <div class="toolbar">
-            <span class="hint">{{ step + 1 }} / {{ steps.length }}</span>
-            <button type="button" class="link-btn" @click="cancel">返回任务列表</button>
-          </div>
-        </div>
-
+      <div class="wizard-card">
         <div v-if="errorText" class="inline-banner" role="alert">{{ errorText }}</div>
 
-        <form novalidate @submit.prevent="save">
+        <form novalidate class="wizard-form" @submit.prevent="save">
           <StepGeneral v-if="step === 0" :form="form" :errors="errors" :is-edit="isEdit" />
           <StepSource v-else-if="step === 1" :form="form" :errors="errors" />
           <StepDestination v-else-if="step === 2" :form="form" :errors="errors" />

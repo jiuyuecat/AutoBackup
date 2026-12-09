@@ -42,7 +42,7 @@ html[data-theme="light"] .app-shell {
 }
 
 html[data-theme="light"] .app-body {
-  background: var(--bg);
+  background: var(--content-bg, var(--bg));
   color: var(--text);
 }
 
@@ -673,8 +673,9 @@ html[data-theme="light"] .wizard-actions {
 }
 
 html[data-theme="light"] .step-track-wrap {
-  border-color: var(--border-soft);
-  background: var(--panel);
+  border: 0;
+  border-bottom: 1px solid var(--border-soft);
+  background: transparent;
 }
 
 html[data-theme="light"] .step-track li:not(:last-child)::after {
