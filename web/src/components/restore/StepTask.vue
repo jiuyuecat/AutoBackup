@@ -7,12 +7,10 @@ const props = defineProps<{
   tasks: TaskDTO[]
   modelValue: string
   loading: boolean
-  error: string
 }>()
 
 const emit = defineEmits<{
   (event: 'update:modelValue', value: string): void
-  (event: 'retry'): void
 }>()
 
 const selected = computed(() => props.tasks.find((task) => task.id === props.modelValue) ?? null)
@@ -26,11 +24,6 @@ function onChange(event: Event): void {
 
 <template>
   <div class="step-body">
-    <div v-if="error" class="inline-banner" role="alert">
-      任务列表加载失败：{{ error }}
-      <button type="button" class="link-btn" @click="emit('retry')">重试</button>
-    </div>
-
     <div class="field">
       <label class="field-label" for="field-restore-task">选择要恢复的任务</label>
       <select

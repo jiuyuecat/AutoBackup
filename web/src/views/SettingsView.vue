@@ -257,143 +257,130 @@ onMounted(() => {
     </div>
 
     <div class="settings-sections">
-      <div class="panel-note">
-        Web 与日志设置需要重启 AutoBackup 后生效。
-      </div>
-
-        <section id="settings-web" class="card settings-card">
-          <div class="card-h">
-            <h2>Web 服务</h2>
+      <section id="settings-web" class="card settings-card">
+        <div class="form-grid">
+          <div class="field">
+            <label class="field-label" for="settings-host">Web服务监听地址</label>
+            <input
+              id="settings-host"
+              v-model="form.host"
+              type="text"
+              class="text-input"
+              placeholder="0.0.0.0"
+              :disabled="loading || saving"
+            />
+            <div class="hint">0.0.0.0 监听所有 IPv4 地址；:: 监听所有 IPv6。</div>
           </div>
-      <div class="form-grid">
-        <div class="field">
-          <label class="field-label" for="settings-host">监听地址</label>
-          <input
-            id="settings-host"
-            v-model="form.host"
-            type="text"
-            class="text-input"
-            placeholder="0.0.0.0"
-            :disabled="loading || saving"
-          />
-          <div class="hint">0.0.0.0 监听所有 IPv4 地址；:: 监听所有 IPv6。</div>
-        </div>
-        <div class="field">
-          <label class="field-label" for="settings-port">端口</label>
-          <input
-            id="settings-port"
-            v-model.number="form.port"
-            type="number"
-            class="text-input"
-            min="1"
-            max="65535"
-            :disabled="loading || saving"
-          />
-          <div class="hint">1-65535；修改后需要重启。</div>
-        </div>
-      </div>
-    </section>
-
-        <section id="settings-logs" class="card settings-card">
-          <div class="card-h">
-            <h2>日志</h2>
+          <div class="field">
+            <label class="field-label" for="settings-port">端口</label>
+            <input
+              id="settings-port"
+              v-model.number="form.port"
+              type="number"
+              class="text-input"
+              min="1"
+              max="65535"
+              :disabled="loading || saving"
+            />
           </div>
-      <div class="form-grid">
-        <div class="field">
-          <label class="field-label" for="settings-log-level">日志级别</label>
-          <select
-            id="settings-log-level"
-            v-model="form.logLevel"
-            class="text-input"
-            :disabled="loading || saving"
-          >
-            <option v-for="level in LOG_LEVELS" :key="level.value" :value="level.value">
-              {{ level.label }}
-            </option>
-          </select>
-          <div class="hint">修改后需要重启；历史日志文件不受影响。</div>
         </div>
-      </div>
-    </section>
+      </section>
 
-        <section id="settings-yaml" class="card settings-card">
-          <div class="card-h">
-            <h2>任务配置导入 / 导出</h2>
+      <div class="settings-pair">
+        <section id="settings-logs" class="card settings-card settings-log-card">
+          <div class="form-grid">
+            <div class="field">
+              <label class="field-label" for="settings-log-level">日志级别</label>
+              <select
+                id="settings-log-level"
+                v-model="form.logLevel"
+                class="text-input"
+                :disabled="loading || saving"
+              >
+                <option v-for="level in LOG_LEVELS" :key="level.value" :value="level.value">
+                  {{ level.label }}
+                </option>
+              </select>
+            </div>
           </div>
-
-      <div class="import-block">
-        <div class="export-row">
-          <button
-            type="button"
-            class="btn"
-            :disabled="exporting || loading"
-            title="导出全部任务配置为 autobackup-tasks.yaml"
-            aria-label="导出全部任务配置为 autobackup-tasks.yaml"
-            @click="downloadConfig"
-          >
-            {{ exporting ? '导出中…' : '导出任务 YAML' }}
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost"
-            :disabled="importing"
-            @click="chooseImportFile"
-          >
-            选择 YAML 文件
-          </button>
-          <input
-            ref="fileInput"
-            class="file-input"
-            type="file"
-            accept=".yaml,.yml,application/yaml,text/yaml,text/plain"
-            @change="onImportFile"
-          />
-          <button
-            type="button"
-            class="btn"
-            :disabled="importing || importText.trim() === ''"
-            @click="runImport"
-          >
-            {{ importing ? '导入中…' : '导入任务' }}
-          </button>
-          <button
-            type="button"
-            class="link-btn"
-            :disabled="importing || importText === ''"
-            @click="clearImport"
-          >
-            清空
-          </button>
-        </div>
-
-        <textarea
-          v-model="importText"
-          class="text-input yaml-text"
-          rows="8"
-          spellcheck="false"
-          placeholder="在此粘贴 YAML 内容，例如：&#10;version: 1&#10;tasks:&#10;  - id: t1&#10;    name: 示例任务&#10;    type: full&#10;    ..."
-          :disabled="importing"
-        ></textarea>
-        <div v-if="importError" class="field-error" role="alert">{{ importError }}</div>
-
-        <div v-if="importResult" class="import-report">
-          <p class="hint">
-            成功 {{ importResult.imported.length }} 个，失败 {{ importResult.errors.length }} 个。
-          </p>
-          <ul v-if="importResult.imported.length">
-            <li v-for="item in importResult.imported" :key="item.id">
-              {{ item.id }} ·
-              {{ item.action === 'created' ? '新建' : '更新' }}
-            </li>
-          </ul>
-          <ul v-if="importResult.errors.length" class="import-errors">
-            <li v-for="item in importResult.errors" :key="`${item.id}|${item.error}`">
-              {{ item.id === '' ? '（无 ID）' : item.id }}：{{ item.error }}
-            </li>
-          </ul>
-        </div>
-      </div>
         </section>
+
+        <section id="settings-yaml" class="card settings-card settings-yaml-card">
+          <div class="card-h settings-yaml-head">
+            <h2>任务配置导入 / 导出</h2>
+            <div class="settings-yaml-actions">
+              <button
+                type="button"
+                class="btn"
+                :disabled="exporting || loading"
+                title="导出全部任务配置为 autobackup-tasks.yaml"
+                aria-label="导出全部任务配置为 autobackup-tasks.yaml"
+                @click="downloadConfig"
+              >
+                {{ exporting ? '导出中…' : '导出任务 YAML' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost"
+                :disabled="importing"
+                @click="chooseImportFile"
+              >
+                选择 YAML 文件
+              </button>
+              <input
+                ref="fileInput"
+                class="file-input"
+                type="file"
+                accept=".yaml,.yml,application/yaml,text/yaml,text/plain"
+                @change="onImportFile"
+              />
+              <button
+                type="button"
+                class="btn"
+                :disabled="importing || importText.trim() === ''"
+                @click="runImport"
+              >
+                {{ importing ? '导入中…' : '导入任务' }}
+              </button>
+              <button
+                type="button"
+                class="link-btn"
+                :disabled="importing || importText === ''"
+                @click="clearImport"
+              >
+                清空
+              </button>
+            </div>
+          </div>
+
+          <textarea
+            v-model="importText"
+            class="text-input yaml-text"
+            rows="8"
+            spellcheck="false"
+            placeholder="在此粘贴 YAML 内容，例如：&#10;version: 1&#10;tasks:&#10;  - id: t1&#10;    name: 示例任务&#10;    type: full&#10;    ..."
+            :disabled="importing"
+          ></textarea>
+          <div v-if="importError" class="field-error" role="alert">{{ importError }}</div>
+
+          <div v-if="importResult" class="import-report">
+            <p class="hint">
+              成功 {{ importResult.imported.length }} 个，失败 {{ importResult.errors.length }} 个。
+            </p>
+            <ul v-if="importResult.imported.length">
+              <li v-for="item in importResult.imported" :key="item.id">
+                {{ item.id }} ·
+                {{ item.action === 'created' ? '新建' : '更新' }}
+              </li>
+            </ul>
+            <ul v-if="importResult.errors.length" class="import-errors">
+              <li v-for="item in importResult.errors" :key="`${item.id}|${item.error}`">
+                {{ item.id === '' ? '（无 ID）' : item.id }}：{{ item.error }}
+              </li>
+            </ul>
+          </div>
+        </section>
+      </div>
     </div>
   </div>
 </template>
@@ -445,25 +432,33 @@ onMounted(() => {
   margin-bottom: 0;
 }
 
+.settings-pair {
+  display: grid;
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.settings-yaml-head {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.settings-yaml-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
 .yaml-text {
   min-height: 160px;
   resize: vertical;
   font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.55;
-}
-
-.export-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.import-block {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
 }
 
 .file-input {
@@ -498,6 +493,10 @@ onMounted(() => {
 
 @media (max-width: 720px) {
   .settings-card .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-pair {
     grid-template-columns: minmax(0, 1fr);
   }
 }

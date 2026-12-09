@@ -486,8 +486,9 @@ code,
 }
 
 .app-main-fixed .task-card {
-  flex: 1 1 220px;
-  min-height: 0;
+  flex: 0 1 auto;
+  min-height: 320px;
+  max-height: calc(100vh - 300px);
 }
 
 .app-main-fixed .task-card .empty-state {

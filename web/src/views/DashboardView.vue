@@ -144,33 +144,33 @@ async function confirmDelete(): Promise<void> {
 <template>
   <div class="dashboard">
     <div class="action-grid">
-      <section class="action-card" aria-labelledby="backup-card-title">
+      <button type="button" class="action-card" @click="openNew">
         <span class="action-icon" aria-hidden="true">
           <AppIcon name="database" :size="24" />
         </span>
-        <div class="action-copy">
-          <h2 id="backup-card-title" class="action-title">备份</h2>
-          <p class="action-desc">在您选择的目的地确保您的数据安全。</p>
-        </div>
-        <button type="button" class="action-btn" @click="openNew">
+        <span class="action-copy">
+          <span class="action-title">备份</span>
+          <span class="action-desc">在您选择的目的地确保您的数据安全。</span>
+        </span>
+        <span class="action-btn" aria-hidden="true">
           创建
           <AppIcon name="plus" :size="14" />
-        </button>
-      </section>
+        </span>
+      </button>
 
-      <section class="action-card" aria-labelledby="restore-card-title">
+      <button type="button" class="action-card" @click="openRestorePage">
         <span class="action-icon" aria-hidden="true">
           <AppIcon name="restore" :size="24" />
         </span>
-        <div class="action-copy">
-          <h2 id="restore-card-title" class="action-title">恢复</h2>
-          <p class="action-desc">从任何备份集恢复文件。</p>
-        </div>
-        <button type="button" class="action-btn" @click="openRestorePage">
+        <span class="action-copy">
+          <span class="action-title">恢复</span>
+          <span class="action-desc">从任何备份集恢复文件。</span>
+        </span>
+        <span class="action-btn" aria-hidden="true">
           开始
           <AppIcon name="arrow-left" :size="14" class="action-arrow" />
-        </button>
-      </section>
+        </span>
+      </button>
     </div>
 
     <div class="backups-head">
@@ -241,15 +241,43 @@ async function confirmDelete(): Promise<void> {
 }
 
 .action-card {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 16px;
+  width: 100%;
   min-width: 0;
   padding: 18px 20px;
   border: 1px solid var(--border-soft);
   border-radius: var(--panel-radius, 12px);
   background: var(--panel);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  appearance: none;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  transition:
+    background 0.16s ease,
+    border-color 0.16s ease,
+    box-shadow 0.16s ease,
+    transform 0.16s ease;
+}
+
+.action-card:hover {
+  border-color: var(--accent);
+  background: var(--panel-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  transform: translateY(-1px);
+}
+
+.action-card:active {
+  transform: translateY(0);
+}
+
+.action-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .action-icon {
@@ -265,11 +293,13 @@ async function confirmDelete(): Promise<void> {
 }
 
 .action-copy {
+  display: block;
   flex: 1;
   min-width: 0;
 }
 
 .action-title {
+  display: block;
   margin: 0;
   color: var(--text);
   font-size: 16px;
@@ -278,6 +308,7 @@ async function confirmDelete(): Promise<void> {
 }
 
 .action-desc {
+  display: block;
   margin: 3px 0 0;
   color: var(--muted);
   font-size: 12.5px;
@@ -299,19 +330,25 @@ async function confirmDelete(): Promise<void> {
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
-  cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  pointer-events: none;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
 }
 
-.action-btn:hover {
+.action-btn .app-icon {
+  transition: margin-left 0.18s ease;
+}
+
+.action-card:hover .action-btn {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent-2);
 }
 
-.action-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
+.action-card:hover .action-btn .app-icon {
+  margin-left: 4px;
 }
 
 .action-arrow {
@@ -320,8 +357,10 @@ async function confirmDelete(): Promise<void> {
 
 .task-card {
   display: flex;
+  flex: 0 1 auto;
   flex-direction: column;
-  min-height: 0;
+  min-height: 320px;
+  max-height: calc(100vh - 300px);
   overflow: hidden;
   padding: 0;
 }
@@ -413,16 +452,22 @@ async function confirmDelete(): Promise<void> {
   box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05);
 }
 
+:global(html[data-theme="light"] .action-card:hover) {
+  border-color: var(--accent);
+  background: var(--panel-2);
+  box-shadow: 0 8px 22px rgba(16, 24, 40, 0.12);
+}
+
 :global(html[data-theme="light"] .action-btn) {
   border-color: #cfd5dd;
   background: #ffffff;
   color: #1f2937;
 }
 
-:global(html[data-theme="light"] .action-btn:hover) {
-  border-color: #b7c0cc;
-  background: #f3f5f8;
-  color: #111827;
+:global(html[data-theme="light"] .action-card:hover .action-btn) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-2);
 }
 
 @media (max-width: 1023px) {

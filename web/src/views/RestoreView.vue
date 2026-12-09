@@ -50,7 +50,6 @@ function queryTaskId(): string {
 
 const tasks = ref<TaskDTO[]>([])
 const tasksLoading = ref(false)
-const tasksError = ref('')
 const taskId = ref(queryTaskId())
 
 const versions = ref<RestoreVersion[]>([])
@@ -114,7 +113,6 @@ function scrollTop(): void {
 async function loadTasks(): Promise<void> {
   if (tasksLoading.value) return
   tasksLoading.value = true
-  tasksError.value = ''
   try {
     tasks.value = await listTasks()
     if (taskId.value !== '' && !tasks.value.some((task) => task.id === taskId.value)) {
@@ -124,8 +122,8 @@ async function loadTasks(): Promise<void> {
     if (taskId.value !== '' && versions.value.length === 0 && !versionsLoading.value) {
       void loadVersions()
     }
-  } catch (err) {
-    tasksError.value = messageOf(err)
+  } catch {
+    // 顶部连接状态已提示断线，页面不再重复展示错误条。
   } finally {
     tasksLoading.value = false
   }
@@ -464,8 +462,6 @@ onBeforeUnmount(() => {
         v-model="taskId"
         :tasks="tasks"
         :loading="tasksLoading"
-        :error="tasksError"
-        @retry="loadTasks"
       />
       <StepVersion
         v-else-if="step === 1"
