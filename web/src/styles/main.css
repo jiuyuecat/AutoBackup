@@ -485,8 +485,7 @@ code,
 }
 
 .app-main-fixed .dash-toolbar,
-.app-main-fixed .fold-card,
-.app-main-fixed .log-card {
+.app-main-fixed .fold-card {
   flex-shrink: 0;
 }
 
@@ -499,12 +498,21 @@ code,
   padding: 24px 20px;
 }
 
-.app-main-fixed .log-body {
-  height: clamp(120px, 18vh, 260px);
-}
-
 .app-main-fixed .warning-list {
   max-height: 90px;
+}
+
+/* 日志页让日志卡片填满剩余视口高度。 */
+.app-main-fixed .logs-page {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.app-main-fixed .logs-card {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .status-dot {
@@ -1120,6 +1128,13 @@ code,
   font-size: 11.5px;
 }
 
+.log-panel-fill {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .log-body {
   height: 320px;
   overflow-y: auto;
@@ -1136,11 +1151,18 @@ code,
   height: 500px;
 }
 
+.log-body-fill {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+}
+
 .log-line {
   display: grid;
   grid-template-columns: 64px 48px minmax(0, 1fr);
   gap: 6px;
-  padding: 1px 0;
+  padding: 1px 0 1px 6px;
+  border-left: 2px solid transparent;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -1149,39 +1171,71 @@ code,
   grid-template-columns: 82px 64px 48px minmax(0, 1fr);
 }
 
+.log-line.lvl-warn {
+  border-left-color: var(--warn);
+  background: rgba(217, 164, 65, 0.06);
+}
+
+.log-line.lvl-error {
+  border-left-color: var(--err);
+  background: rgba(226, 106, 106, 0.07);
+}
+
 .log-date {
   color: #77777d;
 }
 
 .log-time {
-  color: #85858b;
+  color: #7fa7c7;
   white-space: nowrap;
 }
 
 .log-level {
+  align-self: start;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10px;
   font-weight: 600;
+  line-height: 1.55;
+}
+
+.log-level.lvl-info {
+  color: #9dccff;
+  background: rgba(74, 158, 255, 0.12);
+}
+
+.log-level.lvl-debug,
+.log-level.lvl-trace {
+  color: #9a9aa0;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.log-level.lvl-warn {
+  color: #f0c46b;
+  background: rgba(217, 164, 65, 0.15);
+}
+
+.log-level.lvl-error {
+  color: #ff9a9a;
+  background: rgba(226, 106, 106, 0.17);
+}
+
+.log-line.lvl-warn .log-msg {
+  color: #e2c07d;
+}
+
+.log-line.lvl-error .log-msg {
+  color: #f0a0a0;
+}
+
+.log-line.lvl-debug .log-msg,
+.log-line.lvl-trace .log-msg {
+  color: #8f8f96;
 }
 
 .log-msg {
   min-width: 0;
   color: inherit;
-}
-
-.lvl-info {
-  color: #d6d6d6;
-}
-
-.lvl-debug,
-.lvl-trace {
-  color: var(--muted);
-}
-
-.lvl-warn {
-  color: var(--warn);
-}
-
-.lvl-error {
-  color: var(--err);
 }
 
 .log-empty {

@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { useRouter } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
-import LogPanel from '../components/LogPanel.vue'
 import TaskList from '../components/TaskList.vue'
 import {
   cancelTask as apiCancelTask,
@@ -85,24 +84,7 @@ const filteredRows = computed(() => {
 })
 
 const activeRows = computed(() => store.snapshot.active)
-const recentLogs = computed(() => store.snapshot.logs.slice(-200))
 const warnings = computed(() => store.snapshot.warnings)
-
-const taskCount = computed(() => {
-  if (store.tasksError === '' && store.tasks.length > 0) return store.tasks.length
-  return store.snapshot.tasks.length || store.tasks.length
-})
-const footerMessage = computed(() => store.snapshot.message || '就绪')
-
-const logPanelRef = ref<InstanceType<typeof LogPanel> | null>(null)
-const logPaused = ref(false)
-
-function toggleLogPause(): void {
-  const panel = logPanelRef.value
-  if (panel === null) return
-  panel.togglePause()
-  logPaused.value = panel.isPaused()
-}
 
 const filteredIds = computed(() => filteredRows.value.map((row) => row.id))
 const allSelected = computed(
@@ -485,52 +467,6 @@ async function confirmDelete(): Promise<void> {
       </div>
     </section>
 
-    <section class="card log-card" aria-labelledby="logs-title">
-      <div class="card-h">
-        <div class="card-title-group">
-          <h2 id="logs-title">最近日志</h2>
-          <div class="log-status-line">
-            <span class="status-dot" :class="`status-${store.connection}`"></span>
-            <span class="log-status-item">任务 {{ taskCount }}</span>
-            <span class="log-status-sep">·</span>
-            <span class="log-status-item">{{ footerMessage }}</span>
-            <template v-if="store.snapshot.error_count > 0">
-              <span class="log-status-sep">·</span>
-              <span class="log-status-item log-status-err">错误 {{ store.snapshot.error_count }}</span>
-            </template>
-            <template v-if="store.snapshot.warning_count > 0">
-              <span class="log-status-sep">·</span>
-              <span class="log-status-item log-status-warn">警告 {{ store.snapshot.warning_count }}</span>
-            </template>
-            <span class="log-status-sep">·</span>
-            <span class="log-status-item log-status-version">{{ store.version || '版本未知' }}</span>
-          </div>
-        </div>
-        <div class="log-card-actions">
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost"
-            :class="{ active: logPaused }"
-            :aria-pressed="logPaused"
-            @click="toggleLogPause"
-          >
-            {{ logPaused ? '继续滚动' : '暂停滚动' }}
-          </button>
-          <RouterLink to="/logs" class="btn btn-sm btn-ghost">
-            <AppIcon name="logs" :size="12" />
-            查看全部
-          </RouterLink>
-        </div>
-      </div>
-      <LogPanel
-        ref="logPanelRef"
-        :entries="recentLogs"
-        :limit="50"
-        empty-text="暂无日志"
-        :show-pause="false"
-      />
-    </section>
-
     <ConfirmDialog
       :open="pendingDelete !== null"
       title="删除任务"
@@ -760,51 +696,6 @@ async function confirmDelete(): Promise<void> {
 
 .fold-card {
   padding: 0;
-}
-
-.log-card {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-
-.log-card .card-title-group {
-  align-items: flex-start;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.log-card-actions {
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-  gap: 8px;
-}
-
-.log-status-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px 6px;
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.log-status-sep {
-  color: #66666d;
-}
-
-.log-status-version {
-  font-family: var(--mono);
-  font-size: 10.5px;
-}
-
-.log-status-err {
-  color: var(--err);
-}
-
-.log-status-warn {
-  color: var(--warn);
 }
 
 .fold-head {

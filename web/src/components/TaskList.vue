@@ -51,10 +51,6 @@ function toggleOne(id: string, event: Event): void {
   emit('update:selected', [...next])
 }
 
-function canRun(row: TaskRow): boolean {
-  return !isActiveStatus(row.status)
-}
-
 function canCancel(row: TaskRow): boolean {
   return isActiveStatus(row.status)
 }
@@ -143,6 +139,91 @@ function percentOf(id: string): number {
           </span>
 
           <span class="task-id-chip">{{ row.id }}</span>
+        </button>
+
+        <div
+          v-if="expandedId === row.id"
+          class="task-actions"
+          role="group"
+          :aria-label="`${row.name} 任务操作`"
+        >
+          <button
+            v-if="canCancel(row)"
+            type="button"
+            class="task-action"
+            :disabled="busy"
+            :aria-label="`取消运行任务 ${row.name}`"
+            title="取消运行"
+            @click="emit('cancel', row.id)"
+          >
+            <AppIcon name="stop" :size="12" />
+            <span>取消运行</span>
+          </button>
+          <button
+            v-else
+            type="button"
+            class="task-action"
+            :disabled="busy"
+            :aria-label="`立即运行任务 ${row.name}`"
+            title="立即运行"
+            @click="emit('run', row.id)"
+          >
+            <AppIcon name="play" :size="12" />
+            <span>立即运行</span>
+          </button>
+          <button
+            type="button"
+            class="task-action"
+            :disabled="busy"
+            :aria-label="`恢复任务 ${row.name} 的文件`"
+            title="恢复文件"
+            @click="emit('restore', row.id)"
+          >
+            <AppIcon name="restore" :size="12" />
+            <span>恢复文件</span>
+          </button>
+          <button
+            type="button"
+            class="task-action"
+            :disabled="busy"
+            :aria-label="`编辑任务 ${row.name}`"
+            title="编辑任务"
+            @click="emit('edit', row.id)"
+          >
+            <AppIcon name="edit" :size="12" />
+            <span>编辑任务</span>
+          </button>
+          <button
+            type="button"
+            class="task-action"
+            :aria-label="`查看任务 ${row.name} 的日志`"
+            title="查看日志"
+            @click="emit('logs', row.id)"
+          >
+            <AppIcon name="logs" :size="12" />
+            <span>查看日志</span>
+          </button>
+          <button
+            type="button"
+            class="task-action task-action-danger"
+            :disabled="busy"
+            :aria-label="`删除任务 ${row.name}`"
+            title="删除任务"
+            @click="emit('delete', row)"
+          >
+            <AppIcon name="trash" :size="12" />
+            <span>删除任务</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="task-expand"
+          :aria-expanded="expandedId === row.id"
+          :aria-controls="`task-panel-${row.id}`"
+          :aria-label="expandedId === row.id ? `收起任务 ${row.name}` : `展开任务 ${row.name}`"
+          @click="toggle(row.id)"
+        >
           <AppIcon name="chevron-down" :size="16" class="task-chevron" />
         </button>
       </div>
@@ -152,72 +233,8 @@ function percentOf(id: string): number {
         :id="`task-panel-${row.id}`"
         class="task-body"
         role="region"
-        :aria-label="`${row.name} 任务操作`"
+        :aria-label="`${row.name} 任务详情`"
       >
-        <div class="task-menu">
-          <div class="task-menu-col">
-            <span class="task-menu-title">操作</span>
-            <button
-              type="button"
-              class="task-menu-link"
-              :disabled="busy || !canRun(row)"
-              @click="emit('run', row.id)"
-            >
-              <AppIcon name="play" :size="14" />
-              立即运行
-            </button>
-            <button
-              type="button"
-              class="task-menu-link"
-              :disabled="busy"
-              @click="emit('restore', row.id)"
-            >
-              <AppIcon name="restore" :size="14" />
-              恢复文件
-            </button>
-          </div>
-
-          <div class="task-menu-col">
-            <span class="task-menu-title">配置</span>
-            <button
-              type="button"
-              class="task-menu-link"
-              :disabled="busy"
-              @click="emit('edit', row.id)"
-            >
-              <AppIcon name="edit" :size="14" />
-              编辑任务
-            </button>
-            <button type="button" class="task-menu-link" @click="emit('logs', row.id)">
-              <AppIcon name="logs" :size="14" />
-              查看日志
-            </button>
-          </div>
-
-          <div class="task-menu-col">
-            <span class="task-menu-title">维护</span>
-            <button
-              v-if="canCancel(row)"
-              type="button"
-              class="task-menu-link"
-              :disabled="busy"
-              @click="emit('cancel', row.id)"
-            >
-              <AppIcon name="stop" :size="14" />
-              取消运行
-            </button>
-            <button
-              type="button"
-              class="task-menu-link task-menu-danger"
-              :disabled="busy"
-              @click="emit('delete', row)"
-            >
-              <AppIcon name="trash" :size="14" />
-              删除任务
-            </button>
-          </div>
-        </div>
-
         <dl class="task-config">
           <div>
             <dt>计划</dt>
@@ -471,65 +488,80 @@ function percentOf(id: string): number {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 2px 14px 15px 46px;
+  padding: 10px 14px 15px 46px;
   background: #222224;
 }
 
-.task-menu {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px 18px;
-  padding: 8px 0 12px;
-  border-bottom: 1px solid var(--border-soft);
-}
-
-.task-menu-col {
+.task-actions {
   display: flex;
-  flex-direction: column;
+  flex-shrink: 0;
+  align-items: center;
   gap: 1px;
-  min-width: 0;
+  padding: 0 2px;
 }
 
-.task-menu-title {
-  margin-bottom: 3px;
-  color: #7b7b82;
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.8px;
-  text-transform: uppercase;
-}
-
-.task-menu-link {
+.task-action {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 4px;
   padding: 4px 6px;
   border: 0;
   border-radius: 3px;
   background: transparent;
   color: var(--accent);
-  font-size: 12px;
-  text-align: left;
+  font-size: 11.5px;
+  white-space: nowrap;
   cursor: pointer;
 }
 
-.task-menu-link:hover:not(:disabled) {
+.task-action :deep(.app-icon) {
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+
+.task-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.task-action:hover:not(:disabled) {
   background: var(--accent-soft);
   color: var(--accent-2);
 }
 
-.task-menu-link:disabled {
+.task-action:disabled {
   color: #67676e;
   cursor: not-allowed;
 }
 
-.task-menu-danger {
+.task-action-danger {
   color: #cf8585;
 }
 
-.task-menu-danger:hover:not(:disabled) {
+.task-action-danger:hover:not(:disabled) {
   background: rgba(226, 106, 106, 0.12);
   color: var(--err);
+}
+
+.task-expand {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 32px;
+  padding: 0 8px 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.task-expand:hover {
+  color: var(--text);
+}
+
+.task-expand:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .task-config {
@@ -631,8 +663,12 @@ function percentOf(id: string): number {
     padding-left: 14px;
   }
 
-  .task-menu {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .task-action {
+    padding: 5px;
+  }
+
+  .task-action span {
+    display: none;
   }
 
   .task-config {
@@ -655,11 +691,6 @@ function percentOf(id: string): number {
 
   .task-title {
     white-space: normal;
-  }
-
-  .task-menu {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
   }
 
   .task-config {

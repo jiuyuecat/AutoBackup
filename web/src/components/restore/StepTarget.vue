@@ -56,7 +56,6 @@ function onInput(event: Event): void {
           :aria-invalid="Boolean(error)"
           @input="onInput"
         />
-        <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
         <button
           type="button"
           class="btn btn-ghost"
@@ -66,6 +65,7 @@ function onInput(event: Event): void {
         >
           使用原路径
         </button>
+        <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
       </div>
       <div v-if="error" class="field-error">{{ error }}</div>
       <div v-else class="hint">

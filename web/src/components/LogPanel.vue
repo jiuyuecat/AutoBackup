@@ -8,12 +8,14 @@ const props = withDefaults(
     limit?: number
     emptyText?: string
     tall?: boolean
+    fill?: boolean
     showPause?: boolean
   }>(),
   {
     limit: 200,
     emptyText: '暂无日志',
     tall: false,
+    fill: false,
     showPause: true,
   },
 )
@@ -90,7 +92,7 @@ defineExpose({ captureScroll, restoreScroll, togglePause, isPaused })
 </script>
 
 <template>
-  <div class="log-panel">
+  <div class="log-panel" :class="{ 'log-panel-fill': fill }">
     <div v-if="showPause || $slots.filters" class="log-toolbar">
       <div class="log-toolbar-left">
         <slot name="filters"></slot>
@@ -109,11 +111,19 @@ defineExpose({ captureScroll, restoreScroll, togglePause, isPaused })
     <div
       ref="bodyRef"
       class="log-body"
-      :class="{ 'log-body-tall': tall }"
+      :class="{ 'log-body-tall': tall, 'log-body-fill': fill }"
       role="log"
       aria-live="off"
     >
-      <div v-for="(entry, index) in visibleEntries" :key="index" class="log-line" :class="{ 'log-line-dated': hasDate }">
+      <div
+        v-for="(entry, index) in visibleEntries"
+        :key="index"
+        class="log-line"
+        :class="[
+          { 'log-line-dated': hasDate },
+          `lvl-${normalizeLevel(entry.level)}`,
+        ]"
+      >
         <span v-if="hasDate" class="log-date">{{ entry.date ?? '' }}</span>
         <span class="log-time">{{ entry.time }}</span>
         <span class="log-level" :class="`lvl-${normalizeLevel(entry.level)}`">

@@ -258,19 +258,9 @@ onBeforeUnmount(() => {
         ref="panelRef"
         :entries="mergedEntries"
         :limit="0"
-        tall
+        fill
         :empty-text="emptyText"
       />
-
-      <div class="logs-foot">
-        <p v-if="hasMore" class="hint log-more-hint">
-          还有更早的匹配日志。已加载历史 {{ history.length }} / {{ historyTotal }} 条。
-        </p>
-        <p v-else-if="history.length > 0" class="hint log-more-hint">
-          已加载全部历史匹配日志（{{ historyTotal }} 条）。
-        </p>
-        <span v-else class="hint log-more-hint">历史日志按时间从新到旧分页加载。</span>
-      </div>
     </section>
   </div>
 </template>
@@ -366,14 +356,6 @@ onBeforeUnmount(() => {
 .logs-filter-hint {
   flex: 1 1 280px;
   min-width: 200px;
-}
-
-.logs-foot {
-  margin-top: 2px;
-}
-
-.logs-foot .log-more-hint {
-  margin: 7px 0 0;
 }
 
 @media (max-width: 640px) {

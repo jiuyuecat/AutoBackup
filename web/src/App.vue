@@ -40,7 +40,9 @@ const isTaskEditor = computed(
   () => route.path === '/tasks/new' || /^\/tasks\/[^/]+\/edit$/.test(route.path),
 )
 
-const isDashboard = computed(() => route.path === '/')
+const isViewportPage = computed(
+  () => route.path === '/' || route.path.startsWith('/logs'),
+)
 
 const connection = computed(() => {
   switch (store.connection) {
@@ -99,7 +101,7 @@ onBeforeUnmount(() => {
 
     <div v-if="menuOpen" class="sidebar-overlay" @click="closeMenu"></div>
 
-    <div class="app-body" :class="{ 'app-body-fixed': isDashboard }">
+    <div class="app-body" :class="{ 'app-body-fixed': isViewportPage }">
       <header class="app-header">
         <button
           type="button"
@@ -150,7 +152,7 @@ onBeforeUnmount(() => {
         </RouterLink>
       </header>
 
-      <main class="app-main" :class="{ 'app-main-fixed': isDashboard }">
+      <main class="app-main" :class="{ 'app-main-fixed': isViewportPage }">
         <BannerView v-if="store.banner" :banner="store.banner" @close="clearBanner" />
         <RouterView />
       </main>
