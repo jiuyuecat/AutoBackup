@@ -235,13 +235,13 @@ CREATE TABLE run_history (
 | key | 默认值 | 说明 |
 |---|---|---|
 | `web.host` | `0.0.0.0` | 监听地址（默认所有网卡） |
-| `web.port` | `8200` | 端口 |
+| `web.port` | `8234` | 端口 |
 | `web.open_browser` | `true` | 保留兼容；v1 不自动打开浏览器，启动日志输出 WebUI 访问地址 |
 | `log.level` | `info` | trace/debug/info/warn/error |
 
 时间统一存 RFC3339 UTC 字符串；展示时转本地时间。
 
-迁移 v2 把旧默认监听 `127.0.0.1:8765` 更新为 `0.0.0.0:8200`；迁移 v3 删除已下线的 `msg` / `ui.labels` 设置键；迁移 v4 删除已下线的 `mode` / `parallel.max` 设置键；迁移 v5 重建 `task_filters`，允许 `exclude_dir` 过滤类型。
+迁移 v2 把旧默认监听 `127.0.0.1:8765` 更新为 `0.0.0.0:8200`；迁移 v3 删除已下线的 `msg` / `ui.labels` 设置键；迁移 v4 删除已下线的 `mode` / `parallel.max` 设置键；迁移 v5 重建 `task_filters`，允许 `exclude_dir` 过滤类型；迁移 v6 把仍为旧默认值的 `web.port` 从 `8200` 更新为 `8234`。
 
 ## 6. 索引数据库（data/index/{taskid}.db）
 

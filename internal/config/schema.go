@@ -20,6 +20,7 @@ var migrations = []migration{
 	{version: 3, apply: migrateV3},
 	{version: 4, apply: migrateV4},
 	{version: 5, apply: migrateV5},
+	{version: 6, apply: migrateV6},
 }
 
 // schemaV1 是 DEVELOPMENT.md 第 5 节定义的应用库结构。
@@ -145,6 +146,17 @@ func migrateV5(ctx context.Context, tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("执行第 %d 条 v5 迁移语句失败: %w", i+1, err)
 		}
+	}
+	return nil
+}
+
+// migrateV6 把上一版默认端口 8200 迁移为 8234，避免升级后仍占用 8200。
+// 只更新仍等于旧默认值的行，用户显式设置的其他端口保持不变。
+func migrateV6(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE settings SET value = '8234' WHERE key = 'web.port' AND value = '8200'`,
+	); err != nil {
+		return fmt.Errorf("执行 v6 迁移失败: %w", err)
 	}
 	return nil
 }

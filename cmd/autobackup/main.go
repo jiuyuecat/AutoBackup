@@ -29,7 +29,7 @@ func run() error {
 		showVersion bool
 	)
 	flag.StringVar(&dataDir, "data-dir", "", "数据目录（默认与可执行文件同级）")
-	flag.StringVar(&listen, "listen", "", "监听地址，如 0.0.0.0:8200（覆盖数据库设置）")
+	flag.StringVar(&listen, "listen", "", "监听地址，如 0.0.0.0:8234（覆盖数据库设置）")
 	flag.BoolVar(&showVersion, "version", false, "输出版本信息后退出")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "用法: %s [选项]\n\n选项:\n", filepath.Base(os.Args[0]))

@@ -13,7 +13,7 @@ var defaultSettings = []struct {
 	value string
 }{
 	{key: "web.host", value: "0.0.0.0"},
-	{key: "web.port", value: "8200"},
+	{key: "web.port", value: "8234"},
 	{key: "web.open_browser", value: "true"},
 	{key: "log.level", value: "info"},
 }

@@ -85,11 +85,11 @@ sc.exe queryex AutoBackup
 "C:\Program Files\AutoBackup\autobackup_windows_amd64.exe" --data-dir="C:\ProgramData\AutoBackup"
 ```
 
-启动后打开 WebUI（默认监听所有网卡，端口 8200）：
+启动后打开 WebUI（默认监听所有网卡，端口 8234）：
 
 ```text
-http://<主机IP>:8200/
-http://127.0.0.1:8200/   # 本机
+http://<主机IP>:8234/
+http://127.0.0.1:8234/   # 本机
 ```
 
 需要自定义端口时，在 WebUI 设置中修改 `web.port` 后重启，或在服务命令行追加
@@ -147,7 +147,7 @@ Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Service Control 
 | 错误 1073：服务已存在 | 先执行卸载，或换一个服务名 |
 | 错误 1053：服务未及时响应 | 手动运行 `& $exe --data-dir=$data` 查看错误；检查数据目录权限、端口占用、杀毒软件拦截 |
 | 错误 1067：进程意外终止 | 查看数据目录日志与事件查看器；多为路径/权限/数据库损坏 |
-| 服务启动但 WebUI 打不开 | 默认监听 `0.0.0.0:8200`；确认防火墙放行端口，或检查 `web.host`/`--listen` 是否被改为仅本机 |
+| 服务启动但 WebUI 打不开 | 默认监听 `0.0.0.0:8234`；确认防火墙放行端口，或检查 `web.host`/`--listen` 是否被改为仅本机 |
 | 提示数据目录已被另一个实例使用 | 服务与手工启动的进程同时运行；先停止其中一个（单实例锁 `backupd.lock`） |
 | 备份任务报拒绝访问 | 运行账户对源目录无读权限，或目标目录不可写 |
 

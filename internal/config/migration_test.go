@@ -7,8 +7,8 @@ import (
 	"testing"
 )
 
-// TestMigrateV2UpdatesLegacyDefaults 模拟旧版本数据库：删除 v2 迁移记录并把
-// 监听设置写回旧默认值，重新打开后应迁移为 0.0.0.0:8200。
+// TestMigrateV2UpdatesLegacyDefaults 模拟旧版本数据库：删除 v2/v6 迁移记录并把
+// 监听设置写回旧默认值，重新打开后应经过 v2 与 v6 迁移为 0.0.0.0:8234。
 func TestMigrateV2UpdatesLegacyDefaults(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "backupd.db")
@@ -17,8 +17,8 @@ func TestMigrateV2UpdatesLegacyDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open 失败: %v", err)
 	}
-	if _, err := store.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 2`); err != nil {
-		t.Fatalf("删除 v2 迁移记录失败: %v", err)
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version IN (2, 6)`); err != nil {
+		t.Fatalf("删除 v2/v6 迁移记录失败: %v", err)
 	}
 	if _, err := store.db.ExecContext(ctx, `UPDATE settings SET value = '127.0.0.1' WHERE key = 'web.host'`); err != nil {
 		t.Fatalf("写入旧 web.host 失败: %v", err)
@@ -40,9 +40,56 @@ func TestMigrateV2UpdatesLegacyDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSettings 失败: %v", err)
 	}
-	if settings["web.host"] != "0.0.0.0" || settings["web.port"] != "8200" {
-		t.Fatalf("旧默认值迁移结果 = host %q port %q，期望 0.0.0.0:8200",
+	if settings["web.host"] != "0.0.0.0" || settings["web.port"] != "8234" {
+		t.Fatalf("旧默认值迁移结果 = host %q port %q，期望 0.0.0.0:8234",
 			settings["web.host"], settings["web.port"])
+	}
+}
+
+// TestMigrateV6UpdatesPort 模拟上一版默认端口仍为 8200 的数据库：
+// v6 应迁移为 8234；用户显式设置的其他端口保持不变。
+func TestMigrateV6UpdatesPort(t *testing.T) {
+	tests := []struct {
+		name string
+		port string
+		want string
+	}{
+		{name: "旧默认端口", port: "8200", want: "8234"},
+		{name: "自定义端口", port: "9000", want: "9000"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "backupd.db")
+
+			store, err := Open(path)
+			if err != nil {
+				t.Fatalf("Open 失败: %v", err)
+			}
+			if err := store.SetSetting(ctx, "web.port", tt.port); err != nil {
+				t.Fatalf("写入 web.port 失败: %v", err)
+			}
+			if _, err := store.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 6`); err != nil {
+				t.Fatalf("删除 v6 迁移记录失败: %v", err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatalf("Close 失败: %v", err)
+			}
+
+			reopened, err := Open(path)
+			if err != nil {
+				t.Fatalf("重新 Open 失败: %v", err)
+			}
+			t.Cleanup(func() { _ = reopened.Close() })
+
+			settings, err := reopened.GetSettings(ctx)
+			if err != nil {
+				t.Fatalf("GetSettings 失败: %v", err)
+			}
+			if settings["web.port"] != tt.want {
+				t.Fatalf("迁移后 web.port = %q，期望 %q", settings["web.port"], tt.want)
+			}
+		})
 	}
 }
 
@@ -210,7 +257,7 @@ func TestMigrateV5RebuildsTaskFilters(t *testing.T) {
 	if err := reopened.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("查询迁移记录失败: %v", err)
 	}
-	if count != 5 {
-		t.Fatalf("迁移记录数 = %d, 期望 5", count)
+	if count != 6 {
+		t.Fatalf("迁移记录数 = %d, 期望 6", count)
 	}
 }

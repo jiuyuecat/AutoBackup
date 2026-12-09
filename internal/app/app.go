@@ -275,7 +275,7 @@ func listenAddress(override string, settings map[string]string) (string, error) 
 	}
 	port := strings.TrimSpace(settings["web.port"])
 	if port == "" {
-		port = "8200"
+		port = "8234"
 	}
 	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
 		return "", fmt.Errorf("设置中的 web.port %q 无效", port)

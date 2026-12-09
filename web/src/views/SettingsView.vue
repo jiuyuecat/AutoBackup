@@ -25,7 +25,7 @@ const LOG_LEVELS = [
 
 const form = reactive<SettingsForm>({
   host: '0.0.0.0',
-  port: 8200,
+  port: 8234,
   logLevel: 'info',
 })
 
@@ -50,7 +50,7 @@ function parseInteger(value: string | undefined, fallback: number): number {
 function formFromSettings(settings: Record<string, string>): SettingsForm {
   return {
     host: settings['web.host'] ?? '0.0.0.0',
-    port: parseInteger(settings['web.port'], 8200),
+    port: parseInteger(settings['web.port'], 8234),
     logLevel: settings['log.level'] ?? 'info',
   }
 }
