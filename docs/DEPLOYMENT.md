@@ -178,7 +178,7 @@ scripts/build.sh --skip-web      # 使用已提交的 web/dist
 scripts/build.ps1 -SkipWeb       # PowerShell 等价
 ```
 
-版本信息由 git tag/commit 通过 `-ldflags -X autobackup/internal/version.*` 注入；发布前建议打 tag（如 `V1.10`）再构建。
+版本信息由 git tag/commit 通过 `-ldflags -X autobackup/internal/version.*` 注入；发布前建议打 tag（如 `V1.11`）再构建。
 
 发布前检查：
 

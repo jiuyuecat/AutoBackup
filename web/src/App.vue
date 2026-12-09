@@ -5,6 +5,7 @@ import AppIcon from './components/AppIcon.vue'
 import AppSidebar from './components/AppSidebar.vue'
 import BannerView from './components/Banner.vue'
 import NotificationCenter from './components/NotificationCenter.vue'
+import ReconnectDialog from './components/ReconnectDialog.vue'
 import { fetchVersion } from './api/client'
 import {
   clearBanner,
@@ -142,5 +143,6 @@ onBeforeUnmount(() => {
     </div>
 
     <NotificationCenter />
+    <ReconnectDialog />
   </div>
 </template>
