@@ -1255,20 +1255,20 @@ code,
 
 .wizard-card {
   min-width: 0;
-  padding: 18px 4px 0;
+  padding: 40px 0 0;
 }
 
 .wizard-form {
   width: 100%;
-  max-width: 800px;
+  max-width: 440px;
   margin: 0 auto;
 }
 
 .form-section-title {
-  margin: 0 0 22px;
+  margin: 0 0 24px;
   color: var(--text);
-  font-size: 20px;
-  font-weight: 600;
+  font-size: 16px;
+  font-weight: 500;
 }
 
 .required-mark {
@@ -1312,19 +1312,19 @@ code,
 
 .field-label {
   color: var(--text);
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 500;
 }
 
 .text-input {
   width: 100%;
-  min-height: 34px;
-  padding: 7px 9px;
+  min-height: 39px;
+  padding: 8px 12px;
   border: 1px solid var(--border);
-  border-radius: 3px;
+  border-radius: 8px;
   background: #1b1b1d;
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 14px;
   transition: border-color 0.12s ease, box-shadow 0.12s ease;
 }
 
