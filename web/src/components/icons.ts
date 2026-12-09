@@ -38,7 +38,11 @@ export type IconName =
 export const ICON_PATHS: Record<IconName, string[]> = {
   home: ['M4 10.5 12 4l8 6.5', 'M6 9.5V20h12V9.5'],
   plus: ['M12 5v14', 'M5 12h14'],
-  restore: ['M20 11a8 8 0 1 0-2.3 6.7', 'M20 4v7h-7'],
+  restore: [
+    'M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8',
+    'M3 3v5h5',
+    'M12 7v5l4 2',
+  ],
   logs: ['M6 3h9l3 3v15H6z', 'M9 8h3', 'M9 12h6', 'M9 16h6'],
   settings: ['M4 7h16', 'M4 12h16', 'M4 17h16', 'M8 4v6', 'M16 9v6', 'M10 14v6'],
   info: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M12 11v5', 'M12 8h.01'],
