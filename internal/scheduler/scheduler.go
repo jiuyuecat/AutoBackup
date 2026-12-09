@@ -218,7 +218,6 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	s.wg.Add(1)
 	go s.loop(ctx)
 	s.signal()
-	s.logInfo("调度器已启动：任务并发执行，无并发上限")
 	return nil
 }
 

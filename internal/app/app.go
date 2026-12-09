@@ -98,7 +98,7 @@ func Run(ctx context.Context, opts Options) error {
 		}
 	}()
 
-	logger.Info("AutoBackup %s 启动 | 数据目录 %s", version.Version, dataDir)
+	logger.Info("AutoBackup %s 启动 | 程序运行目录 %s", version.Version, dataDir)
 	if opts.Console {
 		logger.Info("控制台日志已启用；按 Ctrl+C 停止服务")
 	}
@@ -185,7 +185,11 @@ func serveHTTP(ctx context.Context, logger *logfile.Logger, handler http.Handler
 	logger.Info("WebUI 已启动，请用浏览器访问: http://%s/", displayAddr(addr))
 	if host, port, splitErr := net.SplitHostPort(addr); splitErr == nil &&
 		(host == "" || host == "0.0.0.0" || host == "::") {
-		logger.Info("WebUI 监听所有网卡，局域网可用 http://<本机IP>:%s/ 访问", port)
+		if lanIP := localIPv4(); lanIP != "" {
+			logger.Info("WebUI 监听所有网卡，局域网可直接访问 http://%s:%s/", lanIP, port)
+		} else {
+			logger.Info("WebUI 监听所有网卡，请用本机局域网 IP 加端口 %s 访问", port)
+		}
 	}
 
 	select {

@@ -43,7 +43,7 @@ autobackup_windows_amd64.exe --data-dir=C:\ProgramData\AutoBackup --listen=127.0
 .\autobackup_windows_amd64.exe --data-dir="C:\ProgramData\AutoBackup"
 ```
 
-4. 启动日志会输出访问地址（默认 `http://<主机IP>:8200/`，本机可用 `http://127.0.0.1:8200/`）；程序不会自动打开浏览器，请手动访问。
+4. 启动日志会输出访问地址（本机 `http://127.0.0.1:8200/`；局域网地址会自动识别并显示实际 IP）；程序不会自动打开浏览器，请手动访问。
 
 ### 2.2 安装为 Windows 服务
 
@@ -177,7 +177,7 @@ scripts/build.sh --skip-web      # 使用已提交的 web/dist
 scripts/build.ps1 -SkipWeb       # PowerShell 等价
 ```
 
-版本信息由 git tag/commit 通过 `-ldflags -X autobackup/internal/version.*` 注入；发布前建议打 tag（如 `phase-6`）再构建。
+版本信息由 git tag/commit 通过 `-ldflags -X autobackup/internal/version.*` 注入；发布前建议打 tag（如 `V1.0`）再构建。
 
 发布前检查：
 

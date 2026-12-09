@@ -22,7 +22,7 @@
 
 ## 当前状态
 
-P0–P6 已完成并打 tag（`phase-0` ~ `phase-6`）。最终全量测试、race、21 个包 Linux/WSL 测试、双端构建与浏览器验收均通过；Windows 服务已在本机管理员 UAC 下完成安装/启动/停止/卸载验收，正式 Linux 发行版的 systemd 部署建议在目标机复验一次。
+P0–P6 已完成并打 tag（`phase-0` ~ `phase-6`），发布版本 `V1.0`。最终全量测试、race、21 个包 Linux/WSL 测试、双端构建与浏览器验收均通过；Windows 服务已在本机管理员 UAC 下完成安装/启动/停止/卸载验收，正式 Linux 发行版的 systemd 部署建议在目标机复验一次。
 详细设计与阶段计划见：
 
 - [开发规格与阶段计划](docs/DEVELOPMENT.md)
@@ -60,7 +60,7 @@ systemd 部署建议 `--data-dir=/var/lib/autobackup`；Windows 服务建议 `C:
 # Windows: bin\autobackup_windows_amd64.exe --data-dir="C:\ProgramData\AutoBackup"
 ```
 
-启动后终端会输出 WebUI 访问地址（默认监听所有网卡，端口 8200：本机 `http://127.0.0.1:8200/`，局域网 `http://<主机IP>:8200/`）；程序不会自动打开浏览器，请手动访问。在任务向导中创建第一个备份任务。
+启动后终端会输出 WebUI 访问地址（默认监听所有网卡，端口 8200：本机 `http://127.0.0.1:8200/`，局域网地址会自动识别并显示实际 IP）；程序不会自动打开浏览器，请手动访问。在任务向导中创建第一个备份任务。
 服务安装与升级见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
 ## 目录结构

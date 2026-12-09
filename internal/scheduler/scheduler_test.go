@@ -309,9 +309,8 @@ func TestDuplicateEnqueuePrevented(t *testing.T) {
 	scheduler := New(testOptions(store, clock, runner))
 	startScheduler(t, scheduler)
 
-	receiveTask(t, runner.started, 2*time.Second, "a")
-	waitFor(t, "b 开始运行", time.Second, func() bool {
-		return scheduler.Status("b") == statusRunning
+	waitFor(t, "两个任务开始运行", 2*time.Second, func() bool {
+		return scheduler.Status("a") == statusRunning && scheduler.Status("b") == statusRunning
 	})
 
 	if scheduler.Enqueue("a") {
