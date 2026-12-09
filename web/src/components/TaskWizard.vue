@@ -7,8 +7,7 @@ import { messageOf, refreshTasks, setBanner } from '../stores/app'
 import StepIndicator from './StepIndicator.vue'
 import StepDestination from './wizard/StepDestination.vue'
 import StepGeneral from './wizard/StepGeneral.vue'
-import StepOptions from './wizard/StepOptions.vue'
-import StepSchedule from './wizard/StepSchedule.vue'
+import StepScheduleOptions from './wizard/StepScheduleOptions.vue'
 import StepSource from './wizard/StepSource.vue'
 import {
   emptyForm,
@@ -44,8 +43,7 @@ const steps = [
   { key: 'general', label: '常规', desc: '名称与类型' },
   { key: 'source', label: '数据源', desc: '目录与过滤' },
   { key: 'destination', label: '目标', desc: '备份目录' },
-  { key: 'schedule', label: '计划', desc: '触发时间' },
-  { key: 'options', label: '选项', desc: '保留策略' },
+  { key: 'schedule_options', label: '计划与选项', desc: '触发与保留' },
 ]
 
 const visitedSteps = ref<number[]>([])
@@ -166,8 +164,9 @@ async function handleServerError(err: unknown): Promise<void> {
     const field = normalizeServerField(err.field)
     errors.value = { ...errors.value, [field]: err.message }
   }
-  if (err.step !== undefined && err.step >= 1 && err.step <= steps.length) {
-    step.value = err.step - 1
+  // 服务端仍按 5 步返回（计划=4、选项=5），合并后统一映射到最后一步。
+  if (err.step !== undefined && err.step >= 1) {
+    step.value = Math.min(err.step - 1, steps.length - 1)
   } else if (err.field !== undefined && err.field !== '') {
     step.value = stepForField(err.field)
   }
@@ -242,8 +241,7 @@ onMounted(() => {
           <StepGeneral v-if="step === 0" :form="form" :errors="displayErrors" :is-edit="isEdit" />
           <StepSource v-else-if="step === 1" :form="form" :errors="displayErrors" />
           <StepDestination v-else-if="step === 2" :form="form" :errors="displayErrors" />
-          <StepSchedule v-else-if="step === 3" :form="form" :errors="displayErrors" />
-          <StepOptions v-else :form="form" :errors="displayErrors" />
+          <StepScheduleOptions v-else :form="form" :errors="displayErrors" />
 
           <div class="wizard-actions">
             <button type="button" class="btn btn-ghost" :disabled="saving" @click="cancel">

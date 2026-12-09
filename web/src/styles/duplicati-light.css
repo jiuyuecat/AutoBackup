@@ -1104,15 +1104,16 @@ html[data-theme="light"] .tasklist {
   border-top-color: var(--border-soft);
 }
 
-html[data-theme="light"] .task-row {
-  border-bottom-color: var(--border-soft);
+html[data-theme="light"] .task-item {
+  border-color: var(--border-soft);
+  background: var(--panel);
 }
 
 html[data-theme="light"] .task-head:hover {
   background: #f7f8fa;
 }
 
-html[data-theme="light"] .task-row.open > .task-head {
+html[data-theme="light"] .task-item.open > .task-head {
   background: #f2f5fa;
 }
 
@@ -1144,7 +1145,7 @@ html[data-theme="light"] .task-chevron {
   color: var(--muted);
 }
 
-html[data-theme="light"] .task-row.open .task-chevron {
+html[data-theme="light"] .task-item.open .task-chevron {
   color: var(--accent-2);
 }
 

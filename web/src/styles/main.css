@@ -485,16 +485,6 @@ code,
   flex-shrink: 0;
 }
 
-.app-main-fixed .task-card {
-  flex: 0 1 auto;
-  min-height: 320px;
-  max-height: calc(100vh - 300px);
-}
-
-.app-main-fixed .task-card .empty-state {
-  padding: 24px 20px;
-}
-
 .app-main-fixed .warning-list {
   max-height: 90px;
 }

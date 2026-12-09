@@ -189,34 +189,36 @@ async function confirmDelete(): Promise<void> {
       </button>
     </div>
 
-    <section class="card task-card" aria-labelledby="backups-title">
-      <div class="task-card-body">
-        <div v-if="rows.length === 0 && store.tasksLoading" class="empty-state">
+    <section class="backups-list" aria-labelledby="backups-title">
+      <div v-if="rows.length === 0 && store.tasksLoading" class="card backups-empty">
+        <div class="empty-state">
           <span class="empty-icon"><AppIcon name="loader" :size="26" /></span>
           <h3>正在加载任务…</h3>
         </div>
+      </div>
 
-        <div v-else-if="rows.length === 0" class="empty-state">
+      <div v-else-if="rows.length === 0" class="card backups-empty">
+        <div class="empty-state">
           <h3>未找到备份</h3>
           <button type="button" class="btn btn-primary empty-create" @click="openNew">
             点击立即创建一个备份
             <AppIcon name="plus" :size="24" />
           </button>
         </div>
-
-        <TaskList
-          v-else
-          :rows="rows"
-          :active="activeRows"
-          :busy="busy"
-          @run="handleRun"
-          @cancel="handleCancel"
-          @edit="openEdit"
-          @delete="requestDelete"
-          @restore="openRestore"
-          @logs="openLogs"
-        />
       </div>
+
+      <TaskList
+        v-else
+        :rows="rows"
+        :active="activeRows"
+        :busy="busy"
+        @run="handleRun"
+        @cancel="handleCancel"
+        @edit="openEdit"
+        @delete="requestDelete"
+        @restore="openRestore"
+        @logs="openLogs"
+      />
     </section>
 
     <ConfirmDialog
@@ -355,14 +357,14 @@ async function confirmDelete(): Promise<void> {
   transform: rotate(180deg);
 }
 
-.task-card {
+.backups-list {
   display: flex;
-  flex: 0 1 auto;
+  flex: 1;
   flex-direction: column;
-  min-height: 320px;
-  max-height: calc(100vh - 300px);
-  overflow: hidden;
-  padding: 0;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .backups-head {
@@ -390,12 +392,12 @@ async function confirmDelete(): Promise<void> {
   padding: 0;
 }
 
-.task-card-body {
+.backups-empty {
   display: flex;
-  flex: 1;
+  flex: 1 0 auto;
   flex-direction: column;
-  min-height: 0;
-  overflow-y: auto;
+  min-height: 200px;
+  padding: 0;
 }
 
 .empty-state {

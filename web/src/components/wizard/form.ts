@@ -205,11 +205,11 @@ export function stepForField(field: string): number {
     return 2
   }
   if (key.startsWith('schedule')) return 3
-  if (key.startsWith('keep') || key === 'auto_delete') return 4
+  if (key.startsWith('keep') || key === 'auto_delete') return 3
   if (key.includes('source') || key.includes('depth')) return 1
   if (key.includes('target') || key.includes('compression')) return 2
   if (key.includes('schedule') || key.includes('days')) return 3
-  if (key.includes('keep') || key.includes('auto_delete')) return 4
+  if (key.includes('keep') || key.includes('auto_delete')) return 3
   return 0
 }
 
@@ -345,7 +345,7 @@ export function validateForm(form: TaskForm): ValidationResult {
   const firstStep =
     fields.length === 0
       ? 0
-      : fields.reduce((min, field) => Math.min(min, stepForField(field)), 4)
+      : fields.reduce((min, field) => Math.min(min, stepForField(field)), 3)
 
   return { errors, firstStep }
 }
@@ -405,6 +405,6 @@ export function validateLiveForm(form: TaskForm): ValidationResult {
   const firstStep =
     fields.length === 0
       ? 0
-      : fields.reduce((min, field) => Math.min(min, stepForField(field)), 4)
+      : fields.reduce((min, field) => Math.min(min, stepForField(field)), 3)
   return { errors, firstStep }
 }

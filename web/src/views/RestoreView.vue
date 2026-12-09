@@ -22,10 +22,9 @@ import type {
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import StepIndicator from '../components/StepIndicator.vue'
 import StepConfirm from '../components/restore/StepConfirm.vue'
-import StepContent from '../components/restore/StepContent.vue'
 import StepTarget from '../components/restore/StepTarget.vue'
 import StepTask from '../components/restore/StepTask.vue'
-import StepVersion from '../components/restore/StepVersion.vue'
+import StepVersionContent from '../components/restore/StepVersionContent.vue'
 import { messageOf } from '../stores/app'
 import {
   isAbsoluteRestorePath,
@@ -36,8 +35,7 @@ import {
 
 const steps = [
   { key: 'task', label: '任务', desc: '选择备份任务' },
-  { key: 'version', label: '版本', desc: '选择恢复点' },
-  { key: 'content', label: '内容', desc: '整版本或选择' },
+  { key: 'version', label: '版本与内容', desc: '版本与恢复范围' },
   { key: 'target', label: '目标', desc: '目录与冲突' },
   { key: 'run', label: '执行', desc: '确认与进度' },
 ]
@@ -202,10 +200,6 @@ function validateStep(index: number): string {
     return versionsLoading.value ? '版本列表仍在加载，请稍候。' : '请选择要恢复的版本。'
   }
   if (index === 2) {
-    // incremental 未勾选路径时服务端按整版本处理，界面已给出提示。
-    return ''
-  }
-  if (index === 3) {
     const dir = targetDir.value.trim()
     if (dir === '') return '请输入恢复目标目录。'
     if (!isAbsoluteRestorePath(dir)) {
@@ -217,7 +211,8 @@ function validateStep(index: number): string {
 }
 
 function validateAll(): boolean {
-  for (let index = 0; index < 4; index += 1) {
+  // 执行步只展示进度，不参与提交前校验。
+  for (let index = 0; index < steps.length - 1; index += 1) {
     const message = validateStep(index)
     if (message !== '') {
       step.value = index
@@ -453,7 +448,7 @@ onBeforeUnmount(() => {
     />
 
     <div class="wizard-card">
-      <div v-if="stepError && step !== 3" class="inline-banner" role="alert">
+      <div v-if="stepError && step !== 2" class="inline-banner" role="alert">
         {{ stepError }}
       </div>
 
@@ -463,27 +458,23 @@ onBeforeUnmount(() => {
         :tasks="tasks"
         :loading="tasksLoading"
       />
-      <StepVersion
+      <StepVersionContent
         v-else-if="step === 1"
         v-model:selected-key="versionKey"
+        v-model:scope="scope"
+        v-model:paths="selectedPaths"
         :versions="versions"
         :loading="versionsLoading"
         :error="versionError"
         :action-error="deleteError"
         :deleting-id="deletingVersionId"
+        :task-id="taskId"
+        :selected-version="selectedVersion"
         @retry="loadVersions"
         @delete="requestDelete"
       />
-      <StepContent
-        v-else-if="step === 2 && selectedVersion"
-        v-model:scope="scope"
-        v-model:paths="selectedPaths"
-        :task-id="taskId"
-        :version="selectedVersion"
-      />
-      <div v-else-if="step === 2" class="empty">请先在“版本”步骤选择要恢复的版本。</div>
       <StepTarget
-        v-else-if="step === 3"
+        v-else-if="step === 2"
         v-model="targetDir"
         v-model:conflict="conflict"
         :backup-target="selectedTask?.target_path ?? ''"
