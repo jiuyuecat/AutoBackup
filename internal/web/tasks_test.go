@@ -362,19 +362,19 @@ func TestTaskCreateValidation(t *testing.T) {
 			name:   "相对源路径",
 			mutate: func(_ *testing.T, dto *taskDTO) { dto.SourcePath = "relative/source" },
 			field:  "source_path",
-			step:   3,
+			step:   2,
 		},
 		{
 			name:   "相对目标路径",
 			mutate: func(_ *testing.T, dto *taskDTO) { dto.TargetPath = "relative/target" },
 			field:  "target_path",
-			step:   2,
+			step:   3,
 		},
 		{
 			name:   "目标路径是文件",
 			mutate: func(t *testing.T, dto *taskDTO) { dto.TargetPath = filepath.Join(dto.SourcePath, "file.txt") },
 			field:  "target_path",
-			step:   2,
+			step:   3,
 		},
 		{
 			name:   "非法任务类型",
@@ -412,7 +412,7 @@ func TestTaskCreateValidation(t *testing.T) {
 				dto.Filters = []filterDTO{{Kind: config.FilterKindExclude, Pattern: "("}}
 			},
 			field: "filters",
-			step:  3,
+			step:  2,
 		},
 		{
 			name: "非法过滤器类型",
@@ -420,19 +420,19 @@ func TestTaskCreateValidation(t *testing.T) {
 				dto.Filters = []filterDTO{{Kind: "glob", Pattern: "*.txt"}}
 			},
 			field: "filters",
-			step:  3,
+			step:  2,
 		},
 		{
 			name:   "负数深度",
 			mutate: func(_ *testing.T, dto *taskDTO) { dto.Depth = -1 },
 			field:  "depth",
-			step:   3,
+			step:   2,
 		},
 		{
 			name:   "压缩级别越界",
 			mutate: func(_ *testing.T, dto *taskDTO) { dto.CompressionLevel = 10 },
 			field:  "compression_level",
-			step:   2,
+			step:   3,
 		},
 		{
 			name: "增量块大小为 0",
@@ -441,7 +441,7 @@ func TestTaskCreateValidation(t *testing.T) {
 				dto.Blocksize = 0
 			},
 			field: "blocksize",
-			step:  2,
+			step:  3,
 		},
 		{
 			name: "非法保留时间",
@@ -462,7 +462,7 @@ func TestTaskCreateValidation(t *testing.T) {
 			name:   "源与目标相同",
 			mutate: func(_ *testing.T, dto *taskDTO) { dto.TargetPath = dto.SourcePath },
 			field:  "target_path",
-			step:   2,
+			step:   3,
 		},
 		{
 			name: "目标位于源内",
@@ -473,7 +473,7 @@ func TestTaskCreateValidation(t *testing.T) {
 				}
 			},
 			field: "target_path",
-			step:  2,
+			step:  3,
 		},
 		{
 			name: "源位于目标内",
@@ -485,7 +485,7 @@ func TestTaskCreateValidation(t *testing.T) {
 				}
 			},
 			field: "source_path",
-			step:  3,
+			step:  2,
 		},
 	}
 

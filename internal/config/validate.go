@@ -59,9 +59,9 @@ func ValidateTask(t Task) error {
 	}
 	for i, f := range t.Filters {
 		switch f.Kind {
-		case FilterKindInclude, FilterKindExclude:
+		case FilterKindInclude, FilterKindExclude, FilterKindExcludeDir:
 		default:
-			return fmt.Errorf("第 %d 个过滤器类型 %q 无效：必须是 include 或 exclude", i+1, f.Kind)
+			return fmt.Errorf("第 %d 个过滤器类型 %q 无效：必须是 include、exclude 或 exclude_dir", i+1, f.Kind)
 		}
 	}
 	return nil

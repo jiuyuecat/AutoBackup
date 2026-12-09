@@ -3,10 +3,12 @@ import { ref } from 'vue'
 import type { RestoreConflict } from '../../api/types'
 import FsPicker from '../FsPicker.vue'
 
-defineProps<{
+const props = defineProps<{
   modelValue: string
   conflict: RestoreConflict
   backupTarget: string
+  sourcePath: string
+  exportHref: string
   error: string
 }>()
 
@@ -20,6 +22,12 @@ const pickerOpen = ref(false)
 function applyTarget(path: string): void {
   emit('update:modelValue', path)
   pickerOpen.value = false
+}
+
+function useOriginalPath(): void {
+  const source = props.sourcePath.trim()
+  if (source === '') return
+  emit('update:modelValue', source)
 }
 
 const conflictOptions: { value: RestoreConflict; title: string; desc: string }[] = [
@@ -49,11 +57,30 @@ function onInput(event: Event): void {
           @input="onInput"
         />
         <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
+        <button
+          type="button"
+          class="btn btn-ghost"
+          :disabled="sourcePath.trim() === ''"
+          title="把恢复目标设为任务的源目录"
+          @click="useOriginalPath"
+        >
+          使用原路径
+        </button>
       </div>
       <div v-if="error" class="field-error">{{ error }}</div>
       <div v-else class="hint">
         必须是绝对路径：Windows 盘符（如 D:\restore）或 / 开头（如 /srv/restore）。
+        <template v-if="sourcePath">
+          “使用原路径”会把恢复目标设为任务源目录 {{ sourcePath }}，请确认冲突策略。
+        </template>
       </div>
+    </div>
+
+    <div v-if="exportHref" class="target-export">
+      <a class="btn btn-ghost" :href="exportHref" target="_blank" rel="noopener">
+        导出此版本为 zip
+      </a>
+      <span class="hint">将当前版本全部文件打包成一个 zip 下载，不需要填写恢复目标。</span>
     </div>
 
     <div v-if="backupTarget" class="panel-note">
@@ -95,3 +122,13 @@ function onInput(event: Event): void {
     />
   </div>
 </template>
+
+<style scoped>
+.target-export {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: -2px 0 14px;
+}
+</style>

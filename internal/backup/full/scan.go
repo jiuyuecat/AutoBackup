@@ -12,14 +12,17 @@ import (
 	"autobackup/internal/config"
 )
 
-// filterSet 是编译后的 include/exclude 正则集合。
+// filterSet 是编译后的过滤器正则集合。
 //
-// 语义与 reference/autobackup/core/engine.py 一致：正则使用“查找”而非整串
-// 匹配（Python re.search / Go MatchString），区分大小写；匹配对象是相对
-// 源目录、以 "/" 分隔的文件路径；只作用于文件，不过滤目录。
+// include/exclude 语义与 reference/autobackup/core/engine.py 一致：正则使用
+// “查找”而非整串匹配（Python re.search / Go MatchString），区分大小写；匹配
+// 对象是相对源目录、以 "/" 分隔的文件路径；只作用于文件，不过滤目录。
+// exclude_dir 单独作用于目录：匹配对象是相对源目录、以 "/" 分隔且无结尾
+// "/" 的目录路径，命中后整棵子树不扫描、不写入 zip。
 type filterSet struct {
-	include []*regexp.Regexp
-	exclude []*regexp.Regexp
+	include     []*regexp.Regexp
+	exclude     []*regexp.Regexp
+	excludeDirs []*regexp.Regexp
 }
 
 func compileFilters(filters []config.Filter) (*filterSet, error) {
@@ -34,14 +37,16 @@ func compileFilters(filters []config.Filter) (*filterSet, error) {
 			set.include = append(set.include, re)
 		case config.FilterKindExclude:
 			set.exclude = append(set.exclude, re)
+		case config.FilterKindExcludeDir:
+			set.excludeDirs = append(set.excludeDirs, re)
 		default:
-			return nil, fmt.Errorf("过滤器类型无效 %q：必须是 include 或 exclude", filter.Kind)
+			return nil, fmt.Errorf("过滤器类型无效 %q：必须是 include、exclude 或 exclude_dir", filter.Kind)
 		}
 	}
 	return set, nil
 }
 
-// match 判断相对路径是否应被备份。
+// match 判断相对路径的文件是否应被备份。
 func (f *filterSet) match(relPath string) bool {
 	if len(f.include) > 0 {
 		matched := false
@@ -61,6 +66,17 @@ func (f *filterSet) match(relPath string) bool {
 		}
 	}
 	return true
+}
+
+// excludeDir 报告相对目录路径是否命中 exclude_dir。调用方只在处理目录
+// 条目时使用；源目录根（relDir == ""）由调用方保证不检查。
+func (f *filterSet) excludeDir(relDir string) bool {
+	for _, re := range f.excludeDirs {
+		if re.MatchString(relDir) {
+			return true
+		}
+	}
+	return false
 }
 
 type scanStats struct {
@@ -154,6 +170,11 @@ func (e *Engine) walkDir(ctx context.Context, absDir, relDir string, depth, maxD
 		}
 
 		if info.IsDir() {
+			// exclude_dir 只匹配目录；命中后整棵子树不递归、不写 zip。
+			// 这里的 rel 永远非空，源目录根不会走到这个分支。
+			if filters.excludeDir(rel) {
+				continue
+			}
 			if maxDepth != 0 && depth >= maxDepth {
 				continue
 			}

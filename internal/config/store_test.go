@@ -48,8 +48,8 @@ func TestOpenCreatesSchemaAndIsIdempotent(t *testing.T) {
 	if err := s1.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("查询迁移记录失败: %v", err)
 	}
-	if count != 4 {
-		t.Fatalf("迁移记录数 = %d, 期望 4", count)
+	if count != 5 {
+		t.Fatalf("迁移记录数 = %d, 期望 5", count)
 	}
 	var appliedAt string
 	if err := s1.db.QueryRow(
@@ -98,8 +98,8 @@ func TestOpenCreatesSchemaAndIsIdempotent(t *testing.T) {
 	if err := s2.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("再次查询迁移记录失败: %v", err)
 	}
-	if count != 4 {
-		t.Fatalf("再次 Open 后迁移记录数 = %d, 期望 4", count)
+	if count != 5 {
+		t.Fatalf("再次 Open 后迁移记录数 = %d, 期望 5", count)
 	}
 }
 
@@ -178,5 +178,27 @@ func TestSettingsPersistAndRestoreMissingDefaults(t *testing.T) {
 	}
 	if got["log.level"] != "info" {
 		t.Fatalf("log.level = %q, 期望缺失默认值被补齐为 info", got["log.level"])
+	}
+}
+
+// TestValidateTaskFilterKinds 覆盖三类过滤器 kind：include/exclude/exclude_dir
+// 通过校验，其他值仍被拒绝。
+func TestValidateTaskFilterKinds(t *testing.T) {
+	base := newTestTask(t, "filter-kinds")
+
+	for _, kind := range []string{FilterKindInclude, FilterKindExclude, FilterKindExcludeDir} {
+		task := base
+		task.Filters = []Filter{{Kind: kind, Pattern: "^map$", Ord: 1}}
+		if err := ValidateTask(task); err != nil {
+			t.Fatalf("过滤器类型 %q 应通过校验: %v", kind, err)
+		}
+	}
+
+	for _, kind := range []string{"", "skip", "included"} {
+		task := base
+		task.Filters = []Filter{{Kind: kind, Pattern: "^map$", Ord: 1}}
+		if err := ValidateTask(task); err == nil {
+			t.Fatalf("过滤器类型 %q 应被拒绝", kind)
+		}
 	}
 }

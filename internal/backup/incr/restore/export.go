@@ -1,0 +1,423 @@
+package restore
+
+// 本文件把一个增量备份版本重新打包成单个 zip 流，供 Web 下载使用。
+//
+// 与 Restore 的区别：这里不写目标目录，而是按版本内的相对路径直接写 zip
+// 条目，目录条目以 "/" 结尾，符号链接以 os.ModeSymlink 条目保存链接目标，
+// 普通文件保留 mode 与 mtime。所有块仍然来自 dblock，并按索引记录校验
+// SHA256；文件的 blockset.full_hash 也会在写完后校验。任何块缺失或哈希
+// 不一致都返回 error，由调用方中断下载，避免交付损坏的导出文件。
+//
+// 该流程只读索引库与卷：每次调用打开独立的 DB 与 blockStore，不修改任何
+// 记录或卷文件。
+
+import (
+	"archive/zip"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/fsutil"
+	"autobackup/internal/logfile"
+)
+
+// ExportOptions 是增量版本导出的配置。
+//
+// TargetDir 是任务的备份目标目录（dblock 所在目录），不是下载目的地。
+// VersionID 为 0 表示最新版本。
+type ExportOptions struct {
+	IndexDir  string // {data-dir}/index
+	TaskID    string
+	TargetDir string // 备份目标目录
+	VersionID int64  // 0=最新
+	Log       *logfile.Logger
+}
+
+// ExportResult 汇总一次导出的结果。
+//
+// Files/Bytes 只统计成功写入 zip 的普通文件（目录与符号链接不计入）。
+// Warnings 记录被跳过的非法/未知条目以及元数据异常。
+type ExportResult struct {
+	Files    int64
+	Bytes    int64
+	Warnings []string
+}
+
+// ExportZip 把指定版本完整写入 w，返回统计结果。
+//
+// 预检失败（参数为空、索引库不存在、版本不存在、备份目录不可用）在写入
+// 任何 zip 字节之前返回 error；块缺失、块哈希不符、整文件哈希不符等数据
+// 错误会导致写出中途返回 error。ctx 取消返回 ctx.Err()。
+func ExportZip(ctx context.Context, opts ExportOptions, w io.Writer) (ExportResult, error) {
+	if ctx == nil {
+		return ExportResult{}, errors.New("context 不能为空")
+	}
+	if w == nil {
+		return ExportResult{}, errors.New("导出目标不能为空")
+	}
+	if err := ctx.Err(); err != nil {
+		return ExportResult{}, err
+	}
+
+	run, err := newExportRun(ctx, opts)
+	if err != nil {
+		return ExportResult{}, err
+	}
+	defer run.close()
+
+	zw := zip.NewWriter(w)
+	writeErr := run.write(ctx, zw)
+	// 出错也要 Close，让已经写入的条目带上完整大小/CRC；调用方会丢弃
+	// 不完整的下载流。
+	closeErr := zw.Close()
+	if writeErr != nil {
+		return run.result, writeErr
+	}
+	if closeErr != nil {
+		return run.result, fmt.Errorf("关闭导出 zip 失败: %w", closeErr)
+	}
+	return run.result, nil
+}
+
+// exportRun 汇总一次导出的可变状态；单 goroutine 使用。
+type exportRun struct {
+	db      *index.DB
+	taskID  string
+	fileSet *index.FileSet
+	log     *logfile.Logger
+
+	entries []index.FileLookup
+	blocks  *blockStore
+	result  ExportResult
+}
+
+// newExportRun 完成参数校验、索引库打开、版本解析与备份目录检查。
+func newExportRun(ctx context.Context, opts ExportOptions) (*exportRun, error) {
+	if strings.TrimSpace(opts.IndexDir) == "" {
+		return nil, errors.New("索引目录不能为空")
+	}
+	if strings.TrimSpace(opts.TaskID) == "" {
+		return nil, errors.New("任务 ID 不能为空")
+	}
+	if strings.TrimSpace(opts.TargetDir) == "" {
+		return nil, errors.New("备份目标目录不能为空")
+	}
+	if opts.VersionID < 0 {
+		return nil, fmt.Errorf("版本 ID %d 无效：不能为负数", opts.VersionID)
+	}
+
+	// 与恢复一致：索引库不存在时直接报错，不通过 index.Open 创建空库。
+	dbPath := filepath.Join(opts.IndexDir, opts.TaskID+".db")
+	if _, err := os.Stat(dbPath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("任务 %s 的索引库不存在: %s", opts.TaskID, dbPath)
+		}
+		return nil, fmt.Errorf("检查索引库失败 %s: %w", dbPath, err)
+	}
+	db, err := index.Open(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	closeDB := func() { _ = db.Close() }
+
+	fileSet, err := resolveExportFileSet(ctx, db, opts.TaskID, opts.VersionID)
+	if err != nil {
+		closeDB()
+		return nil, err
+	}
+	entries, err := db.ListFileLookupsByFileSet(ctx, fileSet.ID)
+	if err != nil {
+		closeDB()
+		return nil, err
+	}
+	volumeDir, err := prepareVolumeDir(opts.TargetDir)
+	if err != nil {
+		closeDB()
+		return nil, err
+	}
+
+	return &exportRun{
+		db:      db,
+		taskID:  opts.TaskID,
+		fileSet: fileSet,
+		log:     opts.Log,
+		entries: entries,
+		blocks:  newBlockStore(volumeDir),
+		result:  ExportResult{Warnings: []string{}},
+	}, nil
+}
+
+// resolveExportFileSet 解析目标版本：0 表示最新版本。
+func resolveExportFileSet(ctx context.Context, db *index.DB, taskID string, versionID int64) (*index.FileSet, error) {
+	if versionID == 0 {
+		fileSet, err := db.LatestFileSet(ctx)
+		if errors.Is(err, index.ErrNotFound) {
+			return nil, fmt.Errorf("任务 %s 没有可导出的版本", taskID)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return fileSet, nil
+	}
+
+	fileSet, err := db.GetFileSet(ctx, versionID)
+	if errors.Is(err, index.ErrNotFound) {
+		return nil, fmt.Errorf("版本 %d 不存在", versionID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return fileSet, nil
+}
+
+// close 释放索引库与打开的 dblock 句柄。
+func (r *exportRun) close() {
+	if r.blocks != nil {
+		r.blocks.close()
+	}
+	if r.db != nil {
+		if err := r.db.Close(); err != nil && r.log != nil {
+			r.log.Warn("关闭索引库失败: %v", err)
+		}
+	}
+}
+
+// write 按 path 顺序把全部条目写入 zip。
+func (r *exportRun) write(ctx context.Context, zw *zip.Writer) error {
+	started := time.Now()
+	r.info("[导出] 版本 %d（%s），共 %d 个条目", r.fileSet.ID, r.fileSet.Timestamp, len(r.entries))
+
+	for _, entry := range r.entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := r.writeEntry(ctx, zw, entry); err != nil {
+			return err
+		}
+	}
+
+	elapsed := time.Since(started)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	r.info("[%s] 导出完成 — %d files, 用时 %s", r.taskID, r.result.Files, formatElapsed(elapsed))
+	return nil
+}
+
+// writeEntry 分派一个版本条目。非法/未知条目跳过并告警；块或哈希错误返回
+// error 中断导出。
+func (r *exportRun) writeEntry(ctx context.Context, zw *zip.Writer, entry index.FileLookup) error {
+	rel, err := normalizeExportPath(entry.Path)
+	if err != nil {
+		r.warnf("导出路径 %q 非法，已跳过: %v", entry.Path, err)
+		return nil
+	}
+
+	meta, metaErr := parseMeta(entry.MetaJSON)
+	if metaErr != nil {
+		r.warnf("解析 %q 的元数据失败，使用默认元数据: %v", entry.Path, metaErr)
+	}
+
+	switch entry.Type {
+	case "dir":
+		return r.writeDir(zw, rel, entry, meta)
+	case "symlink":
+		return r.writeSymlink(zw, rel, entry, meta)
+	case "file":
+		return r.writeFile(ctx, zw, rel, entry, meta)
+	default:
+		r.warnf("条目 %q 的类型 %q 未知，已跳过", entry.Path, entry.Type)
+		return nil
+	}
+}
+
+// writeDir 写入目录条目（名称以 "/" 结尾）。
+func (r *exportRun) writeDir(zw *zip.Writer, rel string, entry index.FileLookup, meta fsutil.Meta) error {
+	header := &zip.FileHeader{Name: rel + "/", Method: zip.Store}
+	header.SetMode(os.ModeDir | exportPerm(meta, 0o755))
+	exportSetMtime(header, meta, entry)
+	if _, err := zw.CreateHeader(header); err != nil {
+		return fmt.Errorf("写入目录条目 %s 失败: %w", entry.Path, err)
+	}
+	return nil
+}
+
+// writeSymlink 写入符号链接条目：条目内容就是链接目标，mode 带 ModeSymlink。
+func (r *exportRun) writeSymlink(zw *zip.Writer, rel string, entry index.FileLookup, meta fsutil.Meta) error {
+	if entry.LinkTarget == "" {
+		r.warnf("符号链接 %s 缺少目标，已跳过", entry.Path)
+		return nil
+	}
+	header := &zip.FileHeader{Name: rel, Method: zip.Store}
+	header.SetMode(os.ModeSymlink | exportPerm(meta, 0o777))
+	exportSetMtime(header, meta, entry)
+	writer, err := zw.CreateHeader(header)
+	if err != nil {
+		return fmt.Errorf("写入符号链接条目 %s 失败: %w", entry.Path, err)
+	}
+	if _, err := io.WriteString(writer, entry.LinkTarget); err != nil {
+		return fmt.Errorf("写入符号链接 %s 的目标失败: %w", entry.Path, err)
+	}
+	return nil
+}
+
+// writeFile 写入普通文件：按 blockset 顺序读取并校验每个块，再校验整文件
+// SHA256。空文件写空条目；大小非 0 但没有 blockset 的异常记录写入空条目
+// 并告警。
+func (r *exportRun) writeFile(ctx context.Context, zw *zip.Writer, rel string, entry index.FileLookup, meta fsutil.Meta) error {
+	header := &zip.FileHeader{Name: rel, Method: zip.Deflate}
+	header.SetMode(exportPerm(meta, 0o644))
+	exportSetMtime(header, meta, entry)
+	writer, err := zw.CreateHeader(header)
+	if err != nil {
+		return fmt.Errorf("写入文件条目 %s 失败: %w", entry.Path, err)
+	}
+
+	if entry.BlocksetID == 0 {
+		if entry.Size > 0 {
+			r.warnf("文件 %s 的大小为 %d 但缺少块序列，已写入空文件", entry.Path, entry.Size)
+		}
+		r.result.Files++
+		return nil
+	}
+
+	blockSet, err := r.db.GetBlockSet(ctx, entry.BlocksetID)
+	if err != nil {
+		return fmt.Errorf("读取文件 %s 的块序列 %d 失败: %w", entry.Path, entry.BlocksetID, err)
+	}
+	if entry.Size != blockSet.Length {
+		r.warnf("文件 %s 的索引大小 %d 与块序列长度 %d 不一致", entry.Path, entry.Size, blockSet.Length)
+	}
+	if blockSet.Length == 0 {
+		if blockSet.FullHash != "" {
+			emptySum := sha256.Sum256(nil)
+			actual := base64.RawURLEncoding.EncodeToString(emptySum[:])
+			if actual != blockSet.FullHash {
+				return fmt.Errorf("文件 %s 内容校验失败：期望 %s，实际 %s", entry.Path, blockSet.FullHash, actual)
+			}
+		}
+		r.result.Files++
+		return nil
+	}
+
+	entries, err := r.db.ListBlockSetEntries(ctx, blockSet.ID)
+	if err != nil {
+		return fmt.Errorf("读取块序列 %d 的块列表失败: %w", blockSet.ID, err)
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("块序列 %d 的长度为 %d，但没有任何块记录", blockSet.ID, blockSet.Length)
+	}
+
+	hasher := sha256.New()
+	out := io.MultiWriter(writer, hasher)
+
+	var written int64
+	for _, blockSetEntry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		block, err := r.db.GetBlock(ctx, blockSetEntry.BlockID)
+		if err != nil {
+			return fmt.Errorf("读取文件 %s 的块记录 %d 失败: %w", entry.Path, blockSetEntry.BlockID, err)
+		}
+		data, err := r.blocks.readBlock(ctx, r.db, block)
+		if err != nil {
+			return fmt.Errorf("导出文件 %s 失败: %w", entry.Path, err)
+		}
+		if _, err := out.Write(data); err != nil {
+			return fmt.Errorf("写入文件 %s 失败: %w", entry.Path, err)
+		}
+		written += int64(len(data))
+	}
+
+	if written != blockSet.Length {
+		return fmt.Errorf("文件 %s 的块序列 %d 长度 %d 与实际块总大小 %d 不一致",
+			entry.Path, blockSet.ID, blockSet.Length, written)
+	}
+	if actual := base64.RawURLEncoding.EncodeToString(hasher.Sum(nil)); actual != blockSet.FullHash {
+		return fmt.Errorf("文件 %s 内容校验失败：期望 %s，实际 %s", entry.Path, blockSet.FullHash, actual)
+	}
+
+	r.result.Files++
+	r.result.Bytes += written
+	return nil
+}
+
+// exportPerm 返回条目的权限位；元数据缺失或为 0 时使用默认值。
+func exportPerm(meta fsutil.Meta, fallback os.FileMode) os.FileMode {
+	if meta.Mode != 0 {
+		return os.FileMode(meta.Mode).Perm()
+	}
+	return fallback
+}
+
+// exportSetMtime 写入修改时间。优先使用 meta.mtime_ns，缺失时退回清单的
+// mtime_ns；zip 的扩展时间戳会保留秒级精度的绝对时间。
+func exportSetMtime(header *zip.FileHeader, meta fsutil.Meta, entry index.FileLookup) {
+	mtimeNS := meta.MtimeNS
+	if mtimeNS == 0 {
+		mtimeNS = entry.MtimeNS
+	}
+	if mtimeNS > 0 {
+		header.Modified = time.Unix(0, mtimeNS)
+	}
+}
+
+// normalizeExportPath 校验 zip 条目名：必须是 "/" 分隔的相对路径，拒绝
+// 空段、"."/".."、绝对路径、盘符与反斜杠。zip 是跨平台归档，这里不套用
+// 当前平台的保留名规则，避免导出其他系统备份时丢失合法条目。
+func normalizeExportPath(path string) (string, error) {
+	if path == "" {
+		return "", errors.New("路径不能为空")
+	}
+	if strings.ContainsRune(path, 0) {
+		return "", errors.New("路径包含 NUL 字符")
+	}
+	if strings.Contains(path, `\`) {
+		return "", errors.New(`路径包含反斜杠，清单必须使用 "/" 分隔`)
+	}
+	if strings.HasPrefix(path, "/") {
+		return "", errors.New("路径不能是绝对路径")
+	}
+	if len(path) >= 2 && path[1] == ':' {
+		return "", errors.New("路径不能包含盘符")
+	}
+
+	segments := strings.Split(path, "/")
+	for _, segment := range segments {
+		switch segment {
+		case "":
+			return "", errors.New("路径包含空段")
+		case ".":
+			return "", errors.New("路径包含 \".\" 段")
+		case "..":
+			return "", errors.New("路径包含 \"..\" 段")
+		}
+	}
+	return strings.Join(segments, "/"), nil
+}
+
+// warnf 记录一条警告并写 WARN 日志。
+func (r *exportRun) warnf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	r.result.Warnings = append(r.result.Warnings, msg)
+	if r.log != nil {
+		r.log.Warn("%s", msg)
+	}
+}
+
+// info 写 INFO 日志；Log 为 nil 时忽略。
+func (r *exportRun) info(format string, args ...any) {
+	if r.log != nil {
+		r.log.Info(format, args...)
+	}
+}

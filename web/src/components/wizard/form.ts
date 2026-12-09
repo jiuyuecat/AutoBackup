@@ -20,6 +20,7 @@ export interface TaskForm {
   depth: number
   include: string[]
   exclude: string[]
+  exclude_dirs: string[]
   schedule_mode: ScheduleMode
   schedule_time: string
   interval_value: number
@@ -56,6 +57,7 @@ export function emptyForm(): TaskForm {
     depth: 0,
     include: [],
     exclude: [],
+    exclude_dirs: [],
     schedule_mode: 'fixed',
     schedule_time: '02:00',
     interval_value: 6,
@@ -123,6 +125,9 @@ export function formFromTask(task: TaskDTO): TaskForm {
     depth: task.depth,
     include: (task.filters ?? []).filter((f) => f.kind === 'include').map((f) => f.pattern),
     exclude: (task.filters ?? []).filter((f) => f.kind === 'exclude').map((f) => f.pattern),
+    exclude_dirs: (task.filters ?? [])
+      .filter((f) => f.kind === 'exclude_dir')
+      .map((f) => f.pattern),
     schedule_mode: schedule.mode,
     schedule_time: schedule.time,
     interval_value: schedule.value,
@@ -169,6 +174,7 @@ export function formToPayload(form: TaskForm): TaskPayload {
     filters: [
       ...form.include.map((pattern) => ({ kind: 'include' as const, pattern })),
       ...form.exclude.map((pattern) => ({ kind: 'exclude' as const, pattern })),
+      ...form.exclude_dirs.map((pattern) => ({ kind: 'exclude_dir' as const, pattern })),
     ],
   }
   return payload
@@ -179,26 +185,29 @@ export function formToCreatePayload(form: TaskForm): TaskPayload {
   return { ...formToPayload(form), id: form.id.trim() }
 }
 
-function errorFieldForIndex(kind: 'include' | 'exclude', index: number): string {
+function errorFieldForIndex(
+  kind: 'include' | 'exclude' | 'exclude_dir',
+  index: number,
+): string {
   return `filter_${kind}_${index}`
 }
 
 export function stepForField(field: string): number {
   const key = field.toLowerCase()
   if (key === 'name' || key === 'id' || key === 'type' || key === 'enabled') return 0
-  if (key.startsWith('filter') || key === 'source_path' || key === 'depth') return 2
+  if (key.startsWith('filter') || key === 'source_path' || key === 'depth') return 1
   if (
     key === 'target_path' ||
     key === 'compression_level' ||
     key === 'blocksize' ||
     key === 'dblock_size'
   ) {
-    return 1
+    return 2
   }
   if (key.startsWith('schedule')) return 3
   if (key.startsWith('keep') || key === 'auto_delete') return 4
-  if (key.includes('target') || key.includes('compression')) return 1
-  if (key.includes('source') || key.includes('depth')) return 2
+  if (key.includes('source') || key.includes('depth')) return 1
+  if (key.includes('target') || key.includes('compression')) return 2
   if (key.includes('schedule') || key.includes('days')) return 3
   if (key.includes('keep') || key.includes('auto_delete')) return 4
   return 0
@@ -237,7 +246,7 @@ function isAbsolutePath(value: string): boolean {
 
 function validatePatterns(
   patterns: string[],
-  kind: 'include' | 'exclude',
+  kind: 'include' | 'exclude' | 'exclude_dir',
   errors: FieldErrors,
 ): void {
   patterns.forEach((pattern, index) => {
@@ -300,6 +309,7 @@ export function validateForm(form: TaskForm): ValidationResult {
 
   validatePatterns(form.include, 'include', errors)
   validatePatterns(form.exclude, 'exclude', errors)
+  validatePatterns(form.exclude_dirs, 'exclude_dir', errors)
 
   if (form.schedule_mode === 'fixed') {
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(form.schedule_time)) {

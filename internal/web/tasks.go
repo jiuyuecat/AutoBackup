@@ -181,6 +181,8 @@ func (s *Server) handleTaskPath(w http.ResponseWriter, r *http.Request) {
 			s.taskFiles(w, r, id)
 		case "restore":
 			s.taskRestore(w, r, id)
+		case "export":
+			s.taskExport(w, r, id)
 		default:
 			writeError(w, r, http.StatusNotFound, "接口不存在")
 		}

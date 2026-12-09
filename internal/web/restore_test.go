@@ -2,8 +2,10 @@ package web
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"autobackup/internal/backup/incr/core"
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
@@ -525,5 +528,279 @@ func TestRestoreStaticPageStillServed(t *testing.T) {
 	rec = doRequest(env.server, http.MethodGet, "/restore")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("SPA 回退状态码 = %d", rec.Code)
+	}
+}
+
+// restoreWebSeedIncrementalContent 构造一个带真实 dblock 的增量版本：
+// 一个普通文件 data.txt，内容为 payload，权限 0640。
+func restoreWebSeedIncrementalContent(t *testing.T, env *restoreWebEnv, taskID string, payload []byte) (versionID int64) {
+	t.Helper()
+	ctx := context.Background()
+	hash := core.HashBase64(payload)
+
+	blockName := taskID + "-dblock.zip"
+	restoreWebWriteZip(t, filepath.Join(env.backupDir, blockName), map[string][]byte{hash: payload})
+
+	db, err := index.Open(filepath.Join(env.dataDir, "index", taskID+".db"))
+	if err != nil {
+		t.Fatalf("打开索引库失败: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const createdAt = "2026-12-08T03:04:05Z"
+	filesVolume := index.RemoteVolume{
+		Name: taskID + "-dlist.zip", Type: "files", Size: 10,
+		State: "uploaded", CreatedAt: createdAt,
+	}
+	if err := db.InsertVolume(ctx, &filesVolume); err != nil {
+		t.Fatalf("写入清单卷失败: %v", err)
+	}
+	blockVolume := index.RemoteVolume{
+		Name: blockName, Type: "blocks", Size: int64(len(payload)),
+		State: "uploaded", CreatedAt: createdAt,
+	}
+	if err := db.InsertVolume(ctx, &blockVolume); err != nil {
+		t.Fatalf("写入数据卷失败: %v", err)
+	}
+	block := index.Block{Hash: hash, Size: int64(len(payload)), VolumeID: blockVolume.ID}
+	if err := db.InsertBlock(ctx, &block); err != nil {
+		t.Fatalf("写入块记录失败: %v", err)
+	}
+	blockSet := index.BlockSet{Length: int64(len(payload)), FullHash: hash}
+	if err := db.InsertBlockSet(ctx, &blockSet); err != nil {
+		t.Fatalf("写入块序列失败: %v", err)
+	}
+	if err := db.InsertBlockSetEntry(ctx, blockSet.ID, 0, block.ID); err != nil {
+		t.Fatalf("写入块序列条目失败: %v", err)
+	}
+
+	fileSet := index.FileSet{
+		VolumeID:  filesVolume.ID,
+		Timestamp: createdAt,
+		FileCount: 1,
+		TotalSize: int64(len(payload)),
+		IsFull:    true,
+		SourceOS:  "linux",
+	}
+	if err := db.InsertFileSet(ctx, &fileSet); err != nil {
+		t.Fatalf("写入版本失败: %v", err)
+	}
+
+	const mtimeNS = int64(1765000000123000000)
+	metaJSON, err := json.Marshal(fsutil.Meta{
+		Type: "file", Size: int64(len(payload)), MtimeNS: mtimeNS, Mode: 0o640,
+	})
+	if err != nil {
+		t.Fatalf("编码元数据失败: %v", err)
+	}
+	lookup := index.FileLookup{
+		Path:       "data.txt",
+		Type:       "file",
+		Size:       int64(len(payload)),
+		MtimeNS:    mtimeNS,
+		MetaHash:   "meta-data",
+		MetaJSON:   string(metaJSON),
+		BlocksetID: blockSet.ID,
+	}
+	if err := db.InsertFileLookup(ctx, &lookup); err != nil {
+		t.Fatalf("写入文件记录失败: %v", err)
+	}
+	if err := db.InsertFileSetEntry(ctx, fileSet.ID, lookup.ID); err != nil {
+		t.Fatalf("关联版本条目失败: %v", err)
+	}
+	return fileSet.ID
+}
+
+func TestTaskExportFull(t *testing.T) {
+	env := restoreWebNewEnv(t)
+	task := env.createTask(nil)
+	version := task.ID + "_20261208_030000.zip"
+	path := filepath.Join(env.backupDir, version)
+	restoreWebWriteZip(t, path, map[string][]byte{
+		"a.txt": []byte("alpha"),
+		"b.txt": []byte("bravo"),
+	})
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取源 zip 失败: %v", err)
+	}
+
+	rec := doRequest(env.server, http.MethodGet, "/api/tasks/"+task.ID+"/export?version="+version)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/zip" {
+		t.Errorf("Content-Type = %q", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q", got)
+	}
+	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="`+version+`"` {
+		t.Errorf("Content-Disposition = %q", got)
+	}
+	if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(original)) {
+		t.Errorf("Content-Length = %q，期望 %d", got, len(original))
+	}
+	if !bytes.Equal(rec.Body.Bytes(), original) {
+		t.Fatalf("导出字节与源 zip 不一致：got %d，want %d", rec.Body.Len(), len(original))
+	}
+
+	head := doRequest(env.server, http.MethodHead, "/api/tasks/"+task.ID+"/export?version="+version)
+	if head.Code != http.StatusOK {
+		t.Fatalf("HEAD 状态码 = %d", head.Code)
+	}
+	if head.Body.Len() != 0 {
+		t.Fatalf("HEAD 不应返回响应体，实际 %d 字节", head.Body.Len())
+	}
+	if got := head.Header().Get("Content-Length"); got != strconv.Itoa(len(original)) {
+		t.Errorf("HEAD Content-Length = %q，期望 %d", got, len(original))
+	}
+}
+
+func TestTaskExportIncremental(t *testing.T) {
+	env := restoreWebNewEnv(t)
+	task := env.createTask(func(task *config.Task) {
+		task.ID = "inc"
+		task.Type = config.TaskTypeIncremental
+	})
+	payload := []byte("incremental export content")
+	versionID := restoreWebSeedIncrementalContent(t, env, task.ID, payload)
+
+	rec := doRequest(env.server, http.MethodGet,
+		"/api/tasks/"+task.ID+"/export?version_id="+strconv.FormatInt(versionID, 10))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/zip" {
+		t.Errorf("Content-Type = %q", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q", got)
+	}
+
+	filesetTime, err := time.Parse(time.RFC3339, "2026-12-08T03:04:05Z")
+	if err != nil {
+		t.Fatalf("解析测试时间失败: %v", err)
+	}
+	wantName := task.ID + "_" + filesetTime.Local().Format("20060102_150405") + ".zip"
+	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="`+wantName+`"` {
+		t.Errorf("Content-Disposition = %q，期望 %q", got, `attachment; filename="`+wantName+`"`)
+	}
+
+	reader, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if err != nil {
+		t.Fatalf("响应不是合法 zip: %v", err)
+	}
+	entries := make(map[string]*zip.File, len(reader.File))
+	for _, file := range reader.File {
+		entries[file.Name] = file
+	}
+	file, ok := entries["data.txt"]
+	if !ok {
+		t.Fatalf("导出 zip 缺少 data.txt，实际条目 %v", entryNames(entries))
+	}
+	rc, err := file.Open()
+	if err != nil {
+		t.Fatalf("打开 data.txt 失败: %v", err)
+	}
+	content, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("读取 data.txt 失败: %v", err)
+	}
+	if !bytes.Equal(content, payload) {
+		t.Errorf("data.txt 内容 = %q，期望 %q", content, payload)
+	}
+	if file.Mode().Perm() != 0o640 {
+		t.Errorf("data.txt 权限 = %04o，期望 0640", file.Mode().Perm())
+	}
+
+	// version_id=0 表示最新版本。
+	latest := doRequest(env.server, http.MethodGet, "/api/tasks/"+task.ID+"/export?version_id=0")
+	if latest.Code != http.StatusOK {
+		t.Fatalf("最新版本状态码 = %d，响应 %s", latest.Code, latest.Body.String())
+	}
+	if _, err := zip.NewReader(bytes.NewReader(latest.Body.Bytes()), int64(latest.Body.Len())); err != nil {
+		t.Fatalf("最新版本响应不是合法 zip: %v", err)
+	}
+}
+
+func entryNames(entries map[string]*zip.File) []string {
+	names := make([]string, 0, len(entries))
+	for name := range entries {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func TestTaskExportErrors(t *testing.T) {
+	env := restoreWebNewEnv(t)
+	fullTask := env.createTask(nil)
+	version := fullTask.ID + "_20261208_030000.zip"
+	restoreWebWriteZip(t, filepath.Join(env.backupDir, version), map[string][]byte{"a.txt": []byte("a")})
+
+	incTask := env.createTask(func(task *config.Task) {
+		task.ID = "inc"
+		task.Type = config.TaskTypeIncremental
+	})
+	incVersion := restoreWebSeedIncrementalContent(t, env, incTask.ID, []byte("data"))
+
+	tests := []struct {
+		name   string
+		method string
+		target string
+		status int
+	}{
+		{"全量缺少版本", http.MethodGet, "/api/tasks/" + fullTask.ID + "/export", http.StatusBadRequest},
+		{"全量版本路径穿越", http.MethodGet, "/api/tasks/" + fullTask.ID + "/export?version=../" + version, http.StatusBadRequest},
+		{"全量版本不存在", http.MethodGet, "/api/tasks/" + fullTask.ID + "/export?version=" + fullTask.ID + "_20990101_000000.zip", http.StatusNotFound},
+		{"增量缺少版本", http.MethodGet, "/api/tasks/" + incTask.ID + "/export", http.StatusBadRequest},
+		{"增量版本非数字", http.MethodGet, "/api/tasks/" + incTask.ID + "/export?version_id=abc", http.StatusBadRequest},
+		{"增量版本负数", http.MethodGet, "/api/tasks/" + incTask.ID + "/export?version_id=-1", http.StatusBadRequest},
+		{"增量版本不存在", http.MethodGet, "/api/tasks/" + incTask.ID + "/export?version_id=9999", http.StatusNotFound},
+		{"任务不存在", http.MethodGet, "/api/tasks/missing/export?version_id=0", http.StatusNotFound},
+		{"方法不允许", http.MethodPost, "/api/tasks/" + fullTask.ID + "/export?version=" + version, http.StatusMethodNotAllowed},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doRequest(env.server, tc.method, tc.target)
+			if rec.Code != tc.status {
+				t.Fatalf("状态码 = %d，期望 %d，响应 %s", rec.Code, tc.status, rec.Body.String())
+			}
+			if tc.status == http.StatusMethodNotAllowed {
+				return
+			}
+			var body errorBody
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("解析错误响应失败: %v，响应 %s", err, rec.Body.String())
+			}
+			if body.OK || body.Error == "" {
+				t.Fatalf("错误响应 = %+v", body)
+			}
+		})
+	}
+
+	// 未配置恢复管理器时，增量导出返回 503。
+	store, err := config.Open(filepath.Join(t.TempDir(), "backupd.db"))
+	if err != nil {
+		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.Now().UTC().Format(time.RFC3339)
+	noManagerTask := config.Task{
+		ID: incTask.ID, Name: "inc", Type: config.TaskTypeIncremental,
+		SourcePath: env.root, TargetPath: env.backupDir,
+		Schedule: "23:59", ScheduleDays: "all",
+		CompressionLevel: 6, Blocksize: 1 << 20, DblockSize: 8 << 20,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := store.CreateTask(context.Background(), &noManagerTask); err != nil {
+		t.Fatalf("创建任务失败: %v", err)
+	}
+	server := New(Options{Bus: state.New(10), Store: store, Version: "test-version"})
+	rec := doRequest(server, http.MethodGet, "/api/tasks/"+incTask.ID+"/export?version_id="+strconv.FormatInt(incVersion, 10))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("无管理器状态码 = %d，期望 503", rec.Code)
 	}
 }

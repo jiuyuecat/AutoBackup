@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"autobackup/internal/backup/incr/index"
+	incrrestore "autobackup/internal/backup/incr/restore"
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
 	"autobackup/internal/restorejob"
@@ -235,6 +237,209 @@ func (s *Server) taskFiles(w http.ResponseWriter, r *http.Request, id string) {
 		Files: paginateFiles(files, offset, limit),
 		Total: total,
 	})
+}
+
+// taskExport 处理 GET /api/tasks/{id}/export：full 用 version（zip 文件名），
+// incremental 用 version_id（0=最新）。成功时直接流式输出 zip 附件。
+func (s *Server) taskExport(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, r, "GET, HEAD")
+		return
+	}
+	if s.store == nil {
+		s.storeUnavailable(w, r)
+		return
+	}
+
+	task, err := s.store.GetTask(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		return
+	}
+
+	switch task.Type {
+	case config.TaskTypeFull:
+		s.exportFull(w, r, task)
+	case config.TaskTypeIncremental:
+		if s.restore == nil {
+			s.restoreUnavailable(w, r)
+			return
+		}
+		s.exportIncremental(w, r, task)
+	default:
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("任务 %s 的类型 %q 不受支持", task.ID, task.Type))
+	}
+}
+
+// exportFull 直接流式下载全量任务的目标 zip，不重新打包。
+func (s *Server) exportFull(w http.ResponseWriter, r *http.Request, task config.Task) {
+	version := strings.TrimSpace(r.URL.Query().Get("version"))
+	if version == "" {
+		writeError(w, r, http.StatusBadRequest, "version 参数不能为空")
+		return
+	}
+
+	zipPath, err := fullVersionPath(task, version)
+	if err != nil {
+		writeRestoreStatusError(w, r, err)
+		return
+	}
+
+	file, err := os.Open(zipPath)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("打开备份文件失败: %v", err))
+		return
+	}
+	defer func() { _ = file.Close() }()
+
+	info, err := file.Stat()
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("读取备份文件失败: %v", err))
+		return
+	}
+	if !info.Mode().IsRegular() {
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("备份路径不是普通文件: %s", version))
+		return
+	}
+
+	setExportHeaders(w.Header(), version)
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.Copy(w, file)
+}
+
+// exportIncremental 把增量版本重新打包成单个 zip 流。先解析版本以确定
+// 下载文件名，真正写响应体前失败仍返回 JSON 错误。
+func (s *Server) exportIncremental(w http.ResponseWriter, r *http.Request, task config.Task) {
+	raw := strings.TrimSpace(r.URL.Query().Get("version_id"))
+	if raw == "" {
+		writeError(w, r, http.StatusBadRequest, "version_id 参数不能为空")
+		return
+	}
+	versionID, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || versionID < 0 {
+		writeError(w, r, http.StatusBadRequest, "version_id 参数必须是非负整数")
+		return
+	}
+
+	indexDir := filepath.Join(s.restore.DataDir(), "index")
+	dbPath := filepath.Join(indexDir, task.ID+".db")
+	if _, err := os.Stat(dbPath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			writeError(w, r, http.StatusNotFound, fmt.Sprintf("任务 %s 的索引库不存在", task.ID))
+			return
+		}
+		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("检查索引库失败: %v", err))
+		return
+	}
+
+	db, err := index.Open(dbPath)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("打开索引库失败: %v", err))
+		return
+	}
+	fileSet, err := resolveFileSet(r, db, versionID)
+	closeErr := db.Close()
+	if err != nil {
+		writeRestoreStatusError(w, r, err)
+		return
+	}
+	if closeErr != nil {
+		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("关闭索引库失败: %v", closeErr))
+		return
+	}
+
+	filename, err := exportZipName(task.ID, fileSet.Timestamp)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("解析版本时间失败: %v", err))
+		return
+	}
+
+	if r.Method == http.MethodHead {
+		setExportHeaders(w.Header(), filename)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	stream := newExportStream(w, filename)
+	_, exportErr := incrrestore.ExportZip(r.Context(), incrrestore.ExportOptions{
+		IndexDir:  indexDir,
+		TaskID:    task.ID,
+		TargetDir: task.TargetPath,
+		VersionID: fileSet.ID,
+	}, stream)
+	if exportErr != nil {
+		if stream.started || r.Context().Err() != nil {
+			// 响应体已开始或客户端已断开，无法再改状态码；直接结束会让
+			// 客户端看到不完整的下载。
+			return
+		}
+		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("导出备份版本失败: %v", exportErr))
+		return
+	}
+	if !stream.started {
+		stream.start()
+	}
+}
+
+// writeRestoreStatusError 输出携带 HTTP 状态码的恢复错误；非 statusError
+// 按 500 处理。
+func writeRestoreStatusError(w http.ResponseWriter, r *http.Request, err error) {
+	var statusErr *restoreStatusError
+	if errors.As(err, &statusErr) {
+		writeError(w, r, statusErr.status, statusErr.Error())
+		return
+	}
+	writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("读取版本失败: %v", err))
+}
+
+// exportZipName 按版本时间生成本地时间文件名：{taskid}_{YYYYMMDD_HHMMSS}.zip。
+func exportZipName(taskID, timestamp string) (string, error) {
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(timestamp))
+	if err != nil {
+		return "", fmt.Errorf("版本时间 %q 不是 RFC3339: %w", timestamp, err)
+	}
+	return fmt.Sprintf("%s_%s.zip", taskID, t.Local().Format("20060102_150405")), nil
+}
+
+// setExportHeaders 设置 zip 下载头。
+func setExportHeaders(h http.Header, filename string) {
+	h.Set("Content-Type", "application/zip")
+	h.Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	h.Set("Cache-Control", "no-store")
+}
+
+// exportStream 延迟写响应头：ExportZip 在写第一个字节前失败时，调用方仍
+// 可以返回 JSON 错误；一旦开始写 zip 就固定 200。
+type exportStream struct {
+	w       http.ResponseWriter
+	headers http.Header
+	started bool
+}
+
+func newExportStream(w http.ResponseWriter, filename string) *exportStream {
+	headers := make(http.Header)
+	setExportHeaders(headers, filename)
+	return &exportStream{w: w, headers: headers}
+}
+
+func (s *exportStream) start() {
+	h := s.w.Header()
+	for key, values := range s.headers {
+		h[key] = append([]string(nil), values...)
+	}
+	s.w.WriteHeader(http.StatusOK)
+	s.started = true
+}
+
+func (s *exportStream) Write(p []byte) (int, error) {
+	if !s.started {
+		s.start()
+	}
+	return s.w.Write(p)
 }
 
 // restoreStatusError 携带需要返回给客户端的 HTTP 状态码。

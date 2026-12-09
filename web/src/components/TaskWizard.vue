@@ -42,8 +42,8 @@ const title = computed(() => (isEdit.value ? '编辑任务' : '新建任务'))
 
 const steps = [
   { key: 'general', label: '常规', desc: '名称与类型' },
-  { key: 'destination', label: '目标', desc: '备份目录' },
   { key: 'source', label: '源数据', desc: '目录与过滤' },
+  { key: 'destination', label: '目标', desc: '备份目录' },
   { key: 'schedule', label: '计划', desc: '触发时间' },
   { key: 'options', label: '选项', desc: '保留策略' },
 ]
@@ -220,8 +220,8 @@ onMounted(() => {
 
         <form novalidate @submit.prevent="save">
           <StepGeneral v-if="step === 0" :form="form" :errors="errors" :is-edit="isEdit" />
-          <StepDestination v-else-if="step === 1" :form="form" :errors="errors" />
-          <StepSource v-else-if="step === 2" :form="form" :errors="errors" />
+          <StepSource v-else-if="step === 1" :form="form" :errors="errors" />
+          <StepDestination v-else-if="step === 2" :form="form" :errors="errors" />
           <StepSchedule v-else-if="step === 3" :form="form" :errors="errors" />
           <StepOptions v-else :form="form" :errors="errors" />
 

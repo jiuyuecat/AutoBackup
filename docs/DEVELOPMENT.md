@@ -200,7 +200,7 @@ CREATE TABLE tasks (
 CREATE TABLE task_filters (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-  kind    TEXT NOT NULL CHECK (kind IN ('include','exclude')),
+  kind    TEXT NOT NULL CHECK (kind IN ('include','exclude','exclude_dir')),
   pattern TEXT NOT NULL,
   ord     INTEGER NOT NULL
 );
@@ -241,7 +241,7 @@ CREATE TABLE run_history (
 
 时间统一存 RFC3339 UTC 字符串；展示时转本地时间。
 
-迁移 v2 把旧默认监听 `127.0.0.1:8765` 更新为 `0.0.0.0:8200`；迁移 v3 删除已下线的 `msg` / `ui.labels` 设置键；迁移 v4 删除已下线的 `mode` / `parallel.max` 设置键。
+迁移 v2 把旧默认监听 `127.0.0.1:8765` 更新为 `0.0.0.0:8200`；迁移 v3 删除已下线的 `msg` / `ui.labels` 设置键；迁移 v4 删除已下线的 `mode` / `parallel.max` 设置键；迁移 v5 重建 `task_filters`，允许 `exclude_dir` 过滤类型。
 
 ## 6. 索引数据库（data/index/{taskid}.db）
 
@@ -487,7 +487,7 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 状态机：`queued → scanning → compressing → finalizing → done | no_changes | cancelled | error`。
 
 1. **预检**：源目录存在；目标目录不存在时创建（0755），存在时必须可写；任务未在运行；获取任务锁。
-2. **扫描**：递归遍历源目录，应用深度、include/exclude 正则；统计文件数、总字节数；读取失败的文件记 warning 并跳过。
+2. **扫描**：递归遍历源目录，应用深度、include/exclude 文件正则与 exclude_dir 文件夹规则；命中 exclude_dir 的目录整棵子树不扫描；统计文件数、总字节数；读取失败的文件记 warning 并跳过。
 3. **压缩**：再次遍历，按相同规则流式写入 `.tmp` zip；每写一个文件更新进度；文件被占用/无权限时跳过并 warning。
 4. **落盘**：关闭 zip、`fsync`、原子改名为正式文件。
 5. **清理**：`auto_delete` 开启时按 mtime 保留最新 `keep_count` 个；记录本次运行到 `run_history`。
@@ -521,7 +521,8 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 
 递归遍历源目录：
 
-- 应用 `depth`、include/exclude 正则（与全量同一套语义）。
+- 应用 `depth`、include/exclude 文件正则与 exclude_dir 文件夹规则（与全量同一套语义）；exclude_dir 命中后整棵子树不扫描、不记录目录条目。
+- `exclude_dir` 匹配相对目录路径（无结尾 `/`，区分大小写）：`^map$` 只排除源目录根层的 `map`，`(^|/)map$` 排除任意层级的 `map`。
 - 对每个条目 `lstat`（不跟随符号链接）；记录 `type/size/mtime_ns/mode/attrs/uid/gid/link_target`。
 - 计算 `meta_hash`；元数据字段由 `fsutil` 按平台收集。
 - Unix socket、FIFO、设备文件跳过并计入 warning；非 UTF-8 文件名跳过并计入 warning。
@@ -670,7 +671,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | `/` | 仪表盘 | 任务表、全局进度、警告区 |
 | `/tasks/new` | 新建任务 | 先选类型 → 5 步向导 |
 | `/tasks/:id/edit` | 编辑任务 | 同一向导，预填现有配置 |
-| `/restore` | 恢复 | 任务 → 版本 → 文件树 → 目标 → 执行 |
+| `/restore` | 恢复 | 任务 → 版本 → 文件树 → 目标 → 执行；目标步骤支持使用原路径与导出版本 zip |
 | `/logs` | 日志 | 全局/按任务、级别过滤、实时追加 |
 | `/settings` | 设置 | Web、日志、导入/导出 |
 | `/about` | 关于 | 版本、构建信息、链接 |
@@ -678,8 +679,8 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 ### 14.2 任务向导（5 步）
 
 1. **General**：名称、任务 ID、类型（full/incremental）、启用开关。
-2. **Destination**：备份目录、压缩级别；增量额外显示块大小、dblock 大小。
-3. **Source Data**：源目录、目录深度、include/exclude 正则（chip 输入）。
+2. **Source Data**：源目录、目录深度、include/exclude 文件正则、exclude_dir 文件夹正则（chip 输入；可从源目录选择文件夹自动生成规则）。
+3. **Destination**：备份目录、压缩级别；增量额外显示块大小、dblock 大小。
 4. **Schedule**：固定时间或间隔、星期过滤、启用计划。
 5. **Options**：全量 → `auto_delete`、`keep_count`；增量 → `keep_versions`、`keep_time`、compact 阈值。
 
@@ -704,6 +705,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | POST | `/api/tasks/cancel` | 批量取消 |
 | GET | `/api/tasks/{id}/versions` | 增量版本列表 |
 | GET | `/api/tasks/{id}/files` | 版本文件树（`version`、`path`） |
+| GET | `/api/tasks/{id}/export` | 导出单个版本为 zip（全量 `version` / 增量 `version_id`） |
 | POST | `/api/tasks/{id}/restore` | 启动恢复任务 |
 | GET | `/api/restore/{jobid}` | 恢复进度 |
 | POST | `/api/tasks/{id}/versions/{vid}/delete` | 删除版本（P4） |
@@ -751,7 +753,6 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 7. 恢复任务进入队列且优先于备份；进度通过 `/api/events` 推送。
 
 ### 15.3 跨平台恢复规则
-
 - 路径：清单内 `/` 转本机分隔符，再用 `filepath.IsLocal` 校验；拒绝绝对路径、`..`、盘符、UNC。
 - Windows：额外检查保留名（`CON/NUL/COM1...`）、非法字符、结尾点/空格、260 字符长路径；对本次恢复涉及的文件检测大小写冲突（`strings.EqualFold`）。
 - Linux：检查单段文件名长度、非 UTF-8 字节；非法项跳过并写入恢复报告。
@@ -768,6 +769,15 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 - 符号链接：按 `link_target` 重建；Windows 权限不足时告警并跳过，不中断整体恢复。
 - 恢复报告：汇总“非法文件名跳过、权限不足、哈希不匹配、符号链接失败、属主未恢复”等条目，UI 可查看。
 - 任何情况下不得写到目标目录之外；冲突策略只作用于目标目录内的已存在文件。
+
+### 15.4 导出版本为单个 zip
+
+- 全量任务：直接流式下载目标目录中的原始 zip，不重新打包。
+- 增量任务：按 fileset 读取 dlist/索引库/dblock，逐条写出独立 zip：
+  - 目录以 `/` 结尾写空条目；符号链接写 `os.ModeSymlink` 条目和 link target；普通文件按块顺序写入并校验单块 SHA256 与整文件 SHA256。
+  - zip 内路径保持版本内相对路径，不复刻恢复目标，也不修改备份卷。
+- 导出只读；不写入索引库，不影响增量去重存储。
+- 全量下载沿用原 zip 文件名；增量使用 `{taskid}_{YYYYMMDD_HHMMSS}.zip`。
 
 索引库丢失时，v1 不提供恢复；P4 增加“从 dlist + dindex 重建索引”。
 

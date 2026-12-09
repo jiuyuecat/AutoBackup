@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -122,5 +123,94 @@ func TestMigrateV4RemovesRetiredSettings(t *testing.T) {
 		if _, present := settings[key]; present {
 			t.Fatalf("下线设置 %q 仍然存在", key)
 		}
+	}
+}
+
+// TestMigrateV5RebuildsTaskFilters 模拟旧版本数据库：task_filters 的 CHECK
+// 只允许 include/exclude，schema_migrations 没有 v5。重新打开后应重建表、
+// 原样保留旧行（含 ID 与 ord），并允许写入 exclude_dir。
+func TestMigrateV5RebuildsTaskFilters(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "backupd.db")
+
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	task := newTestTask(t, "legacy-filters")
+	if err := store.CreateTask(ctx, &task); err != nil {
+		t.Fatalf("CreateTask 失败: %v", err)
+	}
+	wantFilters := slices.Clone(task.Filters)
+	if len(wantFilters) == 0 {
+		t.Fatal("测试前置失败：任务没有过滤器")
+	}
+
+	// 还原 v5 之前的表结构与数据：CHECK 只允许 include/exclude。
+	if _, err := store.db.ExecContext(ctx, `DROP TABLE task_filters`); err != nil {
+		t.Fatalf("删除 task_filters 失败: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `CREATE TABLE task_filters (
+		id      INTEGER PRIMARY KEY AUTOINCREMENT,
+		task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+		kind    TEXT NOT NULL CHECK (kind IN ('include','exclude')),
+		pattern TEXT NOT NULL,
+		ord     INTEGER NOT NULL
+	)`); err != nil {
+		t.Fatalf("重建旧版 task_filters 失败: %v", err)
+	}
+	for _, f := range wantFilters {
+		if _, err := store.db.ExecContext(ctx,
+			`INSERT INTO task_filters (id, task_id, kind, pattern, ord) VALUES (?, ?, ?, ?, ?)`,
+			f.ID, f.TaskID, f.Kind, f.Pattern, f.Ord,
+		); err != nil {
+			t.Fatalf("写入旧版过滤器 %d 失败: %v", f.ID, err)
+		}
+	}
+	if _, err := store.db.ExecContext(ctx,
+		`DELETE FROM schema_migrations WHERE version = 5`); err != nil {
+		t.Fatalf("删除 v5 迁移记录失败: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close 失败: %v", err)
+	}
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("重新 Open 失败: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+
+	got, err := reopened.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("GetTask 失败: %v", err)
+	}
+	if !slices.Equal(got.Filters, wantFilters) {
+		t.Fatalf("迁移后过滤器 = %+v, 期望 %+v", got.Filters, wantFilters)
+	}
+
+	// 重建后的 CHECK 必须接受新 kind。
+	got.Filters = append(got.Filters, Filter{Kind: FilterKindExcludeDir, Pattern: "^map$", Ord: 30})
+	if err := reopened.UpdateTask(ctx, &got); err != nil {
+		t.Fatalf("写入 exclude_dir 过滤器失败: %v", err)
+	}
+	updated, err := reopened.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("更新后 GetTask 失败: %v", err)
+	}
+	if len(updated.Filters) != len(wantFilters)+1 {
+		t.Fatalf("更新后过滤器数 = %d, 期望 %d", len(updated.Filters), len(wantFilters)+1)
+	}
+	last := updated.Filters[len(updated.Filters)-1]
+	if last.Kind != FilterKindExcludeDir || last.Pattern != "^map$" {
+		t.Fatalf("新增过滤器 = %+v, 期望 exclude_dir ^map$", last)
+	}
+
+	var count int
+	if err := reopened.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
+		t.Fatalf("查询迁移记录失败: %v", err)
+	}
+	if count != 5 {
+		t.Fatalf("迁移记录数 = %d, 期望 5", count)
 	}
 }

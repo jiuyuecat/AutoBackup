@@ -140,6 +140,11 @@ func (s *scanner) walkDir(absDir, relDir string, level int) error {
 
 		switch meta.Type {
 		case "dir":
+			// exclude_dir 命中时整棵子树不扫描，也不记录目录条目。
+			// rel 永远非空，源目录根不会走到这个分支。
+			if s.filters.excludeDir(rel) {
+				continue
+			}
 			if err := s.add(rel, meta); err != nil {
 				return err
 			}
@@ -164,7 +169,8 @@ func (s *scanner) walkDir(absDir, relDir string, level int) error {
 				s.warn("跳过特殊文件 %s: socket/FIFO/设备文件不受支持", rel)
 				continue
 			}
-			// include/exclude 只作用于文件，目录始终记录（用于恢复空目录）。
+			// include/exclude 只作用于文件，目录始终记录（用于恢复空目录）；
+			// 目录的排除由上面的 exclude_dir 负责。
 			if !s.filters.match(rel) {
 				continue
 			}

@@ -544,6 +544,14 @@ export async function importConfig(text: string): Promise<ConfigImportResult> {
   return normalizeImportResult(data)
 }
 
+/** 版本导出下载地址；全量用 version，增量用 version_id。 */
+export function versionExportURL(taskId: string, version: RestoreVersion): string {
+  const params = new URLSearchParams()
+  if (version.kind === 'full') params.set('version', version.name)
+  else params.set('version_id', String(version.id))
+  return `/api/tasks/${encodeURIComponent(taskId)}/export?${params.toString()}`
+}
+
 // ---- 目录浏览 ----
 
 function normalizeFsEntries(raw: unknown): FsEntry[] {

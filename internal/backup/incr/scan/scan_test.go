@@ -247,6 +247,99 @@ func TestScanFilters(t *testing.T) {
 	})
 }
 
+// TestScanExcludeDirFilters 覆盖 exclude_dir：命中目录不产生条目、不递归，
+// 未命中目录正常记录，目录规则不影响同名文件。
+func TestScanExcludeDirFilters(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{
+		"keep.txt",
+		"map/top.txt",
+		"map/nested/deep.txt",
+		"a/map/inner.txt",
+		"a/other.txt",
+		"x/map",
+	} {
+		scanWriteFile(t, filepath.Join(root, filepath.FromSlash(rel)), rel)
+	}
+
+	all := []string{
+		"a",
+		"a/map",
+		"a/map/inner.txt",
+		"a/other.txt",
+		"keep.txt",
+		"map",
+		"map/nested",
+		"map/nested/deep.txt",
+		"map/top.txt",
+		"x",
+		"x/map",
+	}
+
+	tests := []struct {
+		name    string
+		pattern string
+		want    []string
+	}{
+		{
+			name:    "根层目录整棵子树不产生条目",
+			pattern: `^map$`,
+			want: []string{
+				"a",
+				"a/map",
+				"a/map/inner.txt",
+				"a/other.txt",
+				"keep.txt",
+				"x",
+				"x/map",
+			},
+		},
+		{
+			name:    "嵌套目录规则",
+			pattern: `^a/map$`,
+			want: []string{
+				"a",
+				"a/other.txt",
+				"keep.txt",
+				"map",
+				"map/nested",
+				"map/nested/deep.txt",
+				"map/top.txt",
+				"x",
+				"x/map",
+			},
+		},
+		{
+			name:    "目录规则不影响同名文件",
+			pattern: `^x/map$`,
+			want:    all,
+		},
+		{
+			name:    "源目录根不被排除",
+			pattern: `^$`,
+			want:    all,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			entries, warnings, err := Scan(context.Background(), Options{
+				SourcePath: root,
+				Filters: []config.Filter{
+					{Kind: config.FilterKindExcludeDir, Pattern: test.pattern},
+				},
+			})
+			if err != nil {
+				t.Fatalf("Scan 失败: %v", err)
+			}
+			if len(warnings) != 0 {
+				t.Fatalf("不应有 warning: %v", warnings)
+			}
+			scanAssertPaths(t, entries, test.want)
+		})
+	}
+}
+
 func TestScanDepth(t *testing.T) {
 	root := t.TempDir()
 	scanWriteFile(t, filepath.Join(root, "root.txt"), "root")

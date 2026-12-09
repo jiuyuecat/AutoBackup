@@ -7,9 +7,13 @@ const (
 )
 
 // 过滤器类型。
+//
+// include/exclude 只作用于文件；exclude_dir 只作用于目录，命中后整棵子树
+// 不扫描、不记录目录条目。
 const (
-	FilterKindInclude = "include"
-	FilterKindExclude = "exclude"
+	FilterKindInclude    = "include"
+	FilterKindExclude    = "exclude"
+	FilterKindExcludeDir = "exclude_dir"
 )
 
 // Task 对应 tasks 表。时间字段为 RFC3339 UTC 字符串，原样存取。
@@ -39,7 +43,7 @@ type Task struct {
 type Filter struct {
 	ID      int64
 	TaskID  string
-	Kind    string // "include" | "exclude"
+	Kind    string // "include" | "exclude" | "exclude_dir"
 	Pattern string
 	Ord     int
 }

@@ -45,7 +45,7 @@ func writeValidationError(w http.ResponseWriter, r *http.Request, e *validationE
 }
 
 // validateTaskInput 在 config.ValidateTask 之上做向导级校验，返回第一个错误。
-// 步骤：1 General、2 Destination、3 Source Data、4 Schedule、5 Options。
+// 步骤：1 General、2 Source Data、3 Destination、4 Schedule、5 Options。
 func validateTaskInput(t config.Task) *validationError {
 	fail := func(field string, step int, format string, args ...any) *validationError {
 		return &validationError{Field: field, Step: step, Msg: fmt.Sprintf(format, args...)}
@@ -64,59 +64,59 @@ func validateTaskInput(t config.Task) *validationError {
 		return fail("type", 1, "任务类型 %q 无效：必须是 full 或 incremental", t.Type)
 	}
 
-	// 2 Destination
+	// 2 Source Data
+	if strings.TrimSpace(t.SourcePath) == "" {
+		return fail("source_path", 2, "源目录不能为空")
+	}
+	if !filepath.IsAbs(t.SourcePath) {
+		return fail("source_path", 2, "源目录 %q 必须是绝对路径", t.SourcePath)
+	}
+	if t.Depth < 0 {
+		return fail("depth", 2, "目录深度 %d 无效：不能为负数", t.Depth)
+	}
+	for i, f := range t.Filters {
+		switch f.Kind {
+		case config.FilterKindInclude, config.FilterKindExclude, config.FilterKindExcludeDir:
+		default:
+			return fail("filters", 2, "第 %d 个过滤器类型 %q 无效：必须是 include、exclude 或 exclude_dir", i+1, f.Kind)
+		}
+		if _, err := regexp.Compile(f.Pattern); err != nil {
+			return fail("filters", 2, "第 %d 个过滤器正则 %q 无效: %v", i+1, f.Pattern, err)
+		}
+	}
+
+	// 3 Destination
 	if strings.TrimSpace(t.TargetPath) == "" {
-		return fail("target_path", 2, "目标目录不能为空")
+		return fail("target_path", 3, "目标目录不能为空")
 	}
 	if !filepath.IsAbs(t.TargetPath) {
-		return fail("target_path", 2, "目标目录 %q 必须是绝对路径", t.TargetPath)
+		return fail("target_path", 3, "目标目录 %q 必须是绝对路径", t.TargetPath)
 	}
 	// 目标目录允许尚不存在（与参考实现一致，备份时自动创建）；已存在但不是
 	// 目录时提前报错，避免任务运行到一半才失败。
 	if info, err := os.Stat(t.TargetPath); err == nil && !info.IsDir() {
-		return fail("target_path", 2, "目标路径 %q 已存在但不是目录", t.TargetPath)
+		return fail("target_path", 3, "目标路径 %q 已存在但不是目录", t.TargetPath)
 	}
 	if t.CompressionLevel < 1 || t.CompressionLevel > 9 {
-		return fail("compression_level", 2, "压缩级别 %d 无效：必须在 1-9 之间", t.CompressionLevel)
+		return fail("compression_level", 3, "压缩级别 %d 无效：必须在 1-9 之间", t.CompressionLevel)
 	}
 	if t.Type == config.TaskTypeIncremental {
 		if t.Blocksize <= 0 {
-			return fail("blocksize", 2, "块大小 %d 无效：必须大于 0", t.Blocksize)
+			return fail("blocksize", 3, "块大小 %d 无效：必须大于 0", t.Blocksize)
 		}
 		if t.DblockSize <= 0 {
-			return fail("dblock_size", 2, "数据卷大小 %d 无效：必须大于 0", t.DblockSize)
+			return fail("dblock_size", 3, "数据卷大小 %d 无效：必须大于 0", t.DblockSize)
 		}
 	}
-
-	// 3 Source Data
-	if strings.TrimSpace(t.SourcePath) == "" {
-		return fail("source_path", 3, "源目录不能为空")
-	}
-	if !filepath.IsAbs(t.SourcePath) {
-		return fail("source_path", 3, "源目录 %q 必须是绝对路径", t.SourcePath)
-	}
-	if t.Depth < 0 {
-		return fail("depth", 3, "目录深度 %d 无效：不能为负数", t.Depth)
-	}
 	if samePath(t.SourcePath, t.TargetPath) {
-		return fail("target_path", 2, "目标目录不能与源目录相同")
+		return fail("target_path", 3, "目标目录不能与源目录相同")
 	}
 	// 目标在源内会导致备份产物被再次扫描；源在目标内同样不允许。
 	if within(t.SourcePath, t.TargetPath) {
-		return fail("target_path", 2, "目标目录 %q 不能位于源目录 %q 之内", t.TargetPath, t.SourcePath)
+		return fail("target_path", 3, "目标目录 %q 不能位于源目录 %q 之内", t.TargetPath, t.SourcePath)
 	}
 	if within(t.TargetPath, t.SourcePath) {
-		return fail("source_path", 3, "源目录 %q 不能位于目标目录 %q 之内", t.SourcePath, t.TargetPath)
-	}
-	for i, f := range t.Filters {
-		switch f.Kind {
-		case config.FilterKindInclude, config.FilterKindExclude:
-		default:
-			return fail("filters", 3, "第 %d 个过滤器类型 %q 无效：必须是 include 或 exclude", i+1, f.Kind)
-		}
-		if _, err := regexp.Compile(f.Pattern); err != nil {
-			return fail("filters", 3, "第 %d 个过滤器正则 %q 无效: %v", i+1, f.Pattern, err)
-		}
+		return fail("source_path", 2, "源目录 %q 不能位于目标目录 %q 之内", t.SourcePath, t.TargetPath)
 	}
 
 	// 4 Schedule

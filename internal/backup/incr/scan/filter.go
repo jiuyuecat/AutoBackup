@@ -7,14 +7,17 @@ import (
 	"autobackup/internal/config"
 )
 
-// filterSet 是编译后的 include/exclude 正则集合。
+// filterSet 是编译后的过滤器正则集合。
 //
-// 语义与全量任务一致（docs/DEVELOPMENT.md 9.2）：正则使用“部分匹配”
-// （Go regexp.MatchString 等价 Python re.search），区分大小写；匹配对象是
-// 相对源目录、以 '/' 分隔的文件路径；只作用于文件，不过滤目录。
+// include/exclude 语义与全量任务一致（docs/DEVELOPMENT.md 9.2）：正则使用
+// “部分匹配”（Go regexp.MatchString 等价 Python re.search），区分大小写；
+// 匹配对象是相对源目录、以 '/' 分隔的文件路径；只作用于文件，不过滤目录。
+// exclude_dir 单独作用于目录：匹配对象是相对源目录、以 '/' 分隔且无结尾
+// "/" 的目录路径，命中后整棵子树不扫描、不记录目录条目。
 type filterSet struct {
-	include []*regexp.Regexp
-	exclude []*regexp.Regexp
+	include     []*regexp.Regexp
+	exclude     []*regexp.Regexp
+	excludeDirs []*regexp.Regexp
 }
 
 // compileFilters 编译过滤规则；正则或类型非法时返回错误。
@@ -30,8 +33,10 @@ func compileFilters(filters []config.Filter) (*filterSet, error) {
 			set.include = append(set.include, re)
 		case config.FilterKindExclude:
 			set.exclude = append(set.exclude, re)
+		case config.FilterKindExcludeDir:
+			set.excludeDirs = append(set.excludeDirs, re)
 		default:
-			return nil, fmt.Errorf("过滤器类型无效 %q：必须是 include 或 exclude", filter.Kind)
+			return nil, fmt.Errorf("过滤器类型无效 %q：必须是 include、exclude 或 exclude_dir", filter.Kind)
 		}
 	}
 	return set, nil
@@ -59,4 +64,15 @@ func (f *filterSet) match(relPath string) bool {
 		}
 	}
 	return true
+}
+
+// excludeDir 报告相对目录路径是否命中 exclude_dir。调用方只在处理目录
+// 条目时使用；源目录根（relDir == ""）由调用方保证不检查。
+func (f *filterSet) excludeDir(relDir string) bool {
+	for _, re := range f.excludeDirs {
+		if re.MatchString(relDir) {
+			return true
+		}
+	}
+	return false
 }

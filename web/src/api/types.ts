@@ -2,7 +2,7 @@
 // 前端只依赖这些字段；服务端新增字段不会影响现有页面。
 
 export type TaskType = 'full' | 'incremental'
-export type FilterKind = 'include' | 'exclude'
+export type FilterKind = 'include' | 'exclude' | 'exclude_dir'
 
 export interface TaskFilter {
   kind: FilterKind

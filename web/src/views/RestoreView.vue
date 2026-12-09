@@ -9,6 +9,7 @@ import {
   listTasks,
   listVersions,
   startRestore,
+  versionExportURL,
 } from '../api/client'
 import type {
   IncrementalVersion,
@@ -83,6 +84,11 @@ const selectedTask = computed(
 const selectedVersion = computed(
   () => versions.value.find((version) => versionKeyOf(version) === versionKey.value) ?? null,
 )
+const exportHref = computed(() => {
+  const version = selectedVersion.value
+  if (taskId.value === '' || version === null) return ''
+  return versionExportURL(taskId.value, version)
+})
 const jobActive = computed(() => {
   if (jobId.value === '') return false
   if (job.value === null) return true
@@ -493,6 +499,8 @@ onBeforeUnmount(() => {
         v-model="targetDir"
         v-model:conflict="conflict"
         :backup-target="selectedTask?.target_path ?? ''"
+        :source-path="selectedTask?.source_path ?? ''"
+        :export-href="exportHref"
         :error="stepError"
       />
       <StepConfirm

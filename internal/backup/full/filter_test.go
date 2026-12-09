@@ -120,6 +120,83 @@ func TestCompileFiltersInvalidKind(t *testing.T) {
 	}
 }
 
+// TestRunExcludeDirFilters 覆盖 exclude_dir：命中目录整棵子树不扫描，
+// 只作用于目录且源目录根不可排除。
+func TestRunExcludeDirFilters(t *testing.T) {
+	src := t.TempDir()
+	for _, rel := range []string{
+		"root.txt",
+		"map/top.txt",
+		"map/nested/deep.txt",
+		"a/map/inner.txt",
+		"a/other.txt",
+		"x/map",
+	} {
+		writeTestFile(t, filepath.Join(src, filepath.FromSlash(rel)), rel)
+	}
+
+	excludeDir := func(patterns ...string) []config.Filter {
+		filters := make([]config.Filter, 0, len(patterns))
+		for _, pattern := range patterns {
+			filters = append(filters, config.Filter{Kind: config.FilterKindExcludeDir, Pattern: pattern})
+		}
+		return filters
+	}
+	all := []string{
+		"a/map/inner.txt",
+		"a/other.txt",
+		"map/nested/deep.txt",
+		"map/top.txt",
+		"root.txt",
+		"x/map",
+	}
+
+	tests := []struct {
+		name    string
+		filters []config.Filter
+		want    []string
+	}{
+		{
+			name:    "根层目录排除整棵子树",
+			filters: excludeDir(`^map$`),
+			want:    []string{"a/map/inner.txt", "a/other.txt", "root.txt", "x/map"},
+		},
+		{
+			name:    "嵌套目录规则",
+			filters: excludeDir(`^a/map$`),
+			want:    []string{"a/other.txt", "map/nested/deep.txt", "map/top.txt", "root.txt", "x/map"},
+		},
+		{
+			name:    "目录规则不影响同名文件",
+			filters: excludeDir(`^x/map$`),
+			want:    all,
+		},
+		{
+			name:    "源目录根不被排除",
+			filters: excludeDir(`^$`),
+			want:    all,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tgt := t.TempDir()
+			task := testTask(src, tgt)
+			task.Filters = test.filters
+
+			result, err := newTestEngine().Run(context.Background(), task)
+			if err != nil {
+				t.Fatalf("Run 失败: %v", err)
+			}
+			entries := readZip(t, result.OutputPath)
+			assertEntryNames(t, entries, test.want)
+			if result.Files != int64(len(test.want)) {
+				t.Fatalf("Files = %d, want %d", result.Files, len(test.want))
+			}
+		})
+	}
+}
+
 func TestFilterSetMatchEmptyPattern(t *testing.T) {
 	// 空正则在 Python 与 Go 中都能匹配任意字符串；exclude 空模式应排除所有文件。
 	set, err := compileFilters([]config.Filter{{Kind: config.FilterKindExclude, Pattern: ""}})

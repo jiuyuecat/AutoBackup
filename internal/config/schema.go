@@ -19,6 +19,7 @@ var migrations = []migration{
 	{version: 2, apply: migrateV2},
 	{version: 3, apply: migrateV3},
 	{version: 4, apply: migrateV4},
+	{version: 5, apply: migrateV5},
 }
 
 // schemaV1 是 DEVELOPMENT.md 第 5 节定义的应用库结构。
@@ -119,6 +120,31 @@ func migrateV4(ctx context.Context, tx *sql.Tx) error {
 		`DELETE FROM settings WHERE key IN ('mode', 'parallel.max')`,
 	); err != nil {
 		return fmt.Errorf("执行 v4 迁移失败: %w", err)
+	}
+	return nil
+}
+
+// migrateV5 扩展 task_filters.kind 的 CHECK 约束，允许 exclude_dir。
+// SQLite 不能直接修改 CHECK 约束，按官方推荐方式重建表：建新表、复制原数据
+// （显式复制 id，保持旧行 ID 与 ord）、删旧表、改名。
+func migrateV5(ctx context.Context, tx *sql.Tx) error {
+	statements := []string{
+		`CREATE TABLE task_filters_new (
+			id      INTEGER PRIMARY KEY AUTOINCREMENT,
+			task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+			kind    TEXT NOT NULL CHECK (kind IN ('include','exclude','exclude_dir')),
+			pattern TEXT NOT NULL,
+			ord     INTEGER NOT NULL
+		)`,
+		`INSERT INTO task_filters_new (id, task_id, kind, pattern, ord)
+			SELECT id, task_id, kind, pattern, ord FROM task_filters`,
+		`DROP TABLE task_filters`,
+		`ALTER TABLE task_filters_new RENAME TO task_filters`,
+	}
+	for i, stmt := range statements {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("执行第 %d 条 v5 迁移语句失败: %w", i+1, err)
+		}
 	}
 	return nil
 }
