@@ -31,7 +31,7 @@ function timeLabel(value: string): string {
 </script>
 
 <template>
-  <section class="card restore-job-card" aria-labelledby="restore-job-title">
+  <section class="restore-job-card" aria-labelledby="restore-job-title">
     <div class="card-h">
       <div class="card-title-group">
         <h2 id="restore-job-title">恢复进度</h2>

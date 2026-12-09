@@ -47,7 +47,6 @@ function isDone(index: number): boolean {
             <span v-else>{{ index + 1 }}</span>
           </span>
           <span class="step-label">{{ item.label }}</span>
-          <span v-if="item.desc" class="step-desc">{{ item.desc }}</span>
         </button>
       </li>
     </ol>
@@ -170,23 +169,10 @@ function isDone(index: number): boolean {
   color: #b9c9b9;
 }
 
-.step-desc {
-  max-width: 100%;
-  overflow: hidden;
-  color: #75757c;
-  font-size: 10.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 @media (max-width: 900px) {
   .step-track-wrap {
     padding-left: 8px;
     padding-right: 8px;
-  }
-
-  .step-desc {
-    display: none;
   }
 
   .step-label {

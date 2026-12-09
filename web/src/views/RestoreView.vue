@@ -455,14 +455,6 @@ onBeforeUnmount(() => {
     />
 
     <div class="wizard-card">
-      <div class="card-h">
-        <div class="card-title-group">
-          <h2>恢复向导</h2>
-          <span class="hint">第 {{ step + 1 }} 步 · {{ steps[step].label }}</span>
-        </div>
-        <span class="hint">{{ step + 1 }} / {{ steps.length }}</span>
-      </div>
-
       <div v-if="stepError && step !== 3" class="inline-banner" role="alert">
         {{ stepError }}
       </div>

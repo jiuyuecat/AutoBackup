@@ -1264,6 +1264,12 @@ code,
   margin: 0 auto;
 }
 
+.restore-page .wizard-card {
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
+}
+
 .form-section-title {
   margin: 0 0 24px;
   color: var(--text);
