@@ -5,10 +5,10 @@
 ## 当前状态
 
 - 阶段：**P0–P6 全部完成**
-- 发布：tag `phase-0` ~ `phase-6`；最终门禁、21 个包 Linux/WSL 测试、双端构建与浏览器验收通过；发布版本 `V1.22`
+- 发布：tag `phase-0` ~ `phase-6` 与版本 tag `V1.0` ~ `V1.23`；最终门禁、Linux/WSL 测试、双端构建与浏览器验收通过；发布版本 `V1.23`
 - 已验收：Windows 服务真实安装/启动/停止/卸载（UAC 提权，临时服务已卸载）；systemd 用户级 transient 启停与 SIGTERM 优雅退出
 - 待复验：正式 Linux 发行版的 systemd 部署
-- 最近更新：2026-12-10（第三轮审计收尾：调度器暂停按 owner 归属、未变化文件批量查询、verify 重复读取优化、全量/增量过滤器统一、前端轮询竞态与弹窗焦点/日志上限加固）
+- 最近更新：2026-12-10（发布 V1.23：备份目录分层、未记录卷三选项与索引重建、pending 清理、删除任务可选删数据、自定义恢复目录、两轮代码审计修复与性能优化）
 
 ## 阶段总览
 
@@ -159,6 +159,7 @@
 | 2026-12-10 | 备份目录分层与未记录卷三选项 | 用户要求 dblock/dindex 分目录存放避免根目录杂乱；未记录 dlist 不应只能重建，还要能隔离或删除；隔离目录不要隐藏 | 增量布局改为 `{target}/dblock/`、`{target}/dindex/`、dlist 在根目录，不做旧布局兼容；新增 `volume.Path/ScanLayout/EnsureLayout` 统一路径，写入、恢复、校验、修复、重建、保留、compact、对账、未记录卷分析、pending 清理全部适配；隔离目录改为 `orphan-时间戳`；未记录卷区块改为“尝试重建 / 仅移动到隔离目录 / 删除多余的”，有 dlist 时清理需 `allow_dlist=true`，无 dlist 时隐藏重建；真实备份→恢复逐字节比对、索引丢失后重建、pending 子目录清理、自定义恢复扫描与三个选项浏览器验收通过 |
 | 2026-12-10 | 代码审计与性能修复 | 用户要求并行审计“屎山代码”与可优化点 | 安全：删除任务数据检查其他任务的 target/source 双向重叠、解析符号链接/junction、持任务锁并拒绝活动恢复/修复作业；删除版本同样持锁并检查活动作业；恢复目标与备份目录禁止双向包含；普通任务恢复忽略请求体 source_id。正确性：非空文件空 blockset 不再假成功、repair 取消不再记假坏卷、repair 块键改为 (hash,size)、verify 块读取加上限、自定义恢复缓存按签名代次化且不删使用中目录。去重：新增 `volume.MatchTaskName/ParseDListSequence/ValidName`，修复 reconcile 漏识别 `_2` dlist。性能：verify/compact 复用 BlockReader、state.Bus 新增 UpdateActive/RemoveActive、恢复/导出缓存块查询、重建缓存 full_hash。前端删除 TaskTable/ProgressCard 与死 CSS、统一格式化、全量列表去掉无效勾选、补 mock repair/delete_data/exclude_dir。全量测试、关键包 `-race`、双端编译与前端构建通过 |
 | 2026-12-10 | 第三轮：并发归属、批量查询与交互加固 | 继续清理审计遗留项 | 调度器暂停改为按 owner 获取/释放（repair/restore/manual），修复“修复暂停期间恢复结束提前 Resume”；`buildFileList` 对未变化文件改为每 500 个 blockset 批量查询（blockset/blocklist/entry+block），查询次数与文件数解耦；verify 缓存 blocklist 块内容并按卷缓存块列表，避免重复读卷/重复查询；新增 `internal/backup/filter` 统一全量与增量 include/exclude/exclude_dir 语义（原有行为逐行一致）；前端恢复/修复轮询加 generation，取消后旧响应不再回退进度；新增 `useDialogFocus`（焦点陷阱/busy 时 Esc 与遮罩失效/关闭恢复焦点）；日志历史上限 2000 条并改稳定 key。全量测试、关键包 `-race`、双端编译与浏览器验收通过 |
+| 2026-12-10 | V1.23 发布 | 用户要求更新版本并推送 Gitea | 版本号更新为 V1.23；打包 Windows/Linux 双端产物；README 特性与当前状态更新；本地提交推送 main 并打 tag `V1.23` |
 
 ## 下一步
 
