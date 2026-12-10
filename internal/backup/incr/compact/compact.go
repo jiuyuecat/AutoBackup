@@ -86,6 +86,13 @@ func Run(ctx context.Context, db *index.DB, task config.Task, targetDir string, 
 		return report, errors.New("compact 失败：目标目录不能为空")
 	}
 
+	// 整个 compact run 共用一个块读取器，避免每个存活块都重新打开旧 dblock。
+	reader, err := volume.NewBlockReader(targetDir)
+	if err != nil {
+		return report, fmt.Errorf("compact 失败：%w", err)
+	}
+	defer func() { _ = reader.Close() }()
+
 	blocksize := task.Blocksize
 	if blocksize <= 0 {
 		blocksize = defaultBlocksize
@@ -108,8 +115,9 @@ func Run(ctx context.Context, db *index.DB, task config.Task, targetDir string, 
 		dblockSize: dblockSize,
 		createdAt:  now().UTC().Format(time.RFC3339),
 		report:     &report,
+		reader:     reader,
 	}
-	err := r.run(ctx)
+	err = r.run(ctx)
 	return report, err
 }
 
@@ -125,6 +133,7 @@ type runner struct {
 	dblockSize int64
 	createdAt  string
 	report     *Report
+	reader     *volume.BlockReader
 
 	// blocklistHashes 是全部 blocklisthash.hash，用于判断新 dindex 需要
 	// 写哪些 list/<hash> 条目。
@@ -309,8 +318,8 @@ func selectCandidates(stats []*volumeStat) []*volumeStat {
 // compactVolume 重写一个旧 dblock。失败时保证旧卷与索引记录不被修改，
 // 并删除本次写出的新卷。
 func (r *runner) compactVolume(ctx context.Context, stat *volumeStat) error {
-	oldPath, err := r.volumePath(stat.vol.Name)
-	if err != nil {
+	// 卷名先校验（拒绝路径穿越/非文件名），实际读取复用 run 级块读取器。
+	if _, err := r.volumePath(stat.vol.Name); err != nil {
 		return err
 	}
 
@@ -330,7 +339,7 @@ func (r *runner) compactVolume(ctx context.Context, stat *volumeStat) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		data, err := volume.ReadBlock(oldPath, block.Hash)
+		data, err := r.reader.ReadBlock(stat.vol.Name, block.Hash)
 		if err != nil {
 			return fmt.Errorf("[%s] 读取数据卷 %s 的块 %s 失败: %w",
 				r.task.ID, stat.vol.Name, block.Hash, err)
@@ -340,6 +349,12 @@ func (r *runner) compactVolume(ctx context.Context, stat *volumeStat) error {
 				r.task.ID, stat.vol.Name, block.Hash, len(data), block.Size)
 		}
 		contents[blockKey{hash: block.Hash, size: block.Size}] = data
+	}
+
+	// 块已全部读入内存；释放旧卷句柄，保证 Windows 上后续删除旧卷文件不会
+	// 因文件仍被打开而失败。
+	if err := r.reader.Evict(stat.vol.Name); err != nil {
+		r.warn("关闭旧数据卷 %s 失败: %v", stat.vol.Name, err)
 	}
 
 	newVols, err := r.writeNewVolumes(ctx, stat, contents, lists)

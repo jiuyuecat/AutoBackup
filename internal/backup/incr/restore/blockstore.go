@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
-	"strings"
 
 	"autobackup/internal/backup/incr/core"
 	"autobackup/internal/backup/incr/index"
@@ -122,21 +120,21 @@ func (s *blockStore) readBlock(ctx context.Context, db *index.DB, block *index.B
 
 // volumeRecord 读取并缓存块所属的卷记录。
 func (s *blockStore) volumeRecord(ctx context.Context, db *index.DB, id int64) (*index.RemoteVolume, error) {
-	if volume, ok := s.volumes[id]; ok {
-		return volume, nil
+	if record, ok := s.volumes[id]; ok {
+		return record, nil
 	}
-	volume, err := db.GetVolume(ctx, id)
+	record, err := db.GetVolume(ctx, id)
 	if err != nil {
 		if errors.Is(err, index.ErrNotFound) {
 			return nil, fmt.Errorf("块引用的卷 %d 不存在", id)
 		}
 		return nil, err
 	}
-	if err := validateVolumeName(volume.Name); err != nil {
-		return nil, err
+	if !volume.ValidName(record.Name) {
+		return nil, fmt.Errorf("索引库中的卷名 %q 不是合法文件名", record.Name)
 	}
-	s.volumes[id] = volume
-	return volume, nil
+	s.volumes[id] = record
+	return record, nil
 }
 
 // openVolume 打开 dblock 并缓存；超过上限时按最近最少使用淘汰。
@@ -202,20 +200,4 @@ func (s *blockStore) evictOldest() {
 		_ = volume.file.Close()
 		delete(s.open, name)
 	}
-}
-
-// validateVolumeName 确认索引库里的卷名是纯文件名，不会逃出备份目标目录。
-func validateVolumeName(name string) error {
-	if name == "" {
-		return errors.New("索引库中的卷名为空")
-	}
-	if name == "." || name == ".." {
-		return fmt.Errorf("索引库中的卷名 %q 非法", name)
-	}
-	if name != filepath.Base(name) ||
-		strings.ContainsAny(name, `/\:`) ||
-		strings.ContainsRune(name, 0) {
-		return fmt.Errorf("索引库中的卷名 %q 不是合法文件名", name)
-	}
-	return nil
 }

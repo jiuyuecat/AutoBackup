@@ -320,7 +320,7 @@ func (v *verifier) checkDBlock(vol *index.RemoteVolume) error {
 		}
 		seen[file.Name] = true
 
-		data, err := verifyReadZipEntry(file)
+		data, err := verifyReadZipEntryLimit(file, block.Size)
 		if err != nil {
 			v.errorf("读取数据卷 %s 的块 %s 失败: %v", vol.Name, file.Name, err)
 			continue
@@ -601,4 +601,25 @@ func verifyReadZipEntry(file *zip.File) ([]byte, error) {
 	}
 	defer func() { _ = reader.Close() }()
 	return io.ReadAll(reader)
+}
+
+// verifyReadZipEntryLimit 按索引记录的大小限制读取 zip 条目。最多读取
+// limit+1 字节即可判断是否超限，避免损坏卷声明超大内容时耗尽内存。
+func verifyReadZipEntryLimit(file *zip.File, limit int64) ([]byte, error) {
+	if limit < 0 {
+		return nil, fmt.Errorf("索引记录的块大小 %d 无效", limit)
+	}
+	reader, err := file.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = reader.Close() }()
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("块内容超过索引记录的大小 %d 字节", limit)
+	}
+	return data, nil
 }

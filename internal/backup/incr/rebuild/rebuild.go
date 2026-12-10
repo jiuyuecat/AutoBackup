@@ -77,6 +77,9 @@ type runner struct {
 	blockIDs       map[blockKey]int64
 	blockSets      map[blockSetKey]int64
 	blockVolumeIDs map[string]int64
+	// fullHashes 缓存多块文件的 full_hash：同一 blocklist 哈希序列与文件大小
+	// 在多个版本中重复出现时复用，避免重复读取全部数据块。
+	fullHashes map[fullHashKey]string
 
 	// knownBlockSizes 用于在块大小与清单不一致时给出可诊断的错误。
 	knownBlockSizes map[string][]int64
@@ -125,6 +128,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		blockIDs:        make(map[blockKey]int64),
 		blockSets:       make(map[blockSetKey]int64),
 		blockVolumeIDs:  make(map[string]int64),
+		fullHashes:      make(map[fullHashKey]string),
 		knownBlockSizes: knownBlockSizes(scan.candidates),
 		reader:          newBlockReader(ctx, opt.targetDir),
 	}

@@ -213,7 +213,7 @@ type volumeState struct {
 type blockVolumeState struct {
 	volumeState
 	blocks       []index.Block
-	good         map[string][]byte
+	good         map[blockKey][]byte
 	missing      []index.Block
 	indexVolumes []index.RemoteVolume
 	affected     map[string]bool

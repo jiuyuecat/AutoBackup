@@ -489,6 +489,149 @@ function completedCleanupJob(
   return job
 }
 
+// ---- 校验/修复作业 mock：POST 后 queued → running → done，可轮询与取消 ----
+
+const repairJobs = new Map<string, RepairJob>()
+const repairTimers = new Map<string, MockTimer>()
+
+function isRepairMode(value: unknown): value is RepairJob['mode'] {
+  return (
+    value === 'verify' ||
+    value === 'repair' ||
+    value === 'rebuild' ||
+    value === 'cleanup'
+  )
+}
+
+function clearRepairTimer(id: string): void {
+  const timer = repairTimers.get(id)
+  if (timer === undefined) return
+  if (timer.interval !== undefined) clearInterval(timer.interval)
+  if (timer.timeout !== undefined) clearTimeout(timer.timeout)
+  repairTimers.delete(id)
+}
+
+function startMockRepair(taskId: string, mode: RepairJob['mode']): RepairJob {
+  repairCounter += 1
+  const now = new Date().toISOString()
+  const job: RepairJob = {
+    id: `repair-${taskId}-${Date.now()}-${repairCounter}`,
+    task_id: taskId,
+    mode,
+    status: 'queued',
+    phase: 'queued',
+    volumes_total: 6,
+    volumes_checked: 0,
+    bad_volumes: 0,
+    blocks_total: 48,
+    blocks_checked: 0,
+    blocks_recovered: 0,
+    current_volume: '',
+    error: '',
+    warnings: [],
+    created_at: now,
+    started_at: '',
+    finished_at: '',
+  }
+  repairJobs.set(job.id, job)
+  const timeout = setTimeout(() => {
+    const current = repairJobs.get(job.id)
+    if (current === undefined || current.status !== 'queued') return
+    current.status = 'running'
+    current.phase = mode === 'verify' ? 'verifying' : 'repairing'
+    current.started_at = new Date().toISOString()
+    broadcast()
+    const interval = setInterval(() => tickMockRepair(job.id), 450)
+    repairTimers.set(job.id, { interval })
+  }, 300)
+  repairTimers.set(job.id, { timeout })
+  return job
+}
+
+function tickMockRepair(id: string): void {
+  const job = repairJobs.get(id)
+  if (job === undefined) return
+  job.volumes_checked = Math.min(job.volumes_total, job.volumes_checked + 2)
+  job.blocks_checked = Math.min(
+    job.blocks_total,
+    Math.round((job.volumes_checked / job.volumes_total) * job.blocks_total),
+  )
+  job.current_volume =
+    job.volumes_checked >= job.volumes_total
+      ? ''
+      : `dblock-${pad2(job.volumes_checked)}.dblock.zip`
+  if (job.volumes_checked >= job.volumes_total) {
+    finishMockRepair(id, false)
+  } else {
+    broadcast()
+  }
+}
+
+function finishMockRepair(id: string, cancelled: boolean): void {
+  clearRepairTimer(id)
+  const job = repairJobs.get(id)
+  if (job === undefined) return
+  job.finished_at = new Date().toISOString()
+  job.current_volume = ''
+  if (cancelled) {
+    job.status = 'cancelled'
+    job.phase = 'cancelled'
+    appendLog('WARN', `[${job.task_id}] 校验作业已取消`)
+    broadcast()
+    return
+  }
+  job.status = 'done'
+  job.phase = 'done'
+  job.volumes_checked = job.volumes_total
+  job.blocks_checked = job.blocks_total
+  if (job.mode === 'rebuild') {
+    job.rebuild = {
+      versions: 3,
+      files: 42,
+      blocks: 1280,
+      block_sets: 7,
+      index_backup: 'D:\\AutoBackupData\\index\\mock\\index.db.bak',
+      warnings: [],
+    }
+  } else if (job.mode === 'cleanup') {
+    job.cleanup = {
+      quarantine_dir: '',
+      quarantined: 0,
+      deleted: 0,
+      skipped: [],
+      bytes: 0,
+    }
+  } else {
+    job.report = {
+      mode: job.mode,
+      volumes_checked: job.volumes_total,
+      bad_volumes: [],
+      affected_files: [],
+      affected_files_count: 0,
+      affected_files_truncated: false,
+      affected_versions: [],
+      repaired_metadata: [],
+      recovered_blocks: 0,
+      unrecovered_blocks: 0,
+      unrecoverable_files: [],
+      warnings: [],
+      errors: [],
+    }
+  }
+  appendLog('INFO', `[${job.task_id}] ${job.mode === 'verify' ? '校验' : '校验与修复'}完成`)
+  broadcast()
+}
+
+function cancelMockRepair(id: string): boolean {
+  const job = repairJobs.get(id)
+  if (job === undefined) return false
+  if (job.status === 'done' || job.status === 'error' || job.status === 'cancelled') {
+    return true
+  }
+  finishMockRepair(id, true)
+  return true
+}
+
 function isRunning(status: string): boolean {
   return [
     'queued',
@@ -838,8 +981,14 @@ function parseFilters(value: unknown): TaskFilter[] {
   for (const raw of value) {
     if (raw === null || typeof raw !== 'object') continue
     const item = raw as Record<string, unknown>
+    const kind: TaskFilter['kind'] =
+      item.kind === 'include'
+        ? 'include'
+        : item.kind === 'exclude_dir'
+          ? 'exclude_dir'
+          : 'exclude'
     result.push({
-      kind: item.kind === 'include' ? 'include' : 'exclude',
+      kind,
       pattern: str(item.pattern),
     })
   }
@@ -922,8 +1071,8 @@ function validate(body: Record<string, unknown>, id: string, isCreate: boolean):
         return { field: 'filters', step: 3, error: '过滤器条目格式无效' }
       }
       const item = raw as Record<string, unknown>
-      if (item.kind !== 'include' && item.kind !== 'exclude') {
-        return { field: 'filters', step: 3, error: '过滤器类型必须是 include 或 exclude' }
+      if (item.kind !== 'include' && item.kind !== 'exclude' && item.kind !== 'exclude_dir') {
+        return { field: 'filters', step: 3, error: '过滤器类型必须是 include、exclude 或 exclude_dir' }
       }
       try {
         if (patternError(str(item.pattern)) !== null) {
@@ -1225,6 +1374,35 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
+  const repairJobMatch = /^\/api\/repair\/([^/]+)(?:\/(cancel))?$/.exec(path)
+  if (repairJobMatch !== null) {
+    const jobId = decodeID(repairJobMatch[1])
+    const action = repairJobMatch[2] ?? ''
+    if (action === 'cancel') {
+      if (method !== 'POST') {
+        sendError(res, 405, 'method not allowed')
+        return
+      }
+      if (!cancelMockRepair(jobId)) {
+        sendError(res, 404, '校验作业不存在')
+        return
+      }
+      sendJSON(res, 200, { ok: true, job: repairJobs.get(jobId) })
+      return
+    }
+    if (method !== 'GET') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const job = repairJobs.get(jobId)
+    if (job === undefined) {
+      sendError(res, 404, '校验作业不存在')
+      return
+    }
+    sendJSON(res, 200, { ok: true, job })
+    return
+  }
+
   if (path === '/api/tasks') {
     if (method === 'GET') {
       const list = [...tasks.values()].sort((a, b) => a.id.localeCompare(b.id))
@@ -1266,6 +1444,34 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       return error === undefined ? { id, ok: true } : { id, ok: false, error }
     })
     sendJSON(res, 200, { ok: true, results })
+    return
+  }
+
+  const taskRepairMatch = /^\/api\/tasks\/([^/]+)\/repair$/.exec(path)
+  if (taskRepairMatch !== null) {
+    if (method !== 'POST') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const id = decodeID(taskRepairMatch[1])
+    const task = tasks.get(id)
+    if (task === undefined) {
+      sendError(res, 404, '任务不存在')
+      return
+    }
+    if (isRunning(task.status)) {
+      sendError(res, 409, '任务正在运行，无法启动校验')
+      return
+    }
+    const body = await readJSON(req)
+    const requested = body.mode === undefined ? 'repair' : str(body.mode)
+    if (!isRepairMode(requested)) {
+      sendError(res, 400, '校验模式必须是 verify、repair、rebuild 或 cleanup')
+      return
+    }
+    const job = startMockRepair(id, requested)
+    appendLog('INFO', `[${id}] 已启动校验作业（${requested}）`)
+    sendJSON(res, 202, { ok: true, job })
     return
   }
 
@@ -1539,8 +1745,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     }
     tasks.delete(id)
     runsByTask.delete(id)
-    appendLog('INFO', `[${id}] 任务已删除`)
-    sendJSON(res, 200, { ok: true })
+    const deleteData = url.searchParams.get('delete_data') === '1'
+    appendLog('INFO', `[${id}] 任务已删除${deleteData ? '（含备份数据）' : ''}`)
+    sendJSON(res, 200, { ok: true, data_removed: deleteData, warnings: [] })
     return
   }
 
@@ -1589,6 +1796,11 @@ export function mockApiPlugin(): Plugin {
           if (timer.timeout !== undefined) clearTimeout(timer.timeout)
         }
         timers.clear()
+        for (const timer of repairTimers.values()) {
+          if (timer.interval !== undefined) clearInterval(timer.interval)
+          if (timer.timeout !== undefined) clearTimeout(timer.timeout)
+        }
+        repairTimers.clear()
         for (const interval of restoreIntervals.values()) clearInterval(interval)
         restoreIntervals.clear()
         for (const timeout of restoreTimeouts.values()) clearTimeout(timeout)

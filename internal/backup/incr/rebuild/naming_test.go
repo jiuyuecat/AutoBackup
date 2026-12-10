@@ -1,38 +1,30 @@
 package rebuild
 
 import (
-	"regexp"
 	"testing"
 
 	"autobackup/internal/backup/incr/core"
+	"autobackup/internal/backup/incr/volume"
 )
 
 func TestDListSequence(t *testing.T) {
-	re := regexp.MustCompile(`^task_(\d{8})_(\d{6})(?:_(\d+))?\.dlist\.zip$`)
-
 	cases := []struct {
-		name    string
-		want    int
-		wantErr bool
+		name string
+		want int
+		ok   bool
 	}{
-		{"task_20261208_030405.dlist.zip", 1, false},
-		{"task_20261208_030405_2.dlist.zip", 2, false},
-		{"task_20261208_030405_10.dlist.zip", 10, false},
-		{"task_20261208_030405_0.dlist.zip", 0, true},
-		{"task_20261208_030405_.dlist.zip", 0, true},
-		{"task_2026128_030405.dlist.zip", 0, true},
-		{"other_20261208_030405.dlist.zip", 0, true},
+		{"task_20261208_030405.dlist.zip", 1, true},
+		{"task_20261208_030405_2.dlist.zip", 2, true},
+		{"task_20261208_030405_10.dlist.zip", 10, true},
+		{"task_20261208_030405_0.dlist.zip", 0, false},
+		{"task_20261208_030405_.dlist.zip", 0, false},
+		{"task_2026128_030405.dlist.zip", 0, false},
+		{"other_20261208_030405.dlist.zip", 0, false},
 	}
 	for _, tc := range cases {
-		got, err := dlistSequence(re, tc.name)
-		if tc.wantErr {
-			if err == nil {
-				t.Fatalf("%s 应返回错误", tc.name)
-			}
-			continue
-		}
-		if err != nil || got != tc.want {
-			t.Fatalf("%s 序号 = %d, err = %v，期望 %d", tc.name, got, err, tc.want)
+		got, ok := volume.ParseDListSequence("task", tc.name)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("%s 序号 = %d, ok = %v，期望 %d, %v", tc.name, got, ok, tc.want, tc.ok)
 		}
 	}
 }

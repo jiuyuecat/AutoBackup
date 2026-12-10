@@ -142,7 +142,16 @@ async function confirmDelete(): Promise<void> {
       })
       pendingDelete.value = null
       if (result.warnings.length > 0) {
-        setBanner('warning', `任务「${row.name}」已删除，但部分数据处理失败：${result.warnings[0]}`)
+        const details = result.warnings.slice(0, 3)
+        const extra =
+          result.warnings.length > details.length
+            ? `（共 ${result.warnings.length} 条，显示前 ${details.length} 条）`
+            : ''
+        setBanner(
+          'warning',
+          `任务「${row.name}」已删除，但部分数据处理失败${extra}`,
+          details,
+        )
       } else {
         setBanner('success', `任务「${row.name}」已删除`)
       }

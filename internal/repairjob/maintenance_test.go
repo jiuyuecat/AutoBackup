@@ -85,7 +85,7 @@ func TestSubmitSupportsAllModesAndRejectsInvalidMode(t *testing.T) {
 	repairTask := h.task("mode-repair", config.TaskTypeIncremental)
 	rebuildTask := h.task("mode-rebuild", config.TaskTypeIncremental)
 	cleanupTask := h.task("mode-cleanup", config.TaskTypeIncremental)
-	writeTestVolume(t, cleanupTask.TargetPath, "mode-cleanup_0001.dblock.zip", "block")
+	writeTestVolume(t, cleanupTask.TargetPath, "mode-cleanup_b00000000000000000000000000000000.dblock.zip", "block")
 
 	m := newMaintenanceManager(t, h, Options{
 		RunRebuild: func(_ context.Context, opts rebuild.Options) (rebuild.Report, error) {
@@ -181,8 +181,8 @@ func TestAnalyzeOrphansWithoutIndexListsAllVolumes(t *testing.T) {
 	h := newRepairjobHarness(t)
 	task := h.task("analyze-task", config.TaskTypeIncremental)
 	writeTestVolume(t, task.TargetPath, "analyze-task_20261201_000000.dlist.zip", "list")
-	writeTestVolume(t, task.TargetPath, "analyze-task_b0001.dblock.zip", "block")
-	writeTestVolume(t, task.TargetPath, "analyze-task_i0001.dindex.zip", "index")
+	writeTestVolume(t, task.TargetPath, "analyze-task_b00000000000000000000000000000000.dblock.zip", "block")
+	writeTestVolume(t, task.TargetPath, "analyze-task_i00000000000000000000000000000000.dindex.zip", "index")
 	writeTestVolume(t, task.TargetPath, "unrelated.txt", "ignored")
 
 	m := newMaintenanceManager(t, h, Options{})
@@ -422,7 +422,7 @@ func TestRebuildCancelKeepsOldIndexAndDropsTemp(t *testing.T) {
 func TestCleanupJobMapsResult(t *testing.T) {
 	h := newRepairjobHarness(t)
 	task := h.task("cleanup-job", config.TaskTypeIncremental)
-	writeTestVolume(t, task.TargetPath, "cleanup-job_0001.dblock.zip", "block")
+	writeTestVolume(t, task.TargetPath, "cleanup-job_b00000000000000000000000000000000.dblock.zip", "block")
 
 	var captured orphan.CleanupOptions
 	m := newMaintenanceManager(t, h, Options{

@@ -122,11 +122,54 @@ func (b *Bus) SetTasks(tasks []TaskView) {
 }
 
 // SetActive 整体替换运行中进度。
+//
+// 按任务增量更新请用 UpdateActive/RemoveActive：那两者在锁内原地修改，
+// 不会覆盖并发任务的条目。
 func (b *Bus) SetActive(active []Active) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.active = cloneActive(active)
 	b.notifyLocked()
+}
+
+// UpdateActive 按 TaskID 原位替换 active 中的条目；不存在时追加到末尾。
+//
+// 整个操作在 b.mu 内完成，其他任务的条目保持不变且顺序不变。调用方只需
+// 构造本任务的快照，不必先 Snapshot 再 SetActive，因此也不会深拷贝日志、
+// 任务列表与警告。Active 全是值字段，写入后调用方无法再影响内部状态。
+func (b *Bus) UpdateActive(active Active) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	for i := range b.active {
+		if b.active[i].TaskID == active.TaskID {
+			b.active[i] = active
+			b.notifyLocked()
+			return
+		}
+	}
+	b.active = append(b.active, active)
+	b.notifyLocked()
+}
+
+// RemoveActive 删除指定任务的 active 条目；不存在时 no-op。
+//
+// 只影响目标 TaskID，其他任务的条目保持不变。
+func (b *Bus) RemoveActive(taskID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	for i := range b.active {
+		if b.active[i].TaskID != taskID {
+			continue
+		}
+		// 用 copy 保持其余条目的顺序，并清空尾部槽位避免继续持有字符串。
+		copy(b.active[i:], b.active[i+1:])
+		b.active[len(b.active)-1] = Active{}
+		b.active = b.active[:len(b.active)-1]
+		b.notifyLocked()
+		return
+	}
 }
 
 // SetMessage 设置界面底部消息（任务结束摘要等）。

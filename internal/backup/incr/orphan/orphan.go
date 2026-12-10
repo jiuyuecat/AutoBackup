@@ -3,8 +3,8 @@
 // 启动对账（reconcile）只对这类文件告警、不自动处理；本包提供可复用的
 // 分析与显式清理能力，供 Web API 与作业管理器调用。安全边界：
 //   - 只处理目标目录布局中的普通文件（根目录 dlist、dblock/ 下的 dblock、
-//     dindex/ 下的 dindex），且文件名必须是本任务的正式卷
-//     （{taskID}_ 前缀 + .dblock.zip/.dindex.zip/.dlist.zip 后缀）；
+//     dindex/ 下的 dindex），且文件名必须严格匹配本任务的正式卷名
+//     （由 volume.MatchTaskName 统一校验，其他任务卷与松散相似名一律忽略）；
 //   - 未记录的 dlist 可能承载索引库之外的旧版本，默认拒绝清理：只要目录中
 //     存在未记录 dlist，Cleanup 直接返回 ErrProtected；调用方确认风险后可用
 //     CleanupOptions.AllowProtected 显式允许把 dlist 一并隔离/删除。
@@ -38,10 +38,6 @@ const (
 )
 
 const (
-	suffixList  = ".dlist.zip"
-	suffixBlock = ".dblock.zip"
-	suffixIndex = ".dindex.zip"
-
 	// quarantinePrefix 是目标目录下隔离目录的前缀。
 	quarantinePrefix = "orphan-"
 	// timeLayout 与全量任务命名一致：本地时间 YYYYMMDD_HHMMSS。
@@ -284,20 +280,19 @@ func scanItems(ctx context.Context, target, taskID string, recorded map[string]s
 	return items, nil
 }
 
-// classifyVolume 按文件名判断本任务卷类型。
+// classifyVolume 按文件名判断本任务卷类型。严格使用 volume 包的统一
+// 校验：其他任务卷、大小写/位数不符的名字与松散相似名一律拒绝。
 func classifyVolume(name, taskID string) (Type, bool) {
-	if taskID == "" || name != filepath.Base(name) {
+	typ, ok := volume.Classify(name)
+	if !ok || !volume.MatchTaskName(taskID, name) {
 		return "", false
 	}
-	if !strings.HasPrefix(name, taskID+"_") {
-		return "", false
-	}
-	switch {
-	case strings.HasSuffix(name, suffixList):
+	switch typ {
+	case volume.TypeList:
 		return TypeList, true
-	case strings.HasSuffix(name, suffixBlock):
+	case volume.TypeBlock:
 		return TypeBlock, true
-	case strings.HasSuffix(name, suffixIndex):
+	case volume.TypeIndex:
 		return TypeIndex, true
 	default:
 		return "", false

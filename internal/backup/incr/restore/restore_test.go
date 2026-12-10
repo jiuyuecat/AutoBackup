@@ -579,6 +579,57 @@ func TestRestoreMissingBlockset(t *testing.T) {
 	}
 }
 
+// TestRestoreNonEmptyFileEmptyBlockset 大小非 0 但 blockset 长度为 0 时该文件
+// 失败，不创建空文件，也不计入 Restored/Bytes；其他文件继续恢复。
+func TestRestoreNonEmptyFileEmptyBlockset(t *testing.T) {
+	f := restoreNewFixture(t)
+	okData := []byte("good content")
+	f.addFile("ok.txt", okData)
+	f.addFileEmptyBlockset("bad.txt", []byte("data without blocks"))
+	f.build()
+
+	engine := New(Options{IndexDir: f.indexDir, TaskID: f.task.ID, TargetDir: f.restoreDir})
+	report, err := engine.Restore(context.Background(), Request{}, f.task)
+	if err != nil {
+		t.Fatalf("恢复失败: %v", err)
+	}
+	if report.Restored != 1 || report.Bytes != int64(len(okData)) {
+		t.Errorf("Restored = %d, Bytes = %d，期望 1 / %d", report.Restored, report.Bytes, len(okData))
+	}
+	if len(report.Errors) != 1 || !restoreWarningContains(report.Errors, "块序列") ||
+		!restoreWarningContains(report.Errors, "长度为 0") {
+		t.Errorf("Errors = %v，期望包含空块序列错误", report.Errors)
+	}
+	restoreCheckFile(t, f.restoreDir, "ok.txt", okData)
+	restoreCheckAbsent(t, filepath.Join(f.restoreDir, "bad.txt"))
+	restoreAssertNoTmp(t, f.restoreDir)
+}
+
+// TestRestoreEmptyFileFullHashMismatch 空文件的 blockset.full_hash 与空内容
+// SHA256 不一致时记为错误，不生成该文件。
+func TestRestoreEmptyFileFullHashMismatch(t *testing.T) {
+	f := restoreNewFixture(t)
+	okData := []byte("good content")
+	f.addFile("ok.txt", okData)
+	f.addFileBadFullHash("empty-bad.txt", nil)
+	f.build()
+
+	engine := New(Options{IndexDir: f.indexDir, TaskID: f.task.ID, TargetDir: f.restoreDir})
+	report, err := engine.Restore(context.Background(), Request{}, f.task)
+	if err != nil {
+		t.Fatalf("恢复失败: %v", err)
+	}
+	if report.Restored != 1 {
+		t.Errorf("Restored = %d，期望 1", report.Restored)
+	}
+	if len(report.Errors) != 1 || !restoreWarningContains(report.Errors, "文件内容校验失败") {
+		t.Errorf("Errors = %v，期望包含文件内容校验失败", report.Errors)
+	}
+	restoreCheckFile(t, f.restoreDir, "ok.txt", okData)
+	restoreCheckAbsent(t, filepath.Join(f.restoreDir, "empty-bad.txt"))
+	restoreAssertNoTmp(t, f.restoreDir)
+}
+
 // TestRestorePreflightErrors 覆盖参数校验、索引库/备份目录缺失与版本不存在。
 func TestRestorePreflightErrors(t *testing.T) {
 	std := restoreBuildStandard(t)

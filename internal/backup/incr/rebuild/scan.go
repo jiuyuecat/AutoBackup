@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,25 +91,17 @@ type scanner struct {
 	targetDir string
 	now       func() time.Time
 
-	blockRE *regexp.Regexp
-	indexRE *regexp.Regexp
-	listRE  *regexp.Regexp
-
 	warnings []string
 }
 
 // scanVolumes 扫描目标目录中的正式卷、读取 dindex/dlist 文件头并建立
 // 块候选映射。所有卷文件只读。
 func scanVolumes(ctx context.Context, opt settings) (*scanResult, error) {
-	prefix := regexp.QuoteMeta(opt.taskID) + `_`
 	s := &scanner{
 		ctx:       ctx,
 		taskID:    opt.taskID,
 		targetDir: opt.targetDir,
 		now:       opt.now,
-		blockRE:   regexp.MustCompile(`^` + prefix + `b[0-9a-f]{32}\.dblock\.zip$`),
-		indexRE:   regexp.MustCompile(`^` + prefix + `i[0-9a-f]{32}\.dindex\.zip$`),
-		listRE:    regexp.MustCompile(`^` + prefix + `(\d{8})_(\d{6})(?:_(\d+))?\.dlist\.zip$`),
 	}
 	return s.scan()
 }
@@ -200,21 +191,20 @@ func (s *scanner) collectNames() (volumeNames, error) {
 			return names, cancelError(err)
 		}
 		name := file.Name
-		switch {
-		case s.blockRE.MatchString(name):
-			names.dblocks = append(names.dblocks, name)
-		case s.indexRE.MatchString(name):
-			names.indexes = append(names.indexes, name)
-		case s.listRE.MatchString(name):
-			if _, err := dlistSequence(s.listRE, name); err != nil {
-				s.warn("忽略文件名无法解析的清单卷 %s: %v", name, err)
-				continue
-			}
-			names.dlists = append(names.dlists, name)
-		default:
+		typ, ok := volume.Classify(name)
+		if !ok || !volume.MatchTaskName(s.taskID, name) {
 			if s.looksLikeVolume(name) {
 				s.warn("忽略命名不符合增量卷格式的文件 %s", name)
 			}
+			continue
+		}
+		switch typ {
+		case volume.TypeBlock:
+			names.dblocks = append(names.dblocks, name)
+		case volume.TypeIndex:
+			names.indexes = append(names.indexes, name)
+		case volume.TypeList:
+			names.dlists = append(names.dlists, name)
 		}
 	}
 	return names, nil
@@ -226,25 +216,8 @@ func (s *scanner) looksLikeVolume(name string) bool {
 	if !strings.HasPrefix(name, s.taskID+"_") {
 		return false
 	}
-	return strings.HasSuffix(name, ".dblock.zip") ||
-		strings.HasSuffix(name, ".dindex.zip") ||
-		strings.HasSuffix(name, ".dlist.zip")
-}
-
-// dlistSequence 返回同一秒内 dlist 的序号（基础名为 1，_2 为 2）。
-func dlistSequence(re *regexp.Regexp, name string) (int, error) {
-	match := re.FindStringSubmatch(name)
-	if match == nil {
-		return 0, errors.New("文件名不匹配清单卷格式")
-	}
-	if match[3] == "" {
-		return 1, nil
-	}
-	seq, err := strconv.Atoi(match[3])
-	if err != nil || seq <= 0 {
-		return 0, fmt.Errorf("序号 %q 无效", match[3])
-	}
-	return seq, nil
+	_, ok := volume.Classify(name)
+	return ok
 }
 
 // readDListHeaders 读取每个 dlist 的 manifest/fileset 头，确定块大小与排序。
@@ -305,9 +278,9 @@ func (s *scanner) readDListHeaders(names []string, result *scanResult, fileInfo 
 			return fmt.Errorf("清单卷 %s 的 fileset.timestamp %q 无效: %w",
 				name, fileset.Timestamp, err)
 		}
-		seq, err := dlistSequence(s.listRE, name)
-		if err != nil {
-			return fmt.Errorf("清单卷 %s 的序号无效: %w", name, err)
+		seq, ok := volume.ParseDListSequence(s.taskID, name)
+		if !ok {
+			return fmt.Errorf("清单卷 %s 的序号无效", name)
 		}
 		info := fileInfo[name]
 		result.dlists = append(result.dlists, &dlistVolume{

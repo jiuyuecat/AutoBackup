@@ -12,6 +12,9 @@ import (
 
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
+	"autobackup/internal/restorejob"
+	"autobackup/internal/scheduler"
 	"autobackup/internal/state"
 )
 
@@ -230,5 +233,103 @@ func TestDeleteVersionAPIWithoutManager(t *testing.T) {
 		fmt.Sprintf("/api/tasks/%s/versions/1/delete", task.ID))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("状态码 = %d，期望 503，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestDeleteVersionRejectsWhenTaskLocked(t *testing.T) {
+	env := restoreWebNewEnv(t)
+	task := env.createTask(func(task *config.Task) {
+		task.ID = "inc"
+		task.Type = config.TaskTypeIncremental
+	})
+	versions := seedIncrementalVersions(t, env, task.ID, 2)
+
+	lock, err := fsutil.NewLock(filepath.Join(env.dataDir, "locks", task.ID+".lock"))
+	if err != nil {
+		t.Fatalf("创建任务锁失败: %v", err)
+	}
+	if err := lock.Lock(); err != nil {
+		t.Fatalf("获取任务锁失败: %v", err)
+	}
+	defer func() {
+		_ = lock.Unlock()
+		_ = lock.Close()
+	}()
+
+	rec := doRequest(env.server, http.MethodPost,
+		fmt.Sprintf("/api/tasks/%s/versions/%d/delete", task.ID, versions[0].id))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("任务锁被占用时状态码 = %d，期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	db := openWebIndexDB(t, env, task.ID)
+	defer func() { _ = db.Close() }()
+	if _, err := db.GetFileSet(context.Background(), versions[0].id); err != nil {
+		t.Fatalf("拒绝删除后版本应保留: %v", err)
+	}
+}
+
+func TestDeleteVersionRejectsActiveRestoreJob(t *testing.T) {
+	env := restoreWebNewEnv(t)
+	task := env.createTask(func(task *config.Task) {
+		task.ID = "inc"
+		task.Type = config.TaskTypeIncremental
+	})
+	versions := seedIncrementalVersions(t, env, task.ID, 2)
+
+	if _, _, err := env.manager.Submit(restorejob.SubmitRequest{
+		TaskID:    task.ID,
+		TargetDir: filepath.Join(env.root, "restore"),
+	}); err != nil {
+		t.Fatalf("提交恢复作业失败: %v", err)
+	}
+
+	rec := doRequest(env.server, http.MethodPost,
+		fmt.Sprintf("/api/tasks/%s/versions/%d/delete", task.ID, versions[0].id))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("存在排队恢复作业时状态码 = %d，期望 409，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	db := openWebIndexDB(t, env, task.ID)
+	defer func() { _ = db.Close() }()
+	if _, err := db.GetFileSet(context.Background(), versions[0].id); err != nil {
+		t.Fatalf("拒绝删除后版本应保留: %v", err)
+	}
+}
+
+func TestDeleteVersionRejectsRunningOrQueuedBackup(t *testing.T) {
+	env := restoreWebNewEnv(t)
+	task := env.createTask(func(task *config.Task) {
+		task.ID = "inc"
+		task.Type = config.TaskTypeIncremental
+	})
+	versions := seedIncrementalVersions(t, env, task.ID, 2)
+
+	runner := &blockingRunner{started: make(chan string, 1), release: make(chan struct{})}
+	sched := scheduler.New(scheduler.Options{
+		Store:  env.store,
+		Runner: runner,
+		Tick:   10 * time.Millisecond,
+		Reload: 10 * time.Millisecond,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := sched.Start(ctx); err != nil {
+		cancel()
+		t.Fatalf("启动调度器失败: %v", err)
+	}
+	t.Cleanup(func() {
+		close(runner.release)
+		cancel()
+		sched.Wait()
+	})
+	env.server.sched = sched
+
+	if !sched.Enqueue(task.ID) {
+		t.Fatal("任务入队失败")
+	}
+	rec := doRequest(env.server, http.MethodPost,
+		fmt.Sprintf("/api/tasks/%s/versions/%d/delete", task.ID, versions[0].id))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("任务运行或排队时状态码 = %d，期望 409，响应 %s", rec.Code, rec.Body.String())
 	}
 }

@@ -124,8 +124,6 @@ func (m *Manager) Start(ctx context.Context) error {
 	if m.store == nil {
 		return errors.New("恢复管理器缺少任务存储")
 	}
-	// 上次进程的临时索引与内存注册表都已失效，启动时一并清理。
-	m.resetCustomSources()
 
 	m.mu.Lock()
 	if m.started {
@@ -139,6 +137,10 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.started = true
 	m.lifecycle = ctx
 	m.mu.Unlock()
+
+	// 上次进程的临时索引与内存注册表都已失效，启动时一并清理。必须放在
+	// started/closed 检查之后，重复 Start 不能清掉正在使用的缓存。
+	m.resetCustomSources()
 
 	m.wg.Add(1)
 	go m.worker(ctx)
@@ -642,6 +644,28 @@ func (m *Manager) trimLocked() {
 			return
 		}
 	}
+}
+
+// customIndexDirInUse 判断索引目录是否仍被排队或运行中的恢复作业使用。
+// 用于重扫自定义目录/删除任务数据时保护作业正在读取的缓存。
+func (m *Manager) customIndexDirInUse(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, entry := range m.jobs {
+		if entry == nil {
+			continue
+		}
+		if entry.job.Status != StatusQueued && entry.job.Status != StatusRunning {
+			continue
+		}
+		if entry.indexDir == dir {
+			return true
+		}
+	}
+	return false
 }
 
 // shutdown 在生命周期结束时取消剩余排队作业并标记管理器关闭。

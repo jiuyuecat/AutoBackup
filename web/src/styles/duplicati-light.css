@@ -467,14 +467,6 @@ html[data-theme="light"] .empty-cell {
   color: var(--muted);
 }
 
-html[data-theme="light"] .task-name {
-  color: var(--text);
-}
-
-html[data-theme="light"] .task-id {
-  color: var(--accent-2);
-}
-
 html[data-theme="light"] .tag {
   border-color: var(--border);
 }
@@ -537,26 +529,9 @@ html[data-theme="light"] .tone-idle {
 }
 
 /* ===== 运行进度 ===== */
-html[data-theme="light"] .active-item {
-  border-color: var(--border-soft);
-  background: var(--panel-2);
-}
-
-html[data-theme="light"] .active-name {
-  color: var(--accent-2);
-}
-
-html[data-theme="light"] .active-phase {
-  color: var(--running);
-}
-
 html[data-theme="light"] .active-stats,
 html[data-theme="light"] .active-file {
   color: var(--muted);
-}
-
-html[data-theme="light"] .active-speed {
-  color: var(--ok);
 }
 
 html[data-theme="light"] .progress-track {

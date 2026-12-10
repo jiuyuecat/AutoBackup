@@ -17,7 +17,8 @@ import type {
   RepairReport,
 } from '../api/types'
 import { messageOf } from '../stores/app'
-import { phaseLabel, progressPercent, statusInfo } from '../utils/format'
+import { formatBytes, formatDateTime, phaseLabel, progressPercent, statusInfo } from '../utils/format'
+import { isTerminalJobStatus } from '../utils/restore'
 import AppIcon from './AppIcon.vue'
 
 const props = defineProps<{
@@ -54,8 +55,6 @@ const lastCleanupMode = ref<CleanupMode | null>(null)
 
 let pollTimer: number | undefined
 let deleteConfirmTimer: number | undefined
-/** 每个作业只触发一次终态后的未记录卷刷新。 */
-let orphansRefreshedJobId = ''
 /** 每次打开/切换任务都递增，用来丢弃已过期的异步响应。 */
 let session = 0
 
@@ -276,24 +275,6 @@ function formatCount(value: number): string {
   return n.toLocaleString('zh-CN')
 }
 
-/** 未记录卷大小：B/KB/MB，固定保留 1 位小数。 */
-function formatVolumeSize(value: number): string {
-  const n = Number(value)
-  if (!Number.isFinite(n) || n <= 0) return '0.0 B'
-  if (n < 1024) return `${n.toFixed(1)} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`
-}
-
-/** 把 RFC3339 的 T/Z 去掉，只保留日期和时间；不改变 UTC 时刻。 */
-function formatAffectedVersion(value: string): string {
-  return value.replace('T', ' ').replace(/Z$/, '')
-}
-
-function isTerminalStatus(value: string): boolean {
-  return value === 'done' || value === 'error' || value === 'cancelled'
-}
-
 function stopPolling(): void {
   if (pollTimer !== undefined) {
     window.clearTimeout(pollTimer)
@@ -323,17 +304,7 @@ function resetState(): void {
   orphans.value = null
   orphansLoading.value = false
   orphansError.value = ''
-  orphansRefreshedJobId = ''
   lastCleanupMode.value = null
-}
-
-/** 终端作业结束后刷新未记录卷分析，便于重新打开时展示最新状态。 */
-function refreshOrphansAfterJob(current: RepairJob): void {
-  if (current.mode !== 'rebuild' && current.mode !== 'cleanup') return
-  if (!isTerminalStatus(current.status)) return
-  if (orphansRefreshedJobId === current.id) return
-  orphansRefreshedJobId = current.id
-  void loadOrphans()
 }
 
 async function loadOrphans(): Promise<void> {
@@ -358,10 +329,8 @@ async function loadOrphans(): Promise<void> {
 function applyStartedJob(started: RepairJob): void {
   job.value = started
   jobId.value = started.id
-  orphansRefreshedJobId = ''
-  if (isTerminalStatus(started.status)) {
+  if (isTerminalJobStatus(started.status)) {
     stopPolling()
-    refreshOrphansAfterJob(started)
   } else {
     schedulePoll(0)
   }
@@ -386,9 +355,8 @@ async function pollJob(): Promise<void> {
     if (mySession !== session || jobId.value !== id || !props.open) return
     job.value = current
     error.value = ''
-    if (isTerminalStatus(current.status)) {
+    if (isTerminalJobStatus(current.status)) {
       stopPolling()
-      refreshOrphansAfterJob(current)
     } else {
       schedulePoll(POLL_INTERVAL_MS)
     }
@@ -491,7 +459,7 @@ async function cancelJob(): Promise<void> {
     const updated = await cancelRepair(id)
     if (mySession !== session || jobId.value !== id || !props.open) return
     job.value = updated
-    if (isTerminalStatus(updated.status)) {
+    if (isTerminalJobStatus(updated.status)) {
       stopPolling()
     } else {
       schedulePoll(250)
@@ -591,6 +559,14 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"
+                :disabled="starting || orphansLoading"
+                @click="loadOrphans"
+              >
+                {{ orphansLoading ? '分析中…' : '重试分析' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
                 :disabled="starting"
                 @click="beginRebuild"
               >
@@ -660,7 +636,7 @@ onBeforeUnmount(() => {
                     {{ item.type }}
                   </span>
                   <span class="repair-orphan-name" :title="item.name">{{ item.name }}</span>
-                  <span class="repair-orphan-size">{{ formatVolumeSize(item.size) }}</span>
+                  <span class="repair-orphan-size">{{ formatBytes(item.size) }}</span>
                 </li>
               </ul>
 
@@ -945,7 +921,7 @@ onBeforeUnmount(() => {
                       :key="index"
                       class="repair-chip"
                     >
-                      {{ formatAffectedVersion(version) }}
+                      {{ formatDateTime(version) }}
                     </span>
                   </div>
                 </section>
@@ -1447,24 +1423,8 @@ onBeforeUnmount(() => {
   margin: 9px 0 0;
 }
 
-.repair-error {
-  margin-top: 10px;
-  margin-bottom: 0;
-}
-
-.repair-error-text {
-  margin: 8px 0 0;
-}
-
 .repair-section {
   margin-top: 13px;
-}
-
-.repair-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
 }
 
 .repair-section-title {
@@ -1472,10 +1432,6 @@ onBeforeUnmount(() => {
   color: var(--text);
   font-size: 12px;
   font-weight: 600;
-}
-
-.repair-section-head .repair-section-title {
-  margin-bottom: 7px;
 }
 
 .repair-section-title-warn {

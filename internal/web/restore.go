@@ -756,11 +756,13 @@ func (s *Server) taskRestore(w http.ResponseWriter, r *http.Request, id string) 
 		return
 	}
 	// URL 中的任务是唯一来源，忽略请求体中的同名字段；custom: 前缀改为
-	// 使用已扫描的自定义恢复源。
+	// 使用已扫描的自定义恢复源。普通任务必须清空请求体里的 source_id，
+	// 防止用其他恢复源的索引库伪造任务来源。
 	if token, custom := restorejob.CustomSourceToken(id); custom {
 		req.SourceID = token
 		req.TaskID = ""
 	} else {
+		req.SourceID = ""
 		req.TaskID = id
 	}
 

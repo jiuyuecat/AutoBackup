@@ -139,18 +139,30 @@ func (r *restoreRun) writeFileContent(ctx context.Context, entry index.FileLooku
 		return 0, nil
 	}
 
-	blockSet, err := r.db.GetBlockSet(ctx, entry.BlocksetID)
+	blockSet, err := r.cache.blockSet(ctx, r.db, entry.BlocksetID)
 	if err != nil {
 		return 0, fmt.Errorf("读取块序列 %d 失败: %w", entry.BlocksetID, err)
+	}
+	if blockSet.Length == 0 {
+		// 空 blockset 只允许用于空文件；大小非 0 说明索引数据已损坏，
+		// 不能静默创建大小不符的空文件。
+		if entry.Size > 0 {
+			return 0, fmt.Errorf("文件大小为 %d，但块序列 %d 的长度为 0", entry.Size, blockSet.ID)
+		}
+		if blockSet.FullHash != "" {
+			emptySum := sha256.Sum256(nil)
+			actual := base64.RawURLEncoding.EncodeToString(emptySum[:])
+			if actual != blockSet.FullHash {
+				return 0, fmt.Errorf("文件内容校验失败：期望 %s，实际 %s", blockSet.FullHash, actual)
+			}
+		}
+		return 0, nil
 	}
 	if entry.Size != blockSet.Length {
 		r.warnf("文件 %s 的索引大小 %d 与块序列长度 %d 不一致", entry.Path, entry.Size, blockSet.Length)
 	}
-	if blockSet.Length == 0 {
-		return 0, nil
-	}
 
-	entries, err := r.db.ListBlockSetEntries(ctx, blockSet.ID)
+	entries, err := r.cache.blockSetEntries(ctx, r.db, blockSet.ID)
 	if err != nil {
 		return 0, fmt.Errorf("读取块序列 %d 的块列表失败: %w", blockSet.ID, err)
 	}
@@ -170,7 +182,7 @@ func (r *restoreRun) writeFileContent(ctx context.Context, entry index.FileLooku
 			restoreBlockHook()
 		}
 
-		block, err := r.db.GetBlock(ctx, blockSetEntry.BlockID)
+		block, err := r.cache.block(ctx, r.db, blockSetEntry.BlockID)
 		if err != nil {
 			return written, fmt.Errorf("读取块记录 %d 失败: %w", blockSetEntry.BlockID, err)
 		}

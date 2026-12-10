@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"autobackup/internal/backup/incr"
+	"autobackup/internal/backup/incr/index"
 	incrrestore "autobackup/internal/backup/incr/restore"
 	"autobackup/internal/backup/incr/verify"
 	"autobackup/internal/backup/incr/volume"
@@ -238,6 +240,133 @@ func TestRepairWithoutSourceReportsUnrecoverable(t *testing.T) {
 	}
 	if len(report.UnrecoverableFiles) == 0 {
 		t.Fatalf("应报告不可恢复文件: %+v", report)
+	}
+}
+
+// TestInspectCancelDoesNotRecordBadVolume 取消发生在校验中途时应返回
+// context.Canceled，不能把取消误记为“计算 SHA256 失败”的坏卷。
+func TestInspectCancelDoesNotRecordBadVolume(t *testing.T) {
+	task, _, _, indexPath, _, _ := repairTestSetup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	report, err := Run(ctx, Options{
+		Task:      task,
+		IndexPath: indexPath,
+		Progress: func(p Progress) {
+			if p.Phase == "校验数据卷" {
+				cancel()
+			}
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("错误 = %v，期望 context.Canceled", err)
+	}
+	for _, bad := range report.BadVolumes {
+		if strings.Contains(bad.Problem, "计算 SHA256") {
+			t.Fatalf("取消被误记为坏卷: %+v", bad)
+		}
+	}
+}
+
+// TestRepairSameHashDifferentSizeRows 同一 hash 不同 size 的重复块行必须逐行
+// 迁移 volume_id，不能因 map 以纯 hash 为键而丢行。
+func TestRepairSameHashDifferentSizeRows(t *testing.T) {
+	task, _, target, indexPath, _, _ := repairTestSetup(t)
+	ctx := context.Background()
+
+	db, err := index.Open(indexPath)
+	if err != nil {
+		t.Fatalf("打开索引库失败: %v", err)
+	}
+	volumes, err := db.ListVolumes(ctx, "blocks")
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("读取卷列表失败: %v", err)
+	}
+	var block index.Block
+	var volumeRecord index.RemoteVolume
+	for _, vol := range volumes {
+		blocks, listErr := db.ListBlocksByVolume(ctx, vol.ID)
+		if listErr != nil {
+			_ = db.Close()
+			t.Fatalf("读取卷 %s 的块失败: %v", vol.Name, listErr)
+		}
+		if len(blocks) > 0 {
+			block = blocks[0]
+			volumeRecord = vol
+			break
+		}
+	}
+	if block.ID == 0 {
+		_ = db.Close()
+		t.Fatal("测试备份中没有块记录")
+	}
+	duplicate := &index.Block{Hash: block.Hash, Size: block.Size + 1, VolumeID: block.VolumeID}
+	if err := db.InsertBlock(ctx, duplicate); err != nil {
+		_ = db.Close()
+		t.Fatalf("写入同 hash 不同 size 的块记录失败: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("关闭索引库失败: %v", err)
+	}
+
+	// 删除块所属 dblock，迫使 repair 从源目录重新写入并迁移两条记录。
+	if err := os.Remove(volume.Path(target, volumeRecord.Name)); err != nil {
+		t.Fatalf("删除数据卷失败: %v", err)
+	}
+
+	report, err := Run(ctx, Options{Task: task, IndexPath: indexPath})
+	if err != nil {
+		t.Fatalf("修复失败: %v", err)
+	}
+	if report.UnrecoveredBlocks != 0 {
+		t.Fatalf("同 hash 的块已从源目录恢复，不应有未恢复块: %+v", report)
+	}
+	foundWarning := false
+	for _, warning := range report.Warnings {
+		if strings.Contains(warning, "同哈希不同大小") {
+			foundWarning = true
+			break
+		}
+	}
+	if !foundWarning {
+		t.Fatalf("缺少同 hash 不同 size 的警告: %v", report.Warnings)
+	}
+
+	checkDB, err := index.Open(indexPath)
+	if err != nil {
+		t.Fatalf("重新打开索引库失败: %v", err)
+	}
+	defer func() { _ = checkDB.Close() }()
+	original, err := checkDB.GetBlock(ctx, block.ID)
+	if err != nil {
+		t.Fatalf("读取原始块失败: %v", err)
+	}
+	dupRow, err := checkDB.GetBlock(ctx, duplicate.ID)
+	if err != nil {
+		t.Fatalf("读取重复块失败: %v", err)
+	}
+	if original.VolumeID != dupRow.VolumeID {
+		t.Fatalf("两行 volume_id 不一致：%d / %d", original.VolumeID, dupRow.VolumeID)
+	}
+	if original.VolumeID == volumeRecord.ID {
+		t.Fatal("块记录仍指向已删除的旧卷")
+	}
+	newVolume, err := checkDB.GetVolume(ctx, original.VolumeID)
+	if err != nil {
+		t.Fatalf("读取新卷失败: %v", err)
+	}
+	if newVolume.Type != "blocks" {
+		t.Fatalf("新卷类型 = %q，期望 blocks", newVolume.Type)
+	}
+
+	restoreDir, restoreReport := repairTestRestore(t, task, filepath.Dir(indexPath), target)
+	if len(restoreReport.Errors) > 0 {
+		t.Fatalf("修复后恢复失败: %v", restoreReport.Errors)
+	}
+	if _, err := os.Stat(filepath.Join(restoreDir, "a.txt")); err != nil {
+		t.Fatalf("修复后 a.txt 未恢复: %v", err)
 	}
 }
 

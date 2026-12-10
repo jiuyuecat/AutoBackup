@@ -13,6 +13,7 @@ import (
 
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
 )
 
 // buildEntry 校验 SubmitRequest 并构造待入队作业。
@@ -56,9 +57,12 @@ func (m *Manager) buildEntry(req SubmitRequest) (*jobEntry, error) {
 		return nil, err
 	}
 	if backupTarget := strings.TrimSpace(task.TargetPath); backupTarget != "" {
-		absBackup, absErr := filepath.Abs(backupTarget)
-		if absErr == nil && samePath(targetDir, absBackup) {
-			return nil, errors.New("恢复目标目录不能与备份目标目录相同，避免覆盖备份卷")
+		overlap, err := restoreTargetOverlapsBackup(targetDir, backupTarget)
+		if err != nil {
+			return nil, err
+		}
+		if overlap {
+			return nil, errors.New("恢复目标目录不能与备份目标目录相同或互相包含，避免覆盖备份卷")
 		}
 	}
 
@@ -147,6 +151,93 @@ func samePath(a, b string) bool {
 		return false
 	}
 	return os.SameFile(infoA, infoB)
+}
+
+// restoreTargetOverlapsBackup 判断恢复目标目录是否与备份目标目录相同、位于
+// 备份目录内或包含备份目录。比较前尽量解析符号链接与 junction，并按文件系统
+// 大小写规则折叠路径，避免通过链接或大小写绕过。
+func restoreTargetOverlapsBackup(targetDir, backupTarget string) (bool, error) {
+	target, err := resolveComparePath(targetDir)
+	if err != nil {
+		return false, fmt.Errorf("解析恢复目标目录失败: %w", err)
+	}
+	backup, err := resolveComparePath(backupTarget)
+	if err != nil {
+		return false, fmt.Errorf("解析备份目标目录失败: %w", err)
+	}
+	if samePath(target, backup) {
+		return true, nil
+	}
+	target = foldComparePath(target)
+	backup = foldComparePath(backup)
+	return pathContains(target, backup) || pathContains(backup, target), nil
+}
+
+// resolveComparePath 把路径解析为真实路径。存在的路径用 EvalSymlinks 解析
+// 全部链接；不存在的路径解析最深的已存在祖先，再拼回不存在的剩余部分。
+func resolveComparePath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved), nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+
+	current := abs
+	var remainder []string
+	for {
+		if info, err := os.Lstat(current); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("路径 %s 是悬空符号链接，无法安全解析", current)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			resolved, err := filepath.EvalSymlinks(current)
+			if err != nil {
+				return "", err
+			}
+			return joinCompareRemainder(resolved, remainder), nil
+		}
+		remainder = append([]string{filepath.Base(current)}, remainder...)
+		current = parent
+		resolved, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			return joinCompareRemainder(resolved, remainder), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+	}
+}
+
+// joinCompareRemainder 把已解析的祖先与不存在的剩余部分重新拼接。
+func joinCompareRemainder(base string, remainder []string) string {
+	parts := append([]string{base}, remainder...)
+	return filepath.Clean(filepath.Join(parts...))
+}
+
+// foldComparePath 在大小写不敏感的文件系统上把路径转为小写。
+func foldComparePath(path string) string {
+	path = filepath.Clean(path)
+	if fsutil.CaseInsensitiveFS(path) {
+		return strings.ToLower(path)
+	}
+	return path
+}
+
+// pathContains 判断 child 是否等于 parent 或位于 parent 之内。
+func pathContains(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // FullVersion 是备份目标目录中的一个全量 zip。

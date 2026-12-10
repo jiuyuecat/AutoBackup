@@ -188,6 +188,117 @@ func TestSetCountsAndMessage(t *testing.T) {
 	}
 }
 
+func TestUpdateActiveReplacesInPlace(t *testing.T) {
+	b := New(10)
+	b.SetActive([]Active{
+		{TaskID: "a", Phase: "scanning", FilesDone: 1},
+		{TaskID: "b", Phase: "processing", FilesDone: 2},
+	})
+
+	b.UpdateActive(Active{TaskID: "a", Phase: "processing", FilesDone: 9})
+
+	snap := b.Snapshot()
+	if len(snap.Active) != 2 {
+		t.Fatalf("active 条数 = %d, 期望 2: %+v", len(snap.Active), snap.Active)
+	}
+	if snap.Active[0].TaskID != "a" || snap.Active[0].Phase != "processing" || snap.Active[0].FilesDone != 9 {
+		t.Errorf("同 TaskID 应原位替换: %+v", snap.Active[0])
+	}
+	if snap.Active[1].TaskID != "b" || snap.Active[1].Phase != "processing" || snap.Active[1].FilesDone != 2 {
+		t.Errorf("其他任务应保持不变: %+v", snap.Active[1])
+	}
+}
+
+func TestUpdateActiveAppendsWithoutDuplicates(t *testing.T) {
+	b := New(10)
+	b.SetActive([]Active{{TaskID: "a", FilesDone: 1}})
+
+	b.UpdateActive(Active{TaskID: "b", FilesDone: 2})
+	b.UpdateActive(Active{TaskID: "b", FilesDone: 3})
+
+	snap := b.Snapshot()
+	if len(snap.Active) != 2 {
+		t.Fatalf("active 条数 = %d, 期望 2: %+v", len(snap.Active), snap.Active)
+	}
+	if snap.Active[0].TaskID != "a" || snap.Active[0].FilesDone != 1 {
+		t.Errorf("已有任务不应被覆盖: %+v", snap.Active[0])
+	}
+	if snap.Active[1].TaskID != "b" || snap.Active[1].FilesDone != 3 {
+		t.Errorf("新任务应追加且只保留一条: %+v", snap.Active[1])
+	}
+}
+
+func TestRemoveActiveOnlyRemovesTarget(t *testing.T) {
+	b := New(10)
+	b.SetActive([]Active{{TaskID: "a"}, {TaskID: "b", FilesDone: 2}})
+
+	before := b.version
+	b.RemoveActive("a")
+
+	snap := b.Snapshot()
+	if len(snap.Active) != 1 || snap.Active[0].TaskID != "b" || snap.Active[0].FilesDone != 2 {
+		t.Fatalf("RemoveActive 应只删除目标任务: %+v", snap.Active)
+	}
+	if b.version != before+1 {
+		t.Fatalf("RemoveActive 命中后版本增量 = %d, 期望 1", b.version-before)
+	}
+
+	// 目标不存在时 no-op：状态与版本都不变。
+	b.RemoveActive("missing")
+	if b.version != before+1 {
+		t.Fatalf("RemoveActive 未命中不应递增版本: %d", b.version-before)
+	}
+	if snap := b.Snapshot(); len(snap.Active) != 1 || snap.Active[0].TaskID != "b" {
+		t.Fatalf("RemoveActive 未命中不应改变状态: %+v", snap.Active)
+	}
+}
+
+func TestConcurrentUpdateActiveKeepsAllTasks(t *testing.T) {
+	b := New(16)
+	const goroutines = 8
+	const iterations = 300
+
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			taskID := fmt.Sprintf("task-%d", g%2)
+			for i := 0; i < iterations; i++ {
+				b.UpdateActive(Active{
+					TaskID:    taskID,
+					Phase:     "processing",
+					FilesDone: int64(g*iterations + i),
+				})
+				if i%10 == 0 {
+					_ = b.Snapshot()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	snap := b.Snapshot()
+	if len(snap.Active) != 2 {
+		t.Fatalf("并发更新后 active 条数 = %d, 期望 2: %+v", len(snap.Active), snap.Active)
+	}
+	seen := make(map[string]bool, len(snap.Active))
+	for _, item := range snap.Active {
+		if item.TaskID != "task-0" && item.TaskID != "task-1" {
+			t.Errorf("出现未知任务 %q", item.TaskID)
+		}
+		if seen[item.TaskID] {
+			t.Errorf("TaskID %q 出现重复条目: %+v", item.TaskID, snap.Active)
+		}
+		seen[item.TaskID] = true
+	}
+	for _, id := range []string{"task-0", "task-1"} {
+		if !seen[id] {
+			t.Errorf("并发更新后缺少任务 %q: %+v", id, snap.Active)
+		}
+	}
+}
+
 func expectSignal(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
 	select {

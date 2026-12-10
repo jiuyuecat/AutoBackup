@@ -327,6 +327,14 @@ func (v *verifier) checkBlockListContents(infos map[int64]*verifyBlockSetInfo) e
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
+	// 整个校验 run 共用一个块读取器：blocklist 块通常集中在少数 dblock 上，
+	// 逐块 volume.ReadBlock 会反复打开 zip、解析中央目录。
+	reader, err := volume.NewBlockReader(v.target)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = reader.Close() }()
+
 	for _, id := range ids {
 		if err := v.checkCtx(); err != nil {
 			return err
@@ -373,11 +381,10 @@ func (v *verifier) checkBlockListContents(infos map[int64]*verifyBlockSetInfo) e
 			if _, ok := v.actualVolume[block.VolumeID]; !ok {
 				continue
 			}
-			path, ok := v.volumePath(vol.Name)
-			if !ok {
+			if _, ok := v.volumePath(vol.Name); !ok {
 				continue
 			}
-			data, err := volume.ReadBlock(path, h.Hash)
+			data, err := reader.ReadBlock(vol.Name, h.Hash)
 			if err != nil {
 				v.errorf("读取 blocklist 块 %s 失败: %v", h.Hash, err)
 				continue

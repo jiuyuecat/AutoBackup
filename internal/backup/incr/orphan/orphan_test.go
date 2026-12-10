@@ -131,8 +131,9 @@ func TestAnalyzeSelectsUnrecordedAndSorts(t *testing.T) {
 	writeTestFile(t, target, recorded, "recorded")
 	insertTestVolume(t, db, recorded, "blocks")
 
-	// 其他任务卷、非法名、目录形态的卷名都应被忽略。
+	// 其他任务卷、同前缀但不严格匹配的卷名、普通文件、目录形态的卷名都应被忽略。
 	writeTestFile(t, target, blockName("task02", 'e'), "other")
+	writeTestFile(t, target, "task01_bad.dblock.zip", "loose-name")
 	writeTestFile(t, target, "task01_notes.txt", "notes")
 	if err := os.Mkdir(filepath.Join(target, listName(task.ID, "20260101_000000")), 0o755); err != nil {
 		t.Fatalf("创建目录形态卷名失败: %v", err)

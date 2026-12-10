@@ -97,7 +97,9 @@ type exportRun struct {
 
 	entries []index.FileLookup
 	blocks  *blockStore
-	result  ExportResult
+	// cache 缓存本次导出读取的块序列与块记录，生命周期与 run 相同。
+	cache  *blockQueryCache
+	result ExportResult
 }
 
 // newExportRun 完成参数校验、索引库打开、版本解析与备份目录检查。
@@ -152,6 +154,7 @@ func newExportRun(ctx context.Context, opts ExportOptions) (*exportRun, error) {
 		log:     opts.Log,
 		entries: entries,
 		blocks:  newBlockStore(volumeDir),
+		cache:   newBlockQueryCache(),
 		result:  ExportResult{Warnings: []string{}},
 	}, nil
 }
@@ -290,7 +293,7 @@ func (r *exportRun) writeFile(ctx context.Context, zw *zip.Writer, rel string, e
 		return nil
 	}
 
-	blockSet, err := r.db.GetBlockSet(ctx, entry.BlocksetID)
+	blockSet, err := r.cache.blockSet(ctx, r.db, entry.BlocksetID)
 	if err != nil {
 		return fmt.Errorf("读取文件 %s 的块序列 %d 失败: %w", entry.Path, entry.BlocksetID, err)
 	}
@@ -309,7 +312,7 @@ func (r *exportRun) writeFile(ctx context.Context, zw *zip.Writer, rel string, e
 		return nil
 	}
 
-	entries, err := r.db.ListBlockSetEntries(ctx, blockSet.ID)
+	entries, err := r.cache.blockSetEntries(ctx, r.db, blockSet.ID)
 	if err != nil {
 		return fmt.Errorf("读取块序列 %d 的块列表失败: %w", blockSet.ID, err)
 	}
@@ -325,7 +328,7 @@ func (r *exportRun) writeFile(ctx context.Context, zw *zip.Writer, rel string, e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		block, err := r.db.GetBlock(ctx, blockSetEntry.BlockID)
+		block, err := r.cache.block(ctx, r.db, blockSetEntry.BlockID)
 		if err != nil {
 			return fmt.Errorf("读取文件 %s 的块记录 %d 失败: %w", entry.Path, blockSetEntry.BlockID, err)
 		}

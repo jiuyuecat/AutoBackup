@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
 )
 
 const (
@@ -408,14 +410,37 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request, id string) {
 		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
+
+	// 删除任务行会破坏运行中作业依赖的配置与索引，必须先取得任务锁并确认
+	// 校验/修复、恢复/导出管理器没有该任务的排队或运行中作业。
+	lock, err := s.lockTaskForDelete(id)
+	if err != nil {
+		// 任务锁被占用或无法准备锁文件时都视为冲突，避免在无法串行化的情况下删除。
+		writeError(w, r, http.StatusConflict, err.Error())
+		return
+	}
+	if lock != nil {
+		defer s.unlockTaskForDelete(lock)
+	}
+	if s.repair != nil && s.repair.ActiveTask(id) {
+		writeError(w, r, http.StatusConflict, fmt.Sprintf("任务 %s 有校验/修复作业在排队或运行中，无法删除", id))
+		return
+	}
+	if s.restore != nil && s.restore.ActiveTask(id) {
+		writeError(w, r, http.StatusConflict, fmt.Sprintf("任务 %s 有恢复/导出作业在排队或运行中，无法删除", id))
+		return
+	}
+
 	removeData := queryBool(r, "delete_data") || queryBool(r, "delete_backup")
+	resolvedTarget := ""
 	if removeData {
 		tasks, err := s.store.ListTasks(r.Context())
 		if err != nil {
 			writeError(w, r, http.StatusInternalServerError, "读取任务列表失败")
 			return
 		}
-		if err := validateTaskDataRemoval(task, s.dataDir, tasks); err != nil {
+		resolvedTarget, err = validateTaskDataRemoval(task, s.dataDir, tasks)
+		if err != nil {
 			writeError(w, r, http.StatusConflict, err.Error())
 			return
 		}
@@ -427,16 +452,56 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request, id string) {
 	s.refreshScheduler(r.Context())
 	var warnings []string
 	if removeData {
+		target := task.TargetPath
+		if resolvedTarget != "" {
+			// 删除使用校验后的真实路径，避免删除时再次经过符号链接。
+			target = resolvedTarget
+		}
 		if s.restore != nil {
+			// 恢复缓存按用户扫描时输入的路径登记，清理时继续用原路径。
 			s.restore.ForgetCustomSources(task.TargetPath)
 		}
-		warnings = removeTaskData(task, s.dataDir)
+		warnings = removeTaskData(target, task.ID, s.dataDir)
 	}
+	// 有 warning 说明数据没有清理干净，不能对客户端谎报 data_removed。
 	writeJSON(w, r, http.StatusOK, deleteTaskBody{
 		OK:          true,
-		DataRemoved: removeData,
+		DataRemoved: removeData && len(warnings) == 0,
 		Warnings:    warnings,
 	})
+}
+
+// lockTaskForDelete 获取 {data-dir}/locks/{id}.lock，阻止备份、恢复与维护作业
+// 在删除过程中启动。没有可用数据目录时返回 nil 锁并保持原有行为。
+func (s *Server) lockTaskForDelete(taskID string) (fsutil.Lock, error) {
+	dataDir := strings.TrimSpace(s.dataDir)
+	if dataDir == "" && s.restore != nil {
+		dataDir = strings.TrimSpace(s.restore.DataDir())
+	}
+	if dataDir == "" {
+		return nil, nil
+	}
+	lock, err := fsutil.NewLock(filepath.Join(dataDir, "locks", taskID+".lock"))
+	if err != nil {
+		return nil, fmt.Errorf("准备任务锁失败: %w", err)
+	}
+	if err := lock.Lock(); err != nil {
+		_ = lock.Close()
+		if errors.Is(err, fsutil.ErrLocked) {
+			return nil, fmt.Errorf("%w：任务正在运行，无法删除（任务锁被占用）", fsutil.ErrLocked)
+		}
+		return nil, fmt.Errorf("获取任务锁失败: %w", err)
+	}
+	return lock, nil
+}
+
+// unlockTaskForDelete 释放删除任务时持有的任务锁。
+func (s *Server) unlockTaskForDelete(lock fsutil.Lock) {
+	if lock == nil {
+		return
+	}
+	_ = lock.Unlock()
+	_ = lock.Close()
 }
 
 // taskRun 手动把任务加入队列；已在运行/排队时返回 409。

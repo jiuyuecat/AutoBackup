@@ -249,13 +249,13 @@ type restoreRun struct {
 	lastLog    time.Time
 }
 
-// progress 把本任务进度合并进 state.Bus，保留其他任务的 active 条目。
+// progress 更新本任务进度；Bus 按 TaskID 原子合并，其他任务条目不受影响。
 func (r *restoreRun) progress(current string) {
 	if r.bus == nil {
 		return
 	}
 
-	active := state.Active{
+	r.bus.UpdateActive(state.Active{
 		TaskID:      r.taskID,
 		Phase:       "restoring",
 		FilesTotal:  r.filesTotal,
@@ -264,28 +264,7 @@ func (r *restoreRun) progress(current string) {
 		BytesDone:   r.bytesDone,
 		CurrentFile: current,
 		OutputPath:  r.target,
-	}
-
-	activeMu.Lock()
-	defer activeMu.Unlock()
-
-	currentList := r.bus.Snapshot().Active
-	next := make([]state.Active, 0, len(currentList)+1)
-	replaced := false
-	for _, item := range currentList {
-		if item.TaskID != active.TaskID {
-			next = append(next, item)
-			continue
-		}
-		if !replaced {
-			next = append(next, active)
-			replaced = true
-		}
-	}
-	if !replaced {
-		next = append(next, active)
-	}
-	r.bus.SetActive(next)
+	})
 }
 
 // fileDone 记录一个文件条目的处理结果并刷新进度。
@@ -300,17 +279,7 @@ func (r *restoreRun) clearActive() {
 	if r.bus == nil {
 		return
 	}
-	activeMu.Lock()
-	defer activeMu.Unlock()
-
-	currentList := r.bus.Snapshot().Active
-	next := make([]state.Active, 0, len(currentList))
-	for _, item := range currentList {
-		if item.TaskID != r.taskID {
-			next = append(next, item)
-		}
-	}
-	r.bus.SetActive(next)
+	r.bus.RemoveActive(r.taskID)
 }
 
 // logFile 按 1 秒节流记录逐文件日志；首条必定记录。

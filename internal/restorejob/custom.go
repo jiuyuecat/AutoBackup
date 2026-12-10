@@ -104,10 +104,10 @@ func (m *Manager) ScanCustomSource(ctx context.Context, path string) (CustomSour
 	}
 	token := customSourceToken(absPath)
 
-	if cached := m.customSourceByPath(absPath); cached != nil &&
-		cached.Kind == scan.kind && cached.Signature == scan.signature &&
-		(scan.kind == config.TaskTypeFull || customIndexExists(cached)) {
-		return CustomSourceInfo{ID: cached.ID, Path: cached.Path, Kind: cached.Kind, TaskID: cached.TaskID}, nil
+	previous := m.customSourceByPath(absPath)
+	if previous != nil && previous.Kind == scan.kind && previous.Signature == scan.signature &&
+		(scan.kind == config.TaskTypeFull || customIndexExists(previous)) {
+		return CustomSourceInfo{ID: previous.ID, Path: previous.Path, Kind: previous.Kind, TaskID: previous.TaskID}, nil
 	}
 
 	source := &CustomSource{
@@ -119,7 +119,12 @@ func (m *Manager) ScanCustomSource(ctx context.Context, path string) (CustomSour
 		CreatedAt: m.now(),
 	}
 	if scan.kind == config.TaskTypeIncremental {
-		cacheDir := filepath.Join(m.dataDir, customCacheDir, token)
+		// 缓存目录按 token+签名版本化：重扫同一目录时新缓存写入新目录，
+		// 旧目录只有在没有恢复作业使用时才删除。
+		cacheDir := customCachePath(m.dataDir, token, scan.signature)
+		if m.customIndexDirInUse(cacheDir) {
+			return info, errors.New("恢复缓存正在被运行中的恢复作业使用，请稍后重试")
+		}
 		if err := os.RemoveAll(cacheDir); err != nil {
 			return info, fmt.Errorf("清理旧的恢复缓存失败: %w", err)
 		}
@@ -145,6 +150,11 @@ func (m *Manager) ScanCustomSource(ctx context.Context, path string) (CustomSour
 	m.customByPath[absPath] = token
 	m.customMu.Unlock()
 
+	if previous != nil && previous.IndexDir != "" && previous.IndexDir != source.IndexDir &&
+		!m.customIndexDirInUse(previous.IndexDir) {
+		_ = os.RemoveAll(previous.IndexDir)
+	}
+
 	return CustomSourceInfo{ID: token, Path: source.Path, Kind: source.Kind, TaskID: source.TaskID}, nil
 }
 
@@ -164,7 +174,8 @@ func (m *Manager) GetCustomSource(token string) (CustomSource, bool) {
 }
 
 // ForgetCustomSources 删除目录及其子目录对应的恢复源缓存；任务数据被整体
-// 删除时调用，避免 restore-cache 里留下无用的索引库。
+// 删除时调用，避免 restore-cache 里留下无用的索引库。仍被排队/运行中作业
+// 使用的缓存会保留注册表条目，避免正在执行的恢复作业失去索引。
 func (m *Manager) ForgetCustomSources(path string) {
 	path = filepath.Clean(strings.TrimSpace(path))
 	if path == "" || path == "." {
@@ -178,6 +189,9 @@ func (m *Manager) ForgetCustomSources(path string) {
 			continue
 		}
 		if source.IndexDir != "" {
+			if m.customIndexDirInUse(source.IndexDir) {
+				continue
+			}
 			_ = os.RemoveAll(source.IndexDir)
 		}
 		delete(m.customSources, token)
@@ -196,8 +210,19 @@ func (m *Manager) customSourceByPath(path string) *CustomSource {
 	return m.customSources[token]
 }
 
-// resetCustomSources 清空内存注册表；启动时同时清理重建缓存。
+// customCachePath 返回按 token+签名版本化的恢复缓存目录。
+func customCachePath(dataDir, token, signature string) string {
+	if len(signature) > 8 {
+		signature = signature[:8]
+	}
+	return filepath.Join(dataDir, customCacheDir, token+"-"+signature)
+}
+
+// resetCustomSources 清空内存注册表；启动时同时清理重建缓存。与扫描串行，
+// 避免启动清理与并发扫描互相删除目录。
 func (m *Manager) resetCustomSources() {
+	m.customScanMu.Lock()
+	defer m.customScanMu.Unlock()
 	m.customMu.Lock()
 	m.customSources = make(map[string]*CustomSource)
 	m.customByPath = make(map[string]string)

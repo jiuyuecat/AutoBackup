@@ -14,6 +14,7 @@ import (
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/backup/incr/retention"
 	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
 )
 
 // taskVersionDelete 处理 POST /api/tasks/{id}/versions/{vid}/delete。
@@ -57,6 +58,40 @@ func (s *Server) taskVersionDelete(w http.ResponseWriter, r *http.Request, id, v
 		writeError(w, r, http.StatusServiceUnavailable, "恢复管理器未配置数据目录")
 		return
 	}
+
+	// 删除版本会改写索引库并删除 dlist 卷，必须与备份、恢复、校验/修复作业
+	// 互斥；先检查管理器队列，再持有任务锁完成整个删除过程。
+	if s.runningOrQueued(task.ID) {
+		writeError(w, r, http.StatusConflict, "任务正在运行或排队中，无法删除版本")
+		return
+	}
+	if s.repair != nil && s.repair.ActiveTask(task.ID) {
+		writeError(w, r, http.StatusConflict, "任务有校验/修复作业在排队或运行中，无法删除版本")
+		return
+	}
+	if s.restore.ActiveTask(task.ID) {
+		writeError(w, r, http.StatusConflict, "任务有恢复/导出作业在排队或运行中，无法删除版本")
+		return
+	}
+	lock, err := fsutil.NewLock(filepath.Join(dataDir, "locks", task.ID+".lock"))
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("准备任务锁失败: %v", err))
+		return
+	}
+	if err := lock.Lock(); err != nil {
+		_ = lock.Close()
+		if errors.Is(err, fsutil.ErrLocked) {
+			writeError(w, r, http.StatusConflict, "任务正在运行，无法删除版本（任务锁被占用）")
+			return
+		}
+		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("获取任务锁失败: %v", err))
+		return
+	}
+	defer func() {
+		_ = lock.Unlock()
+		_ = lock.Close()
+	}()
+
 	dbPath := filepath.Join(dataDir, "index", task.ID+".db")
 	if _, err := os.Stat(dbPath); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {

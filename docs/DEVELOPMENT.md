@@ -762,6 +762,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 - `POST /api/tasks/{id}/rebuild` 调用 `rebuild` 引擎：在 `index/.{taskid}.rebuild-{jobid}.db` 生成新库，成功后旧库（含 `-wal/-shm/-journal`）改名为 `{taskid}.db.bak-YYYYMMDD_HHMMSS`，再原子启用新库；失败或取消不动旧库。目标目录中的所有 dlist 版本都会被恢复。
 - `POST /api/tasks/{id}/orphans/cleanup`：`mode=quarantine` 把未记录卷移入 `{target}/orphan-YYYYMMDD_HHMMSS/`（可手动还原），`mode=delete` 彻底删除。请求体可带 `allow_dlist=true` 表示用户已确认连同未记录 dlist 一起处理；不带该字段且存在未记录 dlist 时返回 409。
 - 只存在未记录 dblock/dindex（没有 dlist）时无法重建索引，界面只提供隔离/删除；存在 dlist 时同时提供“尝试重建 / 仅移动到隔离目录 / 删除多余的”三个选项。
+- 卷名严格校验：dblock `_b{32 位小写 hex}`、dindex `_i{32 位小写 hex}`、dlist `_YYYYMMDD_HHMMSS[_N]`。对账、重建、未记录卷分析、pending 清理统一使用 `volume.MatchTaskName`；同秒冲突的 `_N` dlist 必须被识别。
 - 三个接口都要求 incremental 任务空闲：任务运行/排队时分别返回 409；重建与清理作业与校验/修复共用串行队列、调度器暂停和任务锁。
 
 `/api/state` 载荷：
@@ -779,6 +780,12 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 ```
 
 ## 15. 恢复
+
+提交恢复前必须确认：
+
+- 恢复目标不能与任务备份目标相等、位于备份目标内，或包含备份目标（含大小写折叠与符号链接解析后的真实路径）。
+- 有备份正在运行/排队时拒绝恢复（409）；删除任务或删除版本时，如果该任务有排队/运行中的恢复、导出、校验/修复/重建/清理作业，也拒绝并返回 409。
+- 删除任务数据（`delete_data=1`）前解析目标真实路径，并检查它不能与数据目录、源目录、其他任务的 target/source 相等或互为祖先/后代。
 
 ### 15.1 全量恢复
 

@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
-	"sync"
 	"time"
 
 	"autobackup/internal/backup/incr/chunk"
@@ -155,7 +154,8 @@ type createdVolume struct {
 	blockIDs []int64 // 仅 blocks 卷
 }
 
-// run 汇总一次运行的可变状态。单 goroutine 使用；Bus 更新由包级锁串行化。
+// run 汇总一次运行的可变状态。单 goroutine 使用；active 进度由 Bus 的
+// UpdateActive/RemoveActive 按 TaskID 原子更新。
 type run struct {
 	p    *Pipeline
 	task config.Task
@@ -419,19 +419,12 @@ func countCurrent(entries []core.Entry) (files, bytes int64) {
 	return files, bytes
 }
 
-// pipelineActiveMu 串行化“读快照 → 合并本任务 → 写回”的进度更新。
-//
-// state.Bus 只提供整体替换的 SetActive；并发任务各自合并时如果不串行化，
-// 后写入者会覆盖前者的条目。调度器会并发执行多个任务，这把锁保证
-// 同一进程内并发任务的进度不会互相丢失。
-var pipelineActiveMu sync.Mutex
-
-// setActive 更新本任务的 processing 进度，保留其他任务的条目。
+// setActive 更新本任务的 processing 进度；其他任务的条目由 Bus 保证不变。
 func (r *run) setActive(current string) {
 	if r.p.bus == nil {
 		return
 	}
-	entry := state.Active{
+	r.p.bus.UpdateActive(state.Active{
 		TaskID:      r.task.ID,
 		Phase:       "processing",
 		FilesTotal:  r.procTotal,
@@ -440,28 +433,7 @@ func (r *run) setActive(current string) {
 		BytesDone:   r.bytesDone,
 		CurrentFile: current,
 		OutputPath:  r.target,
-	}
-
-	pipelineActiveMu.Lock()
-	defer pipelineActiveMu.Unlock()
-
-	list := r.p.bus.Snapshot().Active
-	next := make([]state.Active, 0, len(list)+1)
-	replaced := false
-	for _, item := range list {
-		if item.TaskID != r.task.ID {
-			next = append(next, item)
-			continue
-		}
-		if !replaced {
-			next = append(next, entry)
-			replaced = true
-		}
-	}
-	if !replaced {
-		next = append(next, entry)
-	}
-	r.p.bus.SetActive(next)
+	})
 }
 
 // clearActive 只移除本任务的 active 条目。
@@ -469,23 +441,7 @@ func (r *run) clearActive() {
 	if r.p.bus == nil {
 		return
 	}
-
-	pipelineActiveMu.Lock()
-	defer pipelineActiveMu.Unlock()
-
-	list := r.p.bus.Snapshot().Active
-	next := make([]state.Active, 0, len(list))
-	removed := false
-	for _, item := range list {
-		if item.TaskID == r.task.ID {
-			removed = true
-			continue
-		}
-		next = append(next, item)
-	}
-	if removed {
-		r.p.bus.SetActive(next)
-	}
+	r.p.bus.RemoveActive(r.task.ID)
 }
 
 // info 写 INFO 日志；Log 为 nil 时忽略。

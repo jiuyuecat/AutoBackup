@@ -78,6 +78,8 @@ type restoreSpec struct {
 	gid        uint32
 	mtimeNS    int64
 	noBlockset bool
+	// emptyBlockset 让文件拥有一个长度为 0 的 blockset（异常数据）。
+	emptyBlockset bool
 	// badFullHash 让 blockset.full_hash 与内容不一致，用于验证整文件校验。
 	badFullHash bool
 }
@@ -168,6 +170,14 @@ func (f *restoreFixture) addFileNoBlockset(path string, data []byte) {
 	})
 }
 
+// addFileEmptyBlockset 追加“大小非 0 但 blockset 长度为 0”的文件条目（异常数据）。
+func (f *restoreFixture) addFileEmptyBlockset(path string, data []byte) {
+	f.addRaw(restoreSpec{
+		path: path, typ: "file", data: data, mode: 0o644,
+		mtimeNS: restoreTestMtimeNS, emptyBlockset: true,
+	})
+}
+
 // addFileBadFullHash 追加 blockset.full_hash 错误的文件条目。
 func (f *restoreFixture) addFileBadFullHash(path string, data []byte) {
 	f.addRaw(restoreSpec{
@@ -227,7 +237,7 @@ func (f *restoreFixture) build() {
 			continue
 		}
 		built[i].fullHash = core.HashBase64(spec.data)
-		if spec.noBlockset {
+		if spec.noBlockset || spec.emptyBlockset {
 			continue
 		}
 		for _, chunk := range restoreSplit(spec.data, restoreTestBlocksize) {
@@ -443,16 +453,22 @@ func (f *restoreFixture) build() {
 			if spec.badFullHash {
 				fullHash = core.HashBase64([]byte("restore-test-wrong-full-hash"))
 			}
-			key := fmt.Sprintf("%s|%d", fullHash, len(spec.data))
+			length := int64(len(spec.data))
+			if spec.emptyBlockset {
+				length = 0
+			}
+			key := fmt.Sprintf("%s|%d", fullHash, length)
 			blockSet, ok := blockSets[key]
 			if !ok {
-				blockSet = &index.BlockSet{Length: int64(len(spec.data)), FullHash: fullHash}
+				blockSet = &index.BlockSet{Length: length, FullHash: fullHash}
 				f.must(f.db.InsertBlockSet(ctx, blockSet))
-				for idx, ref := range built[i].dataBlocks {
-					f.must(f.db.InsertBlockSetEntry(ctx, blockSet.ID, idx, blockIDs[ref.Hash]))
-				}
-				for idx, ref := range built[i].listBlocks {
-					f.must(f.db.InsertBlockListHash(ctx, blockSet.ID, idx, ref.Hash))
+				if !spec.emptyBlockset {
+					for idx, ref := range built[i].dataBlocks {
+						f.must(f.db.InsertBlockSetEntry(ctx, blockSet.ID, idx, blockIDs[ref.Hash]))
+					}
+					for idx, ref := range built[i].listBlocks {
+						f.must(f.db.InsertBlockListHash(ctx, blockSet.ID, idx, ref.Hash))
+					}
 				}
 				blockSets[key] = blockSet
 			}

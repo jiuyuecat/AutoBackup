@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import type { LogEntry } from '../api/types'
+import { normalizeLogLevel } from '../utils/format'
 
 const props = withDefaults(
   defineProps<{
@@ -75,12 +76,6 @@ const tailKey = computed(() => {
   const last = list[list.length - 1]
   return `${last.time}|${last.level}|${last.msg}`
 })
-
-function normalizeLevel(level: string | null | undefined): string {
-  const key = String(level ?? 'info').toLowerCase()
-  if (['trace', 'debug', 'info', 'warn', 'error'].includes(key)) return key
-  return 'info'
-}
 
 function scrollToBottom(): void {
   const el = bodyRef.value
@@ -204,12 +199,12 @@ defineExpose({
         class="log-line"
         :class="[
           { 'log-line-dated': hasDate },
-          `lvl-${normalizeLevel(entry.level)}`,
+          `lvl-${normalizeLogLevel(entry.level)}`,
         ]"
       >
         <span v-if="hasDate" class="log-date">{{ entry.date ?? '' }}</span>
         <span class="log-time">{{ entry.time }}</span>
-        <span class="log-level" :class="`lvl-${normalizeLevel(entry.level)}`">
+        <span class="log-level" :class="`lvl-${normalizeLogLevel(entry.level)}`">
           {{ String(entry.level || 'INFO').toUpperCase() }}
         </span>
         <span class="log-msg">{{ entry.msg }}</span>

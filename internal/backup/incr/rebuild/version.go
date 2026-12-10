@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strings"
 
 	"autobackup/internal/backup/incr/core"
 	"autobackup/internal/backup/incr/index"
@@ -44,6 +45,25 @@ type blockSetKey struct {
 	fullHash string
 	length   int64
 }
+
+// fullHashKey 是单次重建运行内 full_hash 缓存的键：blocklist 哈希序列 +
+// 文件大小。相同内容出现在多个版本时，清单记录的哈希序列与大小一致。
+type fullHashKey struct {
+	listHashes string
+	size       int64
+}
+
+// makeFullHashKey 用 blocklist 哈希序列与文件大小构造缓存键。
+func makeFullHashKey(record volume.FileListRecord) fullHashKey {
+	return fullHashKey{
+		listHashes: strings.Join(record.BlockLists, "\x00"),
+		size:       record.Size,
+	}
+}
+
+// fullHashComputeHook 在真正读取数据块计算 full_hash 前调用；仅本包测试
+// 用于确认同一内容只计算一次。
+var fullHashComputeHook func()
 
 // rebuildVersion 重建一个 dlist 版本：先写 files 卷与 fileset，再分批写入
 // 文件记录、块序列与版本条目。
@@ -368,6 +388,12 @@ func (r *runner) prepareMultiBlock(prepared *preparedFile, record volume.FileLis
 			len(dataHashes), expected)
 	}
 
+	key := makeFullHashKey(record)
+	cachedHash, cached := r.fullHashes[key]
+	if !cached && fullHashComputeHook != nil {
+		fullHashComputeHook()
+	}
+
 	blocks := make([]preparedBlock, expected)
 	hasher := sha256.New()
 	for i, hash := range dataHashes {
@@ -379,16 +405,23 @@ func (r *runner) prepareMultiBlock(prepared *preparedFile, record volume.FileLis
 		if err != nil {
 			return fmt.Errorf("第 %d 个数据块: %w", i, err)
 		}
-		data, err := r.readBlockContent(blockKey{hash: hash, size: size})
-		if err != nil {
-			return fmt.Errorf("第 %d 个数据块: %w", i, err)
+		if !cached {
+			data, err := r.readBlockContent(blockKey{hash: hash, size: size})
+			if err != nil {
+				return fmt.Errorf("第 %d 个数据块: %w", i, err)
+			}
+			_, _ = hasher.Write(data)
 		}
-		_, _ = hasher.Write(data)
 		blocks[i] = preparedBlock{hash: hash, size: size, id: id}
 	}
 
 	prepared.blocks = blocks
-	prepared.fullHash = base64.RawURLEncoding.EncodeToString(hasher.Sum(nil))
+	if cached {
+		prepared.fullHash = cachedHash
+	} else {
+		prepared.fullHash = base64.RawURLEncoding.EncodeToString(hasher.Sum(nil))
+		r.fullHashes[key] = prepared.fullHash
+	}
 	prepared.hasBlocks = true
 	return nil
 }

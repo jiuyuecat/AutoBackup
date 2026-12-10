@@ -106,6 +106,24 @@ func TestRunTamperedBlockContent(t *testing.T) {
 	}
 }
 
+// TestRunDBlockBlockReadIsLimited 索引记录的块大小远小于实际条目时，校验
+// 应按索引大小限制读取并报告超限，而不是无限制读完整条目。
+func TestRunDBlockBlockReadIsLimited(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{})
+	name := env.dataBlocks[0].Hash
+	entries := verifyReadZipEntries(t, env.dblock.Path)
+	entries[name] = []byte(strings.Repeat("A", int(verifyTestBlocksize)+1024))
+	verifyWriteZip(t, env.dblock.Path, entries)
+
+	report, err := Run(context.Background(), Options{Task: env.task, IndexPath: env.indexPath})
+	if err != nil {
+		t.Fatalf("Run 返回错误: %v", err)
+	}
+	if !verifyContains(report.Errors, "超过索引记录") {
+		t.Fatalf("应报告块内容超限: %v", report.Errors)
+	}
+}
+
 func TestRunBlockHashMismatch(t *testing.T) {
 	env := verifyBuildEnv(t, verifyTestOptions{})
 	oldName := env.dataBlocks[0].Hash

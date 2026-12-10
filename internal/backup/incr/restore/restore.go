@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"autobackup/internal/backup/incr/index"
@@ -39,6 +40,87 @@ const restoreTmpPattern = ".autobackup-restore-*.tmp"
 
 // restoreLogInterval 控制逐文件进度日志的节流间隔。
 const restoreLogInterval = 3 * time.Second
+
+// blockQueryHook 在缓存未命中、真正查询索引库前调用，参数为查询类别
+// （"blockset"/"blocksetentry"/"block"）；仅本包测试用于统计查询次数。
+var blockQueryHook func(kind string)
+
+// blockQueryCache 缓存一次恢复/导出运行内读取的块序列与块记录。
+//
+// 同内容文件共享同一个 blockset，而恢复与导出按文件顺序读取；逐文件重复
+// 查询索引库没有意义。缓存生命周期仅限一次运行，不跨请求复用；只缓存成功
+// 结果，查询失败仍返回原错误，后续引用会重新查询。
+//
+// 当前恢复与导出都是单 goroutine 消费缓存；互斥锁保证缓存本身可安全读取。
+type blockQueryCache struct {
+	mu        sync.Mutex
+	blockSets map[int64]*index.BlockSet
+	sequences map[int64][]index.BlockSetEntry
+	blocks    map[int64]*index.Block
+}
+
+// newBlockQueryCache 创建空缓存。
+func newBlockQueryCache() *blockQueryCache {
+	return &blockQueryCache{
+		blockSets: make(map[int64]*index.BlockSet),
+		sequences: make(map[int64][]index.BlockSetEntry),
+		blocks:    make(map[int64]*index.Block),
+	}
+}
+
+// blockSet 按 ID 返回块序列；首次查询后缓存成功结果。
+func (c *blockQueryCache) blockSet(ctx context.Context, db *index.DB, id int64) (*index.BlockSet, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cached, ok := c.blockSets[id]; ok {
+		return cached, nil
+	}
+	if blockQueryHook != nil {
+		blockQueryHook("blockset")
+	}
+	blockSet, err := db.GetBlockSet(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	c.blockSets[id] = blockSet
+	return blockSet, nil
+}
+
+// blockSetEntries 返回块序列的块列表；首次查询后缓存成功结果（包括空列表）。
+func (c *blockQueryCache) blockSetEntries(ctx context.Context, db *index.DB, id int64) ([]index.BlockSetEntry, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cached, ok := c.sequences[id]; ok {
+		return cached, nil
+	}
+	if blockQueryHook != nil {
+		blockQueryHook("blocksetentry")
+	}
+	entries, err := db.ListBlockSetEntries(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	c.sequences[id] = entries
+	return entries, nil
+}
+
+// block 按 ID 返回块记录；首次查询后缓存成功结果。
+func (c *blockQueryCache) block(ctx context.Context, db *index.DB, id int64) (*index.Block, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cached, ok := c.blocks[id]; ok {
+		return cached, nil
+	}
+	if blockQueryHook != nil {
+		blockQueryHook("block")
+	}
+	block, err := db.GetBlock(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	c.blocks[id] = block
+	return block, nil
+}
 
 // Options 是恢复引擎的配置。
 //
@@ -183,6 +265,7 @@ func (e *Engine) prepare(ctx context.Context, req Request, task config.Task) (*r
 		dirRemap:        make(map[string]string),
 		checked:         make(map[string]bool),
 		blocks:          newBlockStore(volumeDir),
+		cache:           newBlockQueryCache(),
 	}
 	for _, f := range selected {
 		if f.Type != "file" {
@@ -376,6 +459,8 @@ type restoreRun struct {
 	dirMetas []dirMeta
 
 	blocks *blockStore
+	// cache 缓存本次运行读取的块序列与块记录，生命周期与 run 相同。
+	cache *blockQueryCache
 
 	lastLog time.Time
 }

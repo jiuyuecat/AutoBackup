@@ -107,6 +107,25 @@ export function formatSpeed(value: number | null | undefined): string {
   return `${formatBytes(value)}/s`
 }
 
+/**
+ * 展示用日期时间：RFC3339 的 T/Z 去掉，只保留日期和时间，不改变 UTC 时刻；
+ * 服务端已经格式化好的本地时间文本原样返回。
+ */
+export function formatDateTime(value: string | null | undefined): string {
+  const text = String(value ?? '').trim()
+  if (text === '') return '—'
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(text)) return text
+  return text.replace('T', ' ').replace(/Z$/, '')
+}
+
+const LOG_LEVELS = new Set(['trace', 'debug', 'info', 'warn', 'error'])
+
+/** 日志级别归一化：未知或缺失值按 info 处理，供日志面板与筛选共用。 */
+export function normalizeLogLevel(level: string | null | undefined): string {
+  const key = String(level ?? 'info').toLowerCase()
+  return LOG_LEVELS.has(key) ? key : 'info'
+}
+
 export function progressPercent(done: number | null | undefined, total: number | null | undefined): number {
   const d = Number(done)
   const t = Number(total)

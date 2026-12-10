@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"autobackup/internal/config"
@@ -405,50 +404,18 @@ func (e *Engine) warn(format string, args ...any) {
 	}
 }
 
-// activeMu 串行化“读快照 → 合并本任务 → 写回”的进度更新。
-// state.Bus 只提供整体替换的 SetActive，没有按任务更新的接口；全量引擎共用
-// 一把包级锁，避免并行任务的进度互相覆盖。
-var activeMu sync.Mutex
-
+// setActive 更新本任务的进度；其他任务的条目由 Bus 保证不变。
 func (e *Engine) setActive(active state.Active) {
 	if e.bus == nil {
 		return
 	}
-	activeMu.Lock()
-	defer activeMu.Unlock()
-
-	current := e.bus.Snapshot().Active
-	next := make([]state.Active, 0, len(current)+1)
-	replaced := false
-	for _, item := range current {
-		if item.TaskID != active.TaskID {
-			next = append(next, item)
-			continue
-		}
-		if !replaced {
-			next = append(next, active)
-			replaced = true
-		}
-	}
-	if !replaced {
-		next = append(next, active)
-	}
-	e.bus.SetActive(next)
+	e.bus.UpdateActive(active)
 }
 
+// clearActive 只移除本任务的 active 条目。
 func (e *Engine) clearActive(taskID string) {
 	if e.bus == nil {
 		return
 	}
-	activeMu.Lock()
-	defer activeMu.Unlock()
-
-	current := e.bus.Snapshot().Active
-	next := make([]state.Active, 0, len(current))
-	for _, item := range current {
-		if item.TaskID != taskID {
-			next = append(next, item)
-		}
-	}
-	e.bus.SetActive(next)
+	e.bus.RemoveActive(taskID)
 }

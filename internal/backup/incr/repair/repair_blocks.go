@@ -21,7 +21,7 @@ import (
 type writtenVolume struct {
 	blocks volume.SealedVolume
 	index  volume.SealedVolume
-	hashes []string
+	keys   []blockKey
 }
 
 // repairBlocks 尝试从源目录恢复坏 dblock 中缺失的块，并把可恢复块写入新卷。
@@ -34,11 +34,11 @@ func (r *runner) repairBlocks(ctx context.Context) error {
 			continue
 		}
 		r.progress("扫描源目录", bv.vol.Name)
-		wanted := make(map[string]index.Block, len(bv.missing))
+		wanted := make(map[blockKey]index.Block, len(bv.missing))
 		for _, block := range bv.missing {
-			wanted[block.Hash] = block
+			wanted[keyOfBlock(block)] = block
 		}
-		recovered := make(map[string][]byte)
+		recovered := make(map[blockKey][]byte)
 		if strings.TrimSpace(r.task.SourcePath) != "" {
 			var err error
 			recovered, err = r.recoverFromSource(ctx, wanted)
@@ -48,19 +48,25 @@ func (r *runner) repairBlocks(ctx context.Context) error {
 			}
 		}
 
-		data := make(map[string][]byte, len(bv.good)+len(recovered))
-		for hash, block := range bv.good {
-			data[hash] = block
+		data := make(map[blockKey][]byte, len(bv.good)+len(recovered))
+		for key, blob := range bv.good {
+			data[key] = blob
 		}
-		for hash, block := range recovered {
-			if expected, ok := wanted[hash]; ok && int64(len(block)) == expected.Size {
-				data[hash] = block
+		for key, blob := range recovered {
+			if expected, ok := wanted[key]; ok && int64(len(blob)) == expected.Size {
+				data[key] = blob
 			}
 		}
 
+		// 同 hash 不同 size 的重复记录无法同时存在于卷中（zip 条目按 hash
+		// 命名），只要该 hash 的数据已恢复就视为已覆盖，逐行迁移 volume_id。
+		covered := make(map[string]bool, len(data))
+		for key := range data {
+			covered[key.hash] = true
+		}
 		remaining := make([]index.Block, 0, len(wanted))
 		for _, block := range bv.missing {
-			if _, ok := data[block.Hash]; !ok {
+			if !covered[block.Hash] {
 				remaining = append(remaining, block)
 			}
 		}
@@ -110,7 +116,8 @@ func (r *runner) repairBlocks(ctx context.Context) error {
 }
 
 // recoverFromSource 扫描源目录，按原块大小重新切块，收集哈希匹配的块。
-func (r *runner) recoverFromSource(ctx context.Context, wanted map[string]index.Block) (map[string][]byte, error) {
+// 结果按 (hash, size) 索引，避免同 hash 不同 size 的待恢复记录互相覆盖。
+func (r *runner) recoverFromSource(ctx context.Context, wanted map[blockKey]index.Block) (map[blockKey][]byte, error) {
 	entries, warnings, err := scan.Scan(ctx, scan.Options{
 		SourcePath: r.task.SourcePath,
 		Depth:      r.task.Depth,
@@ -128,9 +135,18 @@ func (r *runner) recoverFromSource(ctx context.Context, wanted map[string]index.
 	if err != nil {
 		return nil, err
 	}
-	recovered := make(map[string][]byte)
+	recovered := make(map[blockKey][]byte)
 	allFound := func() bool {
 		return len(recovered) >= len(wanted)
+	}
+	collect := func(ref core.BlockRef, data []byte) {
+		key := blockKey{hash: ref.Hash, size: ref.Size}
+		if _, ok := wanted[key]; !ok {
+			return
+		}
+		if _, exists := recovered[key]; !exists {
+			recovered[key] = append([]byte(nil), data...)
+		}
 	}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
@@ -144,12 +160,7 @@ func (r *runner) recoverFromSource(ctx context.Context, wanted map[string]index.
 		}
 		path := filepath.Join(r.task.SourcePath, filepath.FromSlash(entry.Path))
 		content, readErr := chunker.Stream(ctx, path, func(ref core.BlockRef, data []byte) error {
-			if _, ok := wanted[ref.Hash]; !ok {
-				return nil
-			}
-			if _, exists := recovered[ref.Hash]; !exists {
-				recovered[ref.Hash] = append([]byte(nil), data...)
-			}
+			collect(ref, data)
 			return nil
 		})
 		if readErr != nil {
@@ -157,24 +168,21 @@ func (r *runner) recoverFromSource(ctx context.Context, wanted map[string]index.
 			continue
 		}
 		for _, list := range content.BlockLists {
-			if _, ok := wanted[list.Ref.Hash]; !ok {
-				continue
-			}
-			if _, exists := recovered[list.Ref.Hash]; !exists {
-				recovered[list.Ref.Hash] = append([]byte(nil), list.Data...)
-			}
+			collect(list.Ref, list.Data)
 		}
 	}
 	return recovered, nil
 }
 
-// writeVolumes 把块写成若干新 dblock，并为每个 dblock 生成 dindex。
-func (r *runner) writeVolumes(ctx context.Context, data map[string][]byte) ([]writtenVolume, error) {
-	hashes := sortedHashes(data)
+// writeVolumes 把块写成若干新 dblock，并为每个 dblock 生成 dindex。同 hash
+// 不同 size 的重复记录只写入一次内容，索引更新时按 hash 覆盖全部行。
+func (r *runner) writeVolumes(ctx context.Context, data map[blockKey][]byte) ([]writtenVolume, error) {
+	keys := sortedBlockKeys(data)
 	written := make([]writtenVolume, 0)
 	var writer *volume.BlockWriter
-	var currentHashes []string
+	var currentKeys []blockKey
 	var currentLists map[string][]byte
+	writtenHashes := make(map[string]bool, len(keys))
 
 	seal := func() error {
 		if writer == nil {
@@ -205,19 +213,24 @@ func (r *runner) writeVolumes(ctx context.Context, data map[string][]byte) ([]wr
 		written = append(written, writtenVolume{
 			blocks: *sealed,
 			index:  *indexVol,
-			hashes: append([]string(nil), currentHashes...),
+			keys:   append([]blockKey(nil), currentKeys...),
 		})
 		writer = nil
-		currentHashes = nil
+		currentKeys = nil
 		currentLists = make(map[string][]byte)
 		return nil
 	}
 
-	for _, hash := range hashes {
+	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
 			cleanupWritten(written)
 			return nil, err
 		}
+		if writtenHashes[key.hash] {
+			// 同一 hash 的重复记录已写入一次，后续仅更新索引行。
+			continue
+		}
+		writtenHashes[key.hash] = true
 		if writer == nil {
 			var err error
 			writer, err = volume.NewBlockWriter(volume.BlockWriterOptions{
@@ -234,14 +247,14 @@ func (r *runner) writeVolumes(ctx context.Context, data map[string][]byte) ([]wr
 			}
 			currentLists = make(map[string][]byte)
 		}
-		if err := writer.Add(hash, data[hash]); err != nil {
+		if err := writer.Add(key.hash, data[key]); err != nil {
 			_ = writer.Abort()
 			cleanupWritten(written)
 			return nil, err
 		}
-		currentHashes = append(currentHashes, hash)
-		if r.blocklistHashes[hash] {
-			currentLists[hash] = append([]byte(nil), data[hash]...)
+		currentKeys = append(currentKeys, key)
+		if r.blocklistHashes[key.hash] {
+			currentLists[key.hash] = append([]byte(nil), data[key]...)
 		}
 		if writer.ShouldSeal() {
 			if err := seal(); err != nil {
@@ -258,10 +271,11 @@ func (r *runner) writeVolumes(ctx context.Context, data map[string][]byte) ([]wr
 }
 
 // recordRepairedVolumes 在索引事务中登记新卷并把迁移块的 volume_id 指向新卷。
+// 块按 hash 分组更新，确保同 hash 不同 size 的每一行都被迁移。
 func (r *runner) recordRepairedVolumes(ctx context.Context, bv *blockVolumeState, written []writtenVolume) error {
-	byHash := make(map[string]index.Block, len(bv.blocks))
+	rowsByHash := make(map[string][]index.Block, len(bv.blocks))
 	for _, block := range bv.blocks {
-		byHash[block.Hash] = block
+		rowsByHash[block.Hash] = append(rowsByHash[block.Hash], block)
 	}
 	createdAt := r.now().UTC().Format(time.RFC3339)
 
@@ -303,13 +317,15 @@ func (r *runner) recordRepairedVolumes(ctx context.Context, bv *blockVolumeState
 		if err := tx.InsertIndexBlockLink(ctx, indexVol.ID, blockVol.ID); err != nil {
 			return err
 		}
-		for _, hash := range item.hashes {
-			block, ok := byHash[hash]
-			if !ok {
-				return fmt.Errorf("新卷包含未知块 %s", hash)
+		for _, key := range item.keys {
+			blocks := rowsByHash[key.hash]
+			if len(blocks) == 0 {
+				return fmt.Errorf("新卷包含未知块 %s", key.hash)
 			}
-			if err := tx.UpdateBlockVolume(ctx, block.ID, blockVol.ID); err != nil {
-				return err
+			for _, block := range blocks {
+				if err := tx.UpdateBlockVolume(ctx, block.ID, blockVol.ID); err != nil {
+					return err
+				}
 			}
 		}
 	}

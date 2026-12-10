@@ -443,6 +443,16 @@ func TestSubmitValidation(t *testing.T) {
 			want: "不能与备份目标目录相同",
 		},
 		{
+			name: "目标位于备份目录内",
+			req:  SubmitRequest{TaskID: task.ID, TargetDir: filepath.Join(h.backupDir, "restore")},
+			want: "互相包含",
+		},
+		{
+			name: "目标包含备份目录",
+			req:  SubmitRequest{TaskID: task.ID, TargetDir: h.root},
+			want: "互相包含",
+		},
+		{
 			name: "相对目标目录",
 			req:  SubmitRequest{TaskID: task.ID, TargetDir: "relative/dir"},
 			want: "绝对路径",
@@ -595,5 +605,45 @@ func TestTaskLockConflict(t *testing.T) {
 	}
 	if !strings.Contains(done.Error, "任务锁") {
 		t.Fatalf("错误 = %q，期望包含任务锁", done.Error)
+	}
+}
+
+// TestSubmitValidationSymlinkAndCustomSource 覆盖符号链接与自定义恢复源的
+// 恢复目标重叠校验。
+func TestSubmitValidationSymlinkAndCustomSource(t *testing.T) {
+	h := restorejobNewHarness(t)
+	task := h.task(func(task *config.Task) { task.Type = config.TaskTypeFull })
+	version := task.ID + "_20261208_030000.zip"
+	restorejobWriteZip(t, filepath.Join(h.backupDir, version), map[string][]byte{"a.txt": []byte("alpha")})
+	m := h.manager(Options{})
+
+	link := filepath.Join(h.root, "backup-link")
+	if err := os.Symlink(h.backupDir, link); err != nil {
+		t.Skipf("当前环境无法创建符号链接: %v", err)
+	}
+
+	// 恢复目标通过符号链接指向备份目录：解析后必须拒绝。
+	if _, _, err := m.Submit(SubmitRequest{TaskID: task.ID, TargetDir: link, Version: version}); err == nil {
+		t.Fatal("符号链接指向备份目录时应拒绝恢复")
+	}
+	// 不存在的子目录经符号链接父级解析后仍位于备份目录内。
+	if _, _, err := m.Submit(SubmitRequest{
+		TaskID:    task.ID,
+		TargetDir: filepath.Join(link, "restore"),
+		Version:   version,
+	}); err == nil {
+		t.Fatal("符号链接父级下的目标位于备份目录内时应拒绝恢复")
+	}
+
+	// 自定义恢复源合成任务的 TargetPath 同样参与双向包含检查。
+	source, err := m.ScanCustomSource(context.Background(), h.backupDir)
+	if err != nil {
+		t.Fatalf("扫描自定义恢复源失败: %v", err)
+	}
+	if _, _, err := m.Submit(SubmitRequest{
+		SourceID:  source.ID,
+		TargetDir: filepath.Join(h.backupDir, "restore"),
+	}); err == nil {
+		t.Fatal("自定义恢复源的目标位于备份目录内时应拒绝恢复")
 	}
 }

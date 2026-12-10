@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -802,5 +803,36 @@ func TestTaskExportErrors(t *testing.T) {
 	rec := doRequest(server, http.MethodGet, "/api/tasks/"+incTask.ID+"/export?version_id="+strconv.FormatInt(incVersion, 10))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("无管理器状态码 = %d，期望 503", rec.Code)
+	}
+}
+
+// TestTaskRestoreIgnoresForeignSourceID 确认普通任务恢复不会采用请求体里伪造的
+// 自定义恢复源，仍然以 URL 中的任务为唯一来源。
+func TestTaskRestoreIgnoresForeignSourceID(t *testing.T) {
+	env := restoreWebNewEnv(t)
+	task := env.createTask(func(task *config.Task) {
+		task.ID = "alpha"
+	})
+
+	foreignDir := filepath.Join(env.root, "foreign")
+	restoreWebWriteZip(t, filepath.Join(foreignDir, "foreign_20260101_010203.zip"),
+		map[string][]byte{"a.txt": []byte("x")})
+	info, err := env.manager.ScanCustomSource(context.Background(), foreignDir)
+	if err != nil {
+		t.Fatalf("扫描自定义恢复源失败: %v", err)
+	}
+
+	rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks/"+task.ID+"/restore", map[string]any{
+		"target_dir": filepath.Join(env.root, "restore"),
+		"source_id":  info.ID,
+	})
+	// 普通任务的备份目录为空，正确行为是 400；若伪造 source_id 生效则会
+	// 使用外部恢复源并返回 202。
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
+	}
+	body := restoreWebDecode[errorBody](t, rec)
+	if body.OK || !strings.Contains(body.Error, "没有可恢复的全量备份文件") {
+		t.Fatalf("错误响应 = %+v", body)
 	}
 }

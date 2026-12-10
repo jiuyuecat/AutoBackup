@@ -5,6 +5,7 @@ import AppIcon from '../components/AppIcon.vue'
 import LogPanel from '../components/LogPanel.vue'
 import { fetchLogs } from '../api/client'
 import type { LogEntry } from '../api/types'
+import { normalizeLogLevel } from '../utils/format'
 import { useAppStore } from '../stores/app'
 
 const PAGE_SIZE = 500
@@ -55,14 +56,8 @@ const taskFilterMissing = computed(
   () => taskFilter.value !== '' && currentTask.value === undefined,
 )
 
-function normalizeLevel(level: string | null | undefined): string {
-  const key = String(level ?? 'info').toLowerCase()
-  if (['trace', 'debug', 'info', 'warn', 'error'].includes(key)) return key
-  return 'info'
-}
-
 function matchesLevel(entry: LogEntry): boolean {
-  return levelFilter.value === '' || normalizeLevel(entry.level) === levelFilter.value
+  return levelFilter.value === '' || normalizeLogLevel(entry.level) === levelFilter.value
 }
 
 function matchesTask(entry: LogEntry): boolean {
@@ -75,7 +70,7 @@ function matchesTask(entry: LogEntry): boolean {
 
 /** 历史与实时合并时按 time+level+msg 去重（与 API 契约一致，忽略日期）。 */
 function messageKey(entry: LogEntry): string {
-  return `${entry.time}\u0000${normalizeLevel(entry.level)}\u0000${entry.msg}`
+  return `${entry.time}\u0000${normalizeLogLevel(entry.level)}\u0000${entry.msg}`
 }
 
 /** 加载更多时按日期一并去重，避免同一 HH:MM:SS 的跨天日志被误合并。 */

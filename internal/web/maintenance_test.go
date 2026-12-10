@@ -82,8 +82,8 @@ func TestOrphanAnalyzeAndCleanupAPI(t *testing.T) {
 		t.Fatalf("读取任务失败: %v", err)
 	}
 	for name, sub := range map[string]string{
-		"inc2_20260101_010101.dblock.zip": "dblock",
-		"inc2_20260101_010101.dindex.zip": "dindex",
+		"inc2_b00000000000000000000000000000000.dblock.zip": "dblock",
+		"inc2_i00000000000000000000000000000000.dindex.zip": "dindex",
 	} {
 		dir := filepath.Join(task2.TargetPath, sub)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -98,7 +98,7 @@ func TestOrphanAnalyzeAndCleanupAPI(t *testing.T) {
 		t.Fatalf("分析 dblock/dindex = %d %s", rec.Code, rec.Body.String())
 	}
 	rec = repairRequest(s, http.MethodPost, "/api/tasks/inc2/orphans/cleanup",
-		`{"mode":"quarantine","names":["inc2_20260101_010101.dblock.zip","inc2_20260101_010101.dindex.zip"]}`)
+		`{"mode":"quarantine","names":["inc2_b00000000000000000000000000000000.dblock.zip","inc2_i00000000000000000000000000000000.dindex.zip"]}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("提交清理 = %d %s，期望 200", rec.Code, rec.Body.String())
 	}

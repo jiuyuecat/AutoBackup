@@ -30,45 +30,52 @@ func queryBool(r *http.Request, name string) bool {
 	}
 }
 
-// validateTaskDataRemoval 校验能否安全删除任务的整个备份目录。
+// validateTaskDataRemoval 校验能否安全删除任务的整个备份目录，返回删除时
+// 应当使用的真实路径。
 //
 // 目标目录可能被配置成磁盘根、与数据目录/源目录重叠，或被多个任务共用；
-// 这些情况一律拒绝，避免误删程序数据或唯一的源数据。目标目录不存在时视为
-// 已删除，允许继续。
-func validateTaskDataRemoval(task config.Task, dataDir string, tasks []config.Task) error {
+// 这些情况一律拒绝，避免误删程序数据或唯一的源数据。校验前尽量解析符号链接
+// 与 junction：存在的路径用 EvalSymlinks，不存在的路径解析最深的已存在祖先
+// 后拼接剩余部分；解析后的真实路径会重新执行全部重叠检查，删除也必须使用该
+// 真实路径，防止通过链接绕过校验。目标目录不存在时视为已删除，允许继续。
+func validateTaskDataRemoval(task config.Task, dataDir string, tasks []config.Task) (string, error) {
 	target := strings.TrimSpace(task.TargetPath)
 	if target == "" {
-		return errors.New("任务未配置目标目录，无法删除备份数据")
+		return "", errors.New("任务未配置目标目录，无法删除备份数据")
 	}
 	absTarget, err := filepath.Abs(target)
 	if err != nil {
-		return fmt.Errorf("解析目标目录失败: %w", err)
+		return "", fmt.Errorf("解析目标目录失败: %w", err)
 	}
-	absTarget = foldPath(absTarget)
-	if filepath.Dir(absTarget) == absTarget {
-		return errors.New("目标目录是文件系统根目录，拒绝删除")
+	realTarget, err := resolveRealPath(absTarget)
+	if err != nil {
+		return "", fmt.Errorf("解析目标目录真实路径失败: %w", err)
+	}
+	foldTarget := foldPath(realTarget)
+	if filepath.Dir(foldTarget) == foldTarget {
+		return "", errors.New("目标目录是文件系统根目录，拒绝删除")
 	}
 
-	if strings.TrimSpace(dataDir) != "" {
-		absData, err := filepath.Abs(dataDir)
-		if err == nil {
-			absData = foldPath(absData)
-			if absTarget == absData || isAncestor(absTarget, absData) {
-				return errors.New("目标目录包含程序数据目录，拒绝删除")
+	if dir := strings.TrimSpace(dataDir); dir != "" {
+		if absData, err := filepath.Abs(dir); err == nil {
+			foldData := comparePath(absData)
+			if foldTarget == foldData || isAncestor(foldTarget, foldData) {
+				return "", errors.New("目标目录包含程序数据目录，拒绝删除")
 			}
-			if isAncestor(absData, absTarget) {
-				return errors.New("目标目录位于程序数据目录内，拒绝删除")
+			if isAncestor(foldData, foldTarget) {
+				return "", errors.New("目标目录位于程序数据目录内，拒绝删除")
 			}
 		}
 	}
 
-	source := strings.TrimSpace(task.SourcePath)
-	if source != "" {
-		absSource, err := filepath.Abs(source)
-		if err == nil {
-			absSource = foldPath(absSource)
-			if absTarget == absSource || isAncestor(absTarget, absSource) {
-				return errors.New("目标目录包含源目录，删除会丢失原始数据，已拒绝")
+	if source := strings.TrimSpace(task.SourcePath); source != "" {
+		if absSource, err := filepath.Abs(source); err == nil {
+			foldSource := comparePath(absSource)
+			if foldTarget == foldSource || isAncestor(foldTarget, foldSource) {
+				return "", errors.New("目标目录包含源目录，删除会丢失原始数据，已拒绝")
+			}
+			if isAncestor(foldSource, foldTarget) {
+				return "", errors.New("目标目录位于源目录内，无法安全区分备份数据与源数据，已拒绝")
 			}
 		}
 	}
@@ -77,29 +84,101 @@ func validateTaskDataRemoval(task config.Task, dataDir string, tasks []config.Ta
 		if other.ID == task.ID {
 			continue
 		}
-		otherTarget, err := filepath.Abs(strings.TrimSpace(other.TargetPath))
-		if err != nil {
-			continue
+		if path := strings.TrimSpace(other.TargetPath); path != "" {
+			if absOther, err := filepath.Abs(path); err == nil {
+				if pathsOverlap(foldTarget, comparePath(absOther)) {
+					return "", fmt.Errorf("目标目录与任务 %s 的备份目标目录 %s 重叠，拒绝整体删除", other.ID, path)
+				}
+			}
 		}
-		if foldPath(otherTarget) == absTarget {
-			return fmt.Errorf("目标目录被任务 %s 共用，无法整体删除", other.ID)
+		if path := strings.TrimSpace(other.SourcePath); path != "" {
+			if absOther, err := filepath.Abs(path); err == nil {
+				if pathsOverlap(foldTarget, comparePath(absOther)) {
+					return "", fmt.Errorf("目标目录与任务 %s 的源目录 %s 重叠，删除会丢失原始数据，已拒绝", other.ID, path)
+				}
+			}
 		}
 	}
 
-	info, err := os.Lstat(absTarget)
+	info, err := os.Lstat(realTarget)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return realTarget, nil
 		}
-		return fmt.Errorf("检查目标目录失败: %w", err)
+		return "", fmt.Errorf("检查目标目录失败: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("目标路径是符号链接，拒绝删除")
+		return "", errors.New("目标路径仍包含无法解析的符号链接，拒绝删除")
 	}
 	if !info.IsDir() {
-		return errors.New("目标路径不是目录，拒绝删除")
+		return "", errors.New("目标路径不是目录，拒绝删除")
 	}
-	return nil
+	return realTarget, nil
+}
+
+// resolveRealPath 把绝对路径解析为真实路径。存在的路径用 EvalSymlinks 解析
+// 全部符号链接与 junction；不存在的路径先解析最深的已存在祖先，再拼回不存在
+// 的剩余部分。悬空符号链接、链接环或权限错误返回错误，调用方不得继续删除。
+func resolveRealPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved), nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+
+	current := abs
+	var remainder []string
+	for {
+		if info, err := os.Lstat(current); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			// 路径不存在但本身是悬空符号链接，无法确定真实位置。
+			return "", fmt.Errorf("路径 %s 是悬空符号链接，无法安全解析", current)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			resolved, err := filepath.EvalSymlinks(current)
+			if err != nil {
+				return "", err
+			}
+			return joinRemainder(resolved, remainder), nil
+		}
+		remainder = append([]string{filepath.Base(current)}, remainder...)
+		current = parent
+		resolved, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			return joinRemainder(resolved, remainder), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+}
+
+// joinRemainder 把已解析的祖先与尚未存在的相对部分重新拼接为清理后的路径。
+func joinRemainder(base string, remainder []string) string {
+	parts := append([]string{base}, remainder...)
+	return filepath.Clean(filepath.Join(parts...))
+}
+
+// comparePath 返回用于重叠判断的路径：尽可能解析符号链接，失败时退回绝对
+// 路径，最后按文件系统大小写规则折叠。
+func comparePath(path string) string {
+	if resolved, err := resolveRealPath(path); err == nil {
+		return foldPath(resolved)
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		return foldPath(abs)
+	}
+	return foldPath(filepath.Clean(path))
+}
+
+// pathsOverlap 判断两个已折叠的路径是否相等或存在祖先/后代关系。
+func pathsOverlap(a, b string) bool {
+	return a == b || isAncestor(a, b) || isAncestor(b, a)
 }
 
 // foldPath 在大小写不敏感的文件系统上把路径转为小写，用于重叠判断；
@@ -122,9 +201,10 @@ func isAncestor(parent, child string) bool {
 }
 
 // removeTaskData 删除任务的整个备份目录与索引库；失败项只记 warning。
-func removeTaskData(task config.Task, dataDir string) []string {
+// target 必须是 validateTaskDataRemoval 返回的真实路径。
+func removeTaskData(target, taskID, dataDir string) []string {
 	var warnings []string
-	if target := strings.TrimSpace(task.TargetPath); target != "" {
+	if target != "" {
 		if err := os.RemoveAll(target); err != nil {
 			warnings = append(warnings, fmt.Sprintf("删除备份目录 %s 失败: %v", target, err))
 		}
@@ -141,8 +221,8 @@ func removeTaskData(task config.Task, dataDir string) []string {
 		}
 		return warnings
 	}
-	base := task.ID + ".db"
-	hiddenPrefix := "." + task.ID + ".rebuild-"
+	base := taskID + ".db"
+	hiddenPrefix := "." + taskID + ".rebuild-"
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasPrefix(name, base) && !strings.HasPrefix(name, hiddenPrefix) {

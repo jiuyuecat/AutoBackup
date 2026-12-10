@@ -1,22 +1,32 @@
 package scan
 
-import "autobackup/internal/state"
+import (
+	"time"
+
+	"autobackup/internal/state"
+)
 
 // progress 负责把扫描进度写入 state.Bus。
 //
-// Bus 只提供整体替换的 SetActive API，而一个进程可能同时存在其他任务的
-// active 条目。因此每次更新都先 Snapshot，再原位替换本任务的条目（保留其他
-// 任务），扫描结束时只移除本任务条目，不调用 SetActive(nil) 清空别人。
+// state.Bus.UpdateActive/RemoveActive 在 Bus 的锁内按 TaskID 原地更新，
+// 因此这里不再需要 Snapshot → 合并 → SetActive，也不需要包级锁：并发任务的
+// 条目各自独立，不会互相覆盖。扫描结束后只移除本任务条目，不影响别人。
 // 本包只负责 scanning 阶段；后续阶段由 pipeline 统一维护 active。
-//
-// 注意：Snapshot 与 SetActive 是两次独立加锁，若其他 goroutine 恰好同时
-// 修改 active，最后写入者会覆盖中间结果。app 当前按队列串行执行任务，
-// 这个窗口可以接受。
+const (
+	// progressMinEntries 是两次进度上报之间至少间隔的条目数。
+	progressMinEntries int64 = 128
+	// progressMinInterval 是两次进度上报之间的最短时间间隔。
+	progressMinInterval = 100 * time.Millisecond
+)
+
 type progress struct {
 	bus    *state.Bus
 	taskID string
-	done   int64
-	active bool
+
+	done      int64
+	written   int64
+	lastWrite time.Time
+	active    bool
 }
 
 // newProgress 在 Bus 为 nil 或 TaskID 为空时返回 nil，所有方法对 nil 安全。
@@ -33,16 +43,16 @@ func (p *progress) start() {
 		return
 	}
 	p.active = true
-	p.write("")
+	p.write("", true)
 }
 
-// update 更新已完成条目数与当前相对路径。
+// update 更新已完成条目数与当前相对路径；按条目数/时间节流，避免逐文件通知。
 func (p *progress) update(current string, done int64) {
 	if p == nil {
 		return
 	}
 	p.done = done
-	p.write(current)
+	p.write(current, false)
 }
 
 // clear 只移除本任务的 active 条目，保留其他任务。
@@ -51,48 +61,23 @@ func (p *progress) clear() {
 		return
 	}
 	p.active = false
-
-	list := p.bus.Snapshot().Active
-	out := make([]state.Active, 0, len(list))
-	removed := false
-	for _, item := range list {
-		if item.TaskID == p.taskID {
-			removed = true
-			continue
-		}
-		out = append(out, item)
-	}
-	if !removed {
-		return
-	}
-	p.bus.SetActive(out)
+	p.bus.RemoveActive(p.taskID)
 }
 
-// write 用本任务的当前进度替换 active 列表中同 TaskID 的条目。
-func (p *progress) write(current string) {
-	entry := state.Active{
+// write 把本任务当前进度写入 Bus；force 为 false 时按节流条件跳过。
+func (p *progress) write(current string, force bool) {
+	if !force {
+		if p.done-p.written < progressMinEntries && time.Since(p.lastWrite) < progressMinInterval {
+			return
+		}
+	}
+	p.written = p.done
+	p.lastWrite = time.Now()
+	p.bus.UpdateActive(state.Active{
 		TaskID:      p.taskID,
 		Phase:       "scanning",
 		FilesTotal:  0, // 扫描阶段总数未知，由调用方在完成后补全
 		FilesDone:   p.done,
 		CurrentFile: current,
-	}
-
-	list := p.bus.Snapshot().Active
-	out := make([]state.Active, 0, len(list)+1)
-	replaced := false
-	for _, item := range list {
-		if item.TaskID == p.taskID {
-			if !replaced {
-				out = append(out, entry)
-				replaced = true
-			}
-			continue
-		}
-		out = append(out, item)
-	}
-	if !replaced {
-		out = append(out, entry)
-	}
-	p.bus.SetActive(out)
+	})
 }

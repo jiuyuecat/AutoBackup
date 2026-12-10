@@ -20,7 +20,6 @@ const loadedCount = ref(0)
 const loading = ref(false)
 const error = ref('')
 const search = ref('')
-const selected = ref<string[]>([])
 const expandedDirs = ref<Set<string>>(new Set())
 let offset = 0
 let requestId = 0
@@ -39,7 +38,6 @@ interface VisibleEntryRow {
   depth: number
 }
 
-const selectedSet = computed(() => new Set(selected.value))
 const filtered = computed(() => {
   const query = search.value.trim().toLowerCase()
   if (query === '') return entries.value
@@ -47,9 +45,6 @@ const filtered = computed(() => {
 })
 const hasMore = computed(
   () => loadedCount.value > 0 && loadedCount.value < total.value,
-)
-const allFilteredSelected = computed(
-  () => filtered.value.length > 0 && filtered.value.every((entry) => selectedSet.value.has(entry.path)),
 )
 
 function buildEntryTree(items: RestoreFileEntry[]): EntryTreeNode[] {
@@ -157,7 +152,6 @@ async function load(reset: boolean): Promise<void> {
     if (reset) {
       loadedCount.value = 0
       offset = 0
-      selected.value = []
       expandedDirs.value = new Set()
     }
     if (page.files.length === 0) {
@@ -180,23 +174,6 @@ function retry(): void {
   void load(true)
 }
 
-function toggleSelected(path: string): void {
-  const next = new Set(selected.value)
-  if (next.has(path)) next.delete(path)
-  else next.add(path)
-  selected.value = [...next]
-}
-
-function toggleAll(): void {
-  const next = new Set(selected.value)
-  if (allFilteredSelected.value) {
-    for (const entry of filtered.value) next.delete(entry.path)
-  } else {
-    for (const entry of filtered.value) next.add(entry.path)
-  }
-  selected.value = [...next]
-}
-
 onMounted(() => {
   void load(true)
 })
@@ -217,13 +194,8 @@ onMounted(() => {
         placeholder="按路径过滤已加载条目…"
         aria-label="搜索 zip 条目"
       />
-      <label class="check-row">
-        <input type="checkbox" :checked="allFilteredSelected" @change="toggleAll" />
-        全选当前结果
-      </label>
       <span class="hint">
         已加载 {{ entries.length }} / {{ total }} 条
-        <template v-if="selected.length"> · 已勾选 {{ selected.length }} 条</template>
       </span>
     </div>
 
@@ -239,7 +211,6 @@ onMounted(() => {
       <table class="tbl restore-entry-table">
         <thead>
           <tr>
-            <th class="col-check" scope="col">选择</th>
             <th scope="col">类型</th>
             <th scope="col">路径</th>
             <th scope="col">大小</th>
@@ -252,14 +223,6 @@ onMounted(() => {
             :key="row.node.key"
             :class="{ 'entry-dir-row': row.node.isDir }"
           >
-            <td class="col-check">
-              <input
-                type="checkbox"
-                :checked="selectedSet.has(row.node.path)"
-                :aria-label="`选择 ${row.node.path}`"
-                @change="toggleSelected(row.node.path)"
-              />
-            </td>
             <td class="cell-nowrap">{{ row.node.isDir ? '目录' : entryTypeLabel(row.node.entry?.type ?? 'file') }}</td>
             <td class="entry-path">
               <span class="entry-indent" :style="{ paddingLeft: `${row.depth * 16}px` }">

@@ -253,6 +253,64 @@ func TestRunReportsExtraVolumeAndKeepsFile(t *testing.T) {
 	}
 }
 
+func TestRunRecognizesDListSequenceSuffix(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	// 同一秒内的第二个 dlist（_2 后缀）也是正式卷，不能被误判为缺失。
+	name := task.ID + "_20261208_030000_2.dlist.zip"
+	path := reconcileWriteFile(t, target, name, []byte("sequence-list"))
+	reconcileInsertVolume(t, db, name, "files", stateUploaded, int64(len("sequence-list")))
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if len(report.Missing) != 0 {
+		t.Errorf("Missing = %v，_2 后缀 dlist 不应被判为缺失", report.Missing)
+	}
+	if len(report.Extra) != 0 {
+		t.Errorf("Extra = %v，_2 后缀 dlist 不应被判为未记录", report.Extra)
+	}
+	if len(report.Warnings) != 0 {
+		t.Errorf("Warnings = %v，期望为空", report.Warnings)
+	}
+	if state := reconcileVolumeState(t, db, name); state != stateUploaded {
+		t.Errorf("卷状态 = %q，期望保持 %q", state, stateUploaded)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("卷文件不应被删除: %v", err)
+	}
+}
+
+func TestRunCleansPendingDListSequenceSuffix(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	name := task.ID + "_20261208_030000_2.dlist.zip"
+	path := reconcileWriteFile(t, target, name, []byte("pending-list"))
+	journal := reconcileWriteJournal(t, target, task.ID, []string{name})
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if report.PendingRemoved != 1 {
+		t.Errorf("PendingRemoved = %d，期望 1", report.PendingRemoved)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("pending 的 _2 后缀 dlist 应被删除，stat 错误 = %v", err)
+	}
+	if _, err := os.Stat(journal); !os.IsNotExist(err) {
+		t.Errorf("处理完成后 pending 清单应删除，stat 错误 = %v", err)
+	}
+	if len(report.Extra) != 0 {
+		t.Errorf("Extra = %v，已清理的 pending 卷不应计入汇总", report.Extra)
+	}
+}
+
 func TestRunCleansOnlyStrictVolumeNames(t *testing.T) {
 	target := t.TempDir()
 	db := reconcileNewDB(t)
@@ -263,6 +321,7 @@ func TestRunCleansOnlyStrictVolumeNames(t *testing.T) {
 		"task01_b" + strings.Repeat("a", 31) + ".dblock.zip",  // 长度不足
 		"task01_2026120_030000.dlist.zip",                     // 日期位数不足
 		"task01_20261208_03000.dlist.zip",                     // 秒位数不足
+		"task01_20261208_030000_0.dlist.zip",                  // 序号必须为正
 		"task010_b" + strings.Repeat("a", 32) + ".dblock.zip", // 其他任务
 		"notes.txt",
 	}

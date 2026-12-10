@@ -1,6 +1,6 @@
 // 恢复页面的纯函数：路径校验、版本展示、状态文案。组件只负责渲染。
 import type { RestoreConflict, RestoreEntryType, RestoreVersion } from '../api/types'
-import { formatBytes } from './format'
+import { formatBytes, formatDateTime } from './format'
 
 /** Windows 盘符或 Unix 根目录开头；恢复目标不允许相对路径。 */
 export const RESTORE_ABSOLUTE_PATH_PATTERN = /^(?:[A-Za-z]:[\\/]|\/)/
@@ -20,7 +20,7 @@ export function versionTitle(version: RestoreVersion): string {
 
 export function versionMeta(version: RestoreVersion): string {
   if (version.kind === 'full') {
-    return `${formatBytes(version.size)} · ${version.mtime || '—'}`
+    return `${formatBytes(version.size)} · ${formatDateTime(version.mtime)}`
   }
   const parts = [`${version.file_count} 个文件`, formatBytes(version.total_size)]
   if (version.source_os !== '') parts.push(`来源 ${version.source_os}`)

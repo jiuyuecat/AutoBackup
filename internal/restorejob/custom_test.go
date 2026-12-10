@@ -7,10 +7,77 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"autobackup/internal/backup/incr"
 	"autobackup/internal/config"
 )
+
+// restorejobPrepareIncrementalSource 生成一个增量备份并删除索引库，模拟
+// 需要从卷重建缓存的自定义恢复目录。
+func restorejobPrepareIncrementalSource(t *testing.T, h *restorejobHarness) config.Task {
+	t.Helper()
+	source := filepath.Join(h.root, "source")
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatalf("创建源目录失败: %v", err)
+	}
+	for rel, data := range map[string][]byte{
+		"a.txt":     []byte("alpha"),
+		"dir/b.txt": []byte("bravo"),
+	} {
+		path := filepath.Join(source, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("创建源目录失败: %v", err)
+		}
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatalf("写入源文件失败: %v", err)
+		}
+	}
+	task := h.task(func(task *config.Task) {
+		task.ID = "incr"
+		task.Type = config.TaskTypeIncremental
+		task.SourcePath = source
+	})
+	pipeline := incr.New(incr.Options{
+		IndexDir: filepath.Join(h.dataDir, "index"),
+		LockDir:  filepath.Join(h.dataDir, "locks"),
+	})
+	if _, err := pipeline.Run(context.Background(), task); err != nil {
+		t.Fatalf("生成增量备份失败: %v", err)
+	}
+	// 模拟索引库丢失：自定义恢复源必须只依赖目标目录中的卷。
+	if err := os.Remove(filepath.Join(h.dataDir, "index", task.ID+".db")); err != nil {
+		t.Fatalf("删除索引库失败: %v", err)
+	}
+	return task
+}
+
+// restorejobMarkCacheInUse 在 manager 内登记一个使用指定索引目录的作业。
+func restorejobMarkCacheInUse(t *testing.T, m *Manager, id, indexDir string, status Status) {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry := m.jobs[id]
+	if entry == nil {
+		entry = &jobEntry{done: make(chan struct{}), job: Job{ID: id}}
+		m.jobs[id] = entry
+	}
+	entry.indexDir = indexDir
+	entry.job.Status = status
+}
+
+// restorejobTouchDList 改变 dlist 的 mtime，使目录签名变化。
+func restorejobTouchDList(t *testing.T, dir string) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, "*.dlist.zip"))
+	if err != nil || len(matches) == 0 {
+		t.Fatalf("查找 dlist 失败: %v（%d 个）", err, len(matches))
+	}
+	future := time.Now().Add(2 * time.Hour)
+	if err := os.Chtimes(matches[0], future, future); err != nil {
+		t.Fatalf("修改 dlist mtime 失败: %v", err)
+	}
+}
 
 // TestCustomIncrementalSource 验证索引库丢失时仍能从自定义目录重建并恢复。
 func TestCustomIncrementalSource(t *testing.T) {
@@ -59,7 +126,11 @@ func TestCustomIncrementalSource(t *testing.T) {
 	if info.Kind != config.TaskTypeIncremental || info.TaskID != task.ID || info.ID == "" {
 		t.Fatalf("扫描结果 = %+v", info)
 	}
-	if _, err := os.Stat(filepath.Join(h.dataDir, customCacheDir, info.ID, task.ID+".db")); err != nil {
+	cachedSource, ok := m.GetCustomSource(info.ID)
+	if !ok || cachedSource.IndexDir == "" {
+		t.Fatalf("自定义恢复源缺少索引目录: %+v", cachedSource)
+	}
+	if _, err := os.Stat(filepath.Join(cachedSource.IndexDir, task.ID+".db")); err != nil {
 		t.Fatalf("临时索引库未生成: %v", err)
 	}
 
@@ -165,6 +236,111 @@ func TestCustomFullSource(t *testing.T) {
 	}
 	if got := restorejobReadFile(t, filepath.Join(restoreDir, "hello.txt")); string(got) != "world" {
 		t.Fatalf("恢复内容 = %q", got)
+	}
+}
+
+// TestManagerRepeatStartKeepsCustomCache 重复 Start 失败时不能清理已有缓存。
+func TestManagerRepeatStartKeepsCustomCache(t *testing.T) {
+	h := restorejobNewHarness(t)
+	task := restorejobPrepareIncrementalSource(t, h)
+
+	m := h.manager(Options{})
+	restorejobStartManager(t, m)
+	info, err := m.ScanCustomSource(context.Background(), h.backupDir)
+	if err != nil {
+		t.Fatalf("扫描自定义目录失败: %v", err)
+	}
+	source, ok := m.GetCustomSource(info.ID)
+	if !ok || source.IndexDir == "" {
+		t.Fatalf("自定义恢复源缺少索引目录: %+v", source)
+	}
+	dbPath := filepath.Join(source.IndexDir, task.ID+".db")
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Fatalf("临时索引库未生成: %v", err)
+	}
+
+	if err := m.Start(context.Background()); err == nil {
+		t.Fatal("重复 Start 应返回错误")
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Fatalf("重复 Start 不应清理恢复缓存: %v", err)
+	}
+}
+
+// TestCustomCacheRescanKeepsInUseDir 重扫同一目录时，运行中作业使用的旧缓存
+// 不能被删除；没有作业使用后，旧缓存可以清理。
+func TestCustomCacheRescanKeepsInUseDir(t *testing.T) {
+	h := restorejobNewHarness(t)
+	task := restorejobPrepareIncrementalSource(t, h)
+
+	m := h.manager(Options{})
+	info, err := m.ScanCustomSource(context.Background(), h.backupDir)
+	if err != nil {
+		t.Fatalf("扫描自定义目录失败: %v", err)
+	}
+	first, _ := m.GetCustomSource(info.ID)
+	oldDir := first.IndexDir
+	restorejobMarkCacheInUse(t, m, "in-use", oldDir, StatusRunning)
+
+	restorejobTouchDList(t, h.backupDir)
+	again, err := m.ScanCustomSource(context.Background(), h.backupDir)
+	if err != nil {
+		t.Fatalf("重扫自定义目录失败: %v", err)
+	}
+	if again.ID != info.ID {
+		t.Fatalf("同一目录的 token 变化: %q -> %q", info.ID, again.ID)
+	}
+	second, _ := m.GetCustomSource(info.ID)
+	if second.IndexDir == oldDir {
+		t.Fatal("签名变化后应使用新的版本化缓存目录")
+	}
+	if _, err := os.Stat(filepath.Join(second.IndexDir, task.ID+".db")); err != nil {
+		t.Fatalf("新缓存索引库未生成: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(oldDir, task.ID+".db")); err != nil {
+		t.Fatalf("运行中作业使用的旧缓存不应被删除: %v", err)
+	}
+
+	// 作业结束后再次重扫，上一版缓存可以清理。
+	restorejobMarkCacheInUse(t, m, "in-use", oldDir, StatusDone)
+	restorejobTouchDList(t, h.backupDir)
+	if _, err := m.ScanCustomSource(context.Background(), h.backupDir); err != nil {
+		t.Fatalf("第二次重扫失败: %v", err)
+	}
+	if _, err := os.Stat(second.IndexDir); !os.IsNotExist(err) {
+		t.Fatalf("无作业使用的旧缓存应被清理，err=%v", err)
+	}
+}
+
+// TestForgetCustomSourcesSkipsInUseDir 作业使用中的缓存不能被 Forget 删除；
+// 作业结束后可以正常清理。
+func TestForgetCustomSourcesSkipsInUseDir(t *testing.T) {
+	h := restorejobNewHarness(t)
+	task := restorejobPrepareIncrementalSource(t, h)
+
+	m := h.manager(Options{})
+	info, err := m.ScanCustomSource(context.Background(), h.backupDir)
+	if err != nil {
+		t.Fatalf("扫描自定义目录失败: %v", err)
+	}
+	source, _ := m.GetCustomSource(info.ID)
+	restorejobMarkCacheInUse(t, m, "in-use", source.IndexDir, StatusQueued)
+
+	m.ForgetCustomSources(h.backupDir)
+	if _, ok := m.GetCustomSource(info.ID); !ok {
+		t.Fatal("作业使用中应保留恢复源注册表条目")
+	}
+	if _, err := os.Stat(filepath.Join(source.IndexDir, task.ID+".db")); err != nil {
+		t.Fatalf("作业使用中的缓存不应被删除: %v", err)
+	}
+
+	restorejobMarkCacheInUse(t, m, "in-use", source.IndexDir, StatusDone)
+	m.ForgetCustomSources(h.backupDir)
+	if _, ok := m.GetCustomSource(info.ID); ok {
+		t.Fatal("没有活动作业后应删除恢复源条目")
+	}
+	if _, err := os.Stat(source.IndexDir); !os.IsNotExist(err) {
+		t.Fatalf("没有活动作业后应删除缓存目录，err=%v", err)
 	}
 }
 

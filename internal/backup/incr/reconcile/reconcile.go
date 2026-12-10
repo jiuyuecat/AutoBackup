@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -97,24 +96,22 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	}
 
 	r := &runner{
-		taskID:   opts.Task.ID,
-		target:   opts.Task.TargetPath,
-		db:       opts.DB,
-		log:      opts.Log,
-		patterns: volumePatterns(opts.Task.ID),
-		report:   &report,
+		taskID: opts.Task.ID,
+		target: opts.Task.TargetPath,
+		db:     opts.DB,
+		log:    opts.Log,
+		report: &report,
 	}
 	err := r.run(ctx)
 	return report, err
 }
 
 type runner struct {
-	taskID   string
-	target   string
-	db       *index.DB
-	log      *logfile.Logger
-	patterns []*regexp.Regexp
-	report   *Report
+	taskID string
+	target string
+	db     *index.DB
+	log    *logfile.Logger
+	report *Report
 }
 
 // diskVolume 是目标目录中一个正式卷文件的磁盘信息。
@@ -264,27 +261,6 @@ func (r *runner) cleanTemporaryFiles(ctx context.Context, targetUsable bool) err
 	return nil
 }
 
-// volumePatterns 返回本任务三类正式卷的严格匹配正则。task id 经
-// regexp.QuoteMeta 转义，避免任务名中的正则元字符影响匹配或误伤其他任务。
-func volumePatterns(taskID string) []*regexp.Regexp {
-	quoted := regexp.QuoteMeta(taskID)
-	return []*regexp.Regexp{
-		regexp.MustCompile(`^` + quoted + `_b[0-9a-f]{32}\.dblock\.zip$`),
-		regexp.MustCompile(`^` + quoted + `_i[0-9a-f]{32}\.dindex\.zip$`),
-		regexp.MustCompile(`^` + quoted + `_\d{8}_\d{6}\.dlist\.zip$`),
-	}
-}
-
-// isVolumeName 判断文件名是否是本任务的正式卷。
-func (r *runner) isVolumeName(name string) bool {
-	for _, pattern := range r.patterns {
-		if pattern.MatchString(name) {
-			return true
-		}
-	}
-	return false
-}
-
 // scanVolumeFiles 扫描目标目录布局，返回本任务正式卷的文件名与大小。
 //
 // 卷位于三个位置：根目录的 dlist、dblock/ 下的 dblock、dindex/ 下的 dindex；
@@ -301,7 +277,7 @@ func (r *runner) scanVolumeFiles(ctx context.Context) (map[string]diskVolume, er
 			return nil, err
 		}
 		// 只保留本任务的严格卷名；ScanLayout 已保证是普通文件。
-		if !r.isVolumeName(file.Name) {
+		if !volume.MatchTaskName(r.taskID, file.Name) {
 			continue
 		}
 		volumes[file.Name] = diskVolume{size: file.Size}
@@ -363,8 +339,8 @@ func (r *runner) cleanPendingVolumes(ctx context.Context, volumes []index.Remote
 			// 保留清单，下次启动继续处理。
 			return err
 		}
-		// 只信任本任务的正式卷名，且必须是目标目录下的普通文件名。
-		if !r.isVolumeName(name) || filepath.Base(name) != name {
+		// 只信任本任务的正式卷名；MatchTaskName 同时保证 name 是纯文件名。
+		if !volume.MatchTaskName(r.taskID, name) {
 			continue
 		}
 		if _, ok := known[name]; ok {
@@ -476,12 +452,12 @@ func (r *runner) compareVolumes(ctx context.Context, volumes []index.RemoteVolum
 	var totalSize int64
 	for _, name := range extra {
 		totalSize += disk[name].size
-		switch {
-		case strings.HasSuffix(name, ".dblock.zip"):
+		switch typ, _ := volume.Classify(name); typ {
+		case volume.TypeBlock:
 			dblock++
-		case strings.HasSuffix(name, ".dindex.zip"):
+		case volume.TypeIndex:
 			dindex++
-		case strings.HasSuffix(name, ".dlist.zip"):
+		case volume.TypeList:
 			dlist++
 		}
 	}
@@ -597,7 +573,7 @@ func (r *runner) removeTemporaryVolume(ctx context.Context, v index.RemoteVolume
 // removeTemporaryVolumeFile 按卷名删除布局中的卷文件。文件不存在不算错误；
 // 删除失败记 warning。卷名不是安全的本地文件名时跳过，避免路径穿越。
 func (r *runner) removeTemporaryVolumeFile(name string) {
-	if !isLocalFileName(name) {
+	if !volume.ValidName(name) {
 		r.warn("temporary 卷 %q 的卷名不是安全的文件名，跳过磁盘文件删除", name)
 		return
 	}
@@ -614,17 +590,6 @@ func (r *runner) removeTemporaryVolumeFile(name string) {
 		return
 	}
 	r.logInfo("启动对账: 删除 temporary 卷文件 %s", path)
-}
-
-// isLocalFileName 判断 name 是否是可直接拼到目标目录下的普通文件名。
-func isLocalFileName(name string) bool {
-	if name == "" || name == "." || name == ".." {
-		return false
-	}
-	if !filepath.IsLocal(name) {
-		return false
-	}
-	return filepath.Base(name) == name
 }
 
 // cleanupOrphanBlocks 把逻辑孤儿块移入 deletedblock 后删除 block 行。

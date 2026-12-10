@@ -8,7 +8,7 @@
 - 发布：tag `phase-0` ~ `phase-6`；最终门禁、21 个包 Linux/WSL 测试、双端构建与浏览器验收通过；发布版本 `V1.22`
 - 已验收：Windows 服务真实安装/启动/停止/卸载（UAC 提权，临时服务已卸载）；systemd 用户级 transient 启停与 SIGTERM 优雅退出
 - 待复验：正式 Linux 发行版的 systemd 部署
-- 最近更新：2026-12-10（备份目录改为 dblock/dindex 子目录；隔离目录改名为 orphan-时间戳；未记录 dlist 支持尝试重建/隔离/删除三选项）
+- 最近更新：2026-12-10（完成一轮代码审计：删除/恢复安全加固、恢复修复正确性、卷名校验统一、前端死代码清理，以及 verify/compact/restore/rebuild 性能优化）
 
 ## 阶段总览
 
@@ -157,6 +157,7 @@
 | 2026-12-10 | 未记录卷处理与索引重建 | 启动日志逐条告警“索引库未记录的卷文件”，用户询问如何处理；确认需要能安全清理、也能从卷重建索引 | 新增 `internal/backup/incr/orphan`：只读分析未记录卷、区分 dlist 可恢复版本、dblock/dindex 按引用保守处理，支持隔离到 `.orphan-时间戳` 或彻底删除；存在未记录 dlist 时拒绝清理；新增 `POST /api/tasks/{id}/rebuild`，从 dlist/dindex/dblock 重建索引库，旧库改名 `.bak-时间戳`，失败/取消不动旧库；校验修复弹窗新增“未记录的卷”区块与重建/隔离/删除入口；写卷时维护 `.tmp/{taskid}.pending.json`，启动对账精确删除中断运行残留；孤儿卷告警改为每任务一条汇总；删除任务支持可选删除索引库/备份文件（`delete_index`/`delete_backup`）；Go 全量测试、双端编译、前端构建与真实实例浏览器验收通过 |
 | 2026-12-10 | 删除任务数据与自定义恢复目录 | 用户要求删除任务时可选删除整个备份文件夹，并支持直接从未注册的备份目录恢复 | 删除任务新增 `delete_data=1`：勾选时整体删除备份文件夹与索引库，不勾选时全保留；删除前校验目标目录不能是根目录、不能与数据目录/源目录重叠、不能被其他任务共用。恢复页第 1 步新增“自定义恢复目录”：扫描目录推断任务前缀与全量/增量类型，增量目录用 rebuild 引擎在 `restore-cache` 重建临时索引，之后以 `custom:<id>` 复用版本/文件/导出/恢复接口；作业同样阻止备份并发、暂停调度器并使用推断任务 ID 的任务锁；恢复目标不能等于备份目录 |
 | 2026-12-10 | 备份目录分层与未记录卷三选项 | 用户要求 dblock/dindex 分目录存放避免根目录杂乱；未记录 dlist 不应只能重建，还要能隔离或删除；隔离目录不要隐藏 | 增量布局改为 `{target}/dblock/`、`{target}/dindex/`、dlist 在根目录，不做旧布局兼容；新增 `volume.Path/ScanLayout/EnsureLayout` 统一路径，写入、恢复、校验、修复、重建、保留、compact、对账、未记录卷分析、pending 清理全部适配；隔离目录改为 `orphan-时间戳`；未记录卷区块改为“尝试重建 / 仅移动到隔离目录 / 删除多余的”，有 dlist 时清理需 `allow_dlist=true`，无 dlist 时隐藏重建；真实备份→恢复逐字节比对、索引丢失后重建、pending 子目录清理、自定义恢复扫描与三个选项浏览器验收通过 |
+| 2026-12-10 | 代码审计与性能修复 | 用户要求并行审计“屎山代码”与可优化点 | 安全：删除任务数据检查其他任务的 target/source 双向重叠、解析符号链接/junction、持任务锁并拒绝活动恢复/修复作业；删除版本同样持锁并检查活动作业；恢复目标与备份目录禁止双向包含；普通任务恢复忽略请求体 source_id。正确性：非空文件空 blockset 不再假成功、repair 取消不再记假坏卷、repair 块键改为 (hash,size)、verify 块读取加上限、自定义恢复缓存按签名代次化且不删使用中目录。去重：新增 `volume.MatchTaskName/ParseDListSequence/ValidName`，修复 reconcile 漏识别 `_2` dlist。性能：verify/compact 复用 BlockReader、state.Bus 新增 UpdateActive/RemoveActive、恢复/导出缓存块查询、重建缓存 full_hash。前端删除 TaskTable/ProgressCard 与死 CSS、统一格式化、全量列表去掉无效勾选、补 mock repair/delete_data/exclude_dir。全量测试、关键包 `-race`、双端编译与前端构建通过 |
 
 ## 下一步
 
