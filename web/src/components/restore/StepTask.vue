@@ -40,14 +40,35 @@ function onChange(event: Event): void {
       </select>
     </div>
 
-    <div v-if="selected" class="panel-note">
-      <strong>{{ selected.name }}</strong>
-      <span class="type-pill" :class="`type-${selected.type}`">{{ typeLabel(selected.type) }}</span>
-      <span class="status-pill" :class="`tone-${selectedStatus.tone}`">
-        <span class="status-dot"></span>{{ selectedStatus.label }}
-      </span>
-      <p>源目录：{{ selected.source_path || '—' }}</p>
-      <p>备份目标：{{ selected.target_path || '—' }}</p>
-    </div>
+    <Transition name="task-summary" mode="out-in">
+      <div v-if="selected" :key="selected.id" class="panel-note">
+        <strong>{{ selected.name }}</strong>
+        <span class="type-pill" :class="`type-${selected.type}`">{{ typeLabel(selected.type) }}</span>
+        <span class="status-pill" :class="`tone-${selectedStatus.tone}`">
+          <span class="status-dot"></span>{{ selectedStatus.label }}
+        </span>
+        <p>源目录：{{ selected.source_path || '—' }}</p>
+        <p>备份目标：{{ selected.target_path || '—' }}</p>
+      </div>
+    </Transition>
   </div>
 </template>
+
+<style scoped>
+.task-summary-enter-active,
+.task-summary-leave-active {
+  transition:
+    opacity 0.18s ease,
+    transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.task-summary-enter-from {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+.task-summary-leave-to {
+  opacity: 0;
+  transform: translateY(4px);
+}
+</style>

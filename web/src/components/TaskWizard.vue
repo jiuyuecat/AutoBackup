@@ -90,7 +90,7 @@ function validateCurrentStep(): boolean {
   const current = errorsForStep(result.errors, step.value)
   errors.value = current
   if (Object.keys(current).length > 0) {
-    errorText.value = '请先修正当前步骤中的错误。'
+    errorText.value = ''
     void nextTick(() => focusFirst(current))
     return false
   }
@@ -183,7 +183,7 @@ async function save(): Promise<void> {
   errors.value = result.errors
   if (Object.keys(result.errors).length > 0) {
     step.value = result.firstStep
-    errorText.value = '请先修正表单中的错误。'
+    errorText.value = ''
     await nextTick()
     focusFirst(result.errors)
     return

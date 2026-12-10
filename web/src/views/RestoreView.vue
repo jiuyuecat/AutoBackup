@@ -193,7 +193,7 @@ async function confirmDelete(): Promise<void> {
 
 function validateStep(index: number): string {
   if (index === 0) {
-    return taskId.value === '' ? '请选择要恢复的任务。' : ''
+    return ''
   }
   if (index === 1) {
     if (selectedVersion.value !== null) return ''
@@ -225,6 +225,7 @@ function validateAll(): boolean {
 
 function next(): void {
   if (navigationLocked.value) return
+  if (step.value === 0 && taskId.value === '') return
   const message = validateStep(step.value)
   if (message !== '') {
     stepError.value = message
@@ -247,6 +248,7 @@ function prev(): void {
 function goStep(index: number): void {
   if (navigationLocked.value) return
   if (index < 0 || index >= steps.length || index === step.value) return
+  if (index > 0 && taskId.value === '') return
   stepError.value = ''
   if (index < step.value) {
     step.value = index
@@ -511,7 +513,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="btn btn-primary"
-            :disabled="navigationLocked || tasksLoading"
+            :disabled="navigationLocked || tasksLoading || (step === 0 && taskId === '')"
             @click="next"
           >
             下一步
