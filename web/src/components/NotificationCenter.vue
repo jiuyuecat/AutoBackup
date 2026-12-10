@@ -85,10 +85,6 @@ onMounted(() => {
         <li v-for="(warning, index) in warnings" :key="`${index}-${warning}`">{{ warning }}</li>
         <li v-if="warnings.length === 0" class="notification-empty">没有更多的通知</li>
       </ul>
-
-      <footer v-if="warnings.length > 0" class="notification-foot">
-        <button type="button" class="notification-dismiss" @click="close">全部关闭</button>
-      </footer>
       </section>
     </Transition>
 
@@ -298,29 +294,6 @@ onMounted(() => {
   background: transparent;
   color: var(--muted);
   text-align: center;
-}
-
-.notification-foot {
-  display: flex;
-  justify-content: flex-end;
-  padding: 8px 12px;
-  border-top: 1px solid var(--border-soft);
-}
-
-.notification-dismiss {
-  padding: 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.notification-dismiss:hover {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent-2);
 }
 
 :global(html[data-theme='light']) .notification-button {

@@ -23,6 +23,7 @@ const emit = defineEmits<{
 
 const roots = ref<string[]>([])
 const currentPath = ref('')
+const pathInput = ref('')
 const parentPath = ref('')
 const entries = ref<FsEntry[]>([])
 const selectedPath = ref('')
@@ -37,17 +38,23 @@ const canGoUp = computed(() => !loading.value && parentPath.value !== '')
 function applyListing(listing: FsListing): void {
   roots.value = listing.roots
   currentPath.value = listing.path
+  pathInput.value = listing.path
   parentPath.value = listing.parent
   entries.value = listing.entries
   selectedPath.value = ''
 }
 
+function cleanPath(value: string): string {
+  return value.trim().replace(/^"(.*)"$/, '$1').trim()
+}
+
 async function navigate(path: string): Promise<void> {
+  const target = cleanPath(path)
   const seq = ++requestSeq
   loading.value = true
   error.value = ''
   try {
-    const listing = await listFs(path)
+    const listing = await listFs(target)
     if (seq !== requestSeq) return
     applyListing(listing)
   } catch (err) {
@@ -59,7 +66,7 @@ async function navigate(path: string): Promise<void> {
 }
 
 async function openPicker(): Promise<void> {
-  const start = props.initialPath.trim()
+  const start = cleanPath(props.initialPath)
   if (start === '') {
     await navigate('')
     return
@@ -96,10 +103,36 @@ function enterEntry(entry: FsEntry): void {
   void navigate(entry.path)
 }
 
-function selectCurrent(): void {
-  if (loading.value || currentPath.value === '') return
-  emit('select', currentPath.value)
-  emit('close')
+function commitPath(): void {
+  if (loading.value) return
+  const target = cleanPath(pathInput.value)
+  if (target === '') return
+  void navigate(target)
+}
+
+async function selectCurrent(): Promise<void> {
+  if (loading.value) return
+  const target = cleanPath(pathInput.value)
+  if (target === '') return
+  if (target === currentPath.value) {
+    emit('select', target)
+    emit('close')
+    return
+  }
+  const seq = ++requestSeq
+  loading.value = true
+  error.value = ''
+  try {
+    const listing = await listFs(target)
+    if (seq !== requestSeq) return
+    applyListing(listing)
+    emit('select', listing.path)
+    emit('close')
+  } catch (err) {
+    if (seq === requestSeq) error.value = messageOf(err)
+  } finally {
+    if (seq === requestSeq) loading.value = false
+  }
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -152,12 +185,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             上级目录
           </button>
           <input
+            v-model="pathInput"
             class="text-input fs-path"
             type="text"
-            readonly
-            :value="currentPath"
-            placeholder="请选择磁盘或根目录"
-            aria-label="当前目录"
+            placeholder="输入目录路径，例如 D:\data"
+            aria-label="目录路径"
+            spellcheck="false"
+            @keydown.enter.prevent="commitPath"
           />
         </div>
 
@@ -186,16 +220,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
         <div v-if="error" class="inline-banner" role="alert">{{ error }}</div>
 
-        <div class="fs-hint hint">
-          单击选中目录，双击进入；也可以选择当前目录后回填。
-        </div>
-
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" @click="emit('close')">取消</button>
           <button
             type="button"
             class="btn btn-primary"
-            :disabled="loading || currentPath === ''"
+            :disabled="loading || pathInput.trim() === ''"
             @click="selectCurrent"
           >
             选择当前目录

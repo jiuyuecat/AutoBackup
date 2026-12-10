@@ -28,7 +28,6 @@ const starting = ref(false)
 const canceling = ref(false)
 const lost = ref(false)
 const error = ref('')
-const showAffectedFiles = ref(false)
 const expandedDirs = ref<Set<string>>(new Set())
 
 let pollTimer: number | undefined
@@ -166,11 +165,6 @@ const visibleAffectedNodes = computed<VisibleAffectedNode[]>(() => {
   return out
 })
 
-function toggleAffectedFiles(): void {
-  showAffectedFiles.value = !showAffectedFiles.value
-  if (!showAffectedFiles.value) expandedDirs.value = new Set()
-}
-
 function toggleDir(path: string): void {
   const next = new Set(expandedDirs.value)
   if (next.has(path)) next.delete(path)
@@ -242,7 +236,6 @@ function resetState(): void {
   canceling.value = false
   lost.value = false
   error.value = ''
-  showAffectedFiles.value = false
   expandedDirs.value = new Set()
 }
 
@@ -605,19 +598,10 @@ onBeforeUnmount(() => {
                 </section>
 
                 <section v-if="report.affected_files.length > 0" class="repair-section">
-                  <div class="repair-section-head repair-section-head-files">
-                    <h4 class="repair-section-title">
-                      受影响文件（{{ formatCount(summary.affectedFiles) }}）
-                    </h4>
-                    <button
-                      type="button"
-                      class="link-btn repair-files-toggle"
-                      @click="toggleAffectedFiles"
-                    >
-                      {{ showAffectedFiles ? '收起' : '展开' }}
-                    </button>
-                  </div>
-                  <ul v-if="showAffectedFiles" class="repair-file-tree">
+                  <h4 class="repair-section-title">
+                    受影响文件（{{ formatCount(summary.affectedFiles) }}）
+                  </h4>
+                  <ul class="repair-file-tree">
                     <li
                       v-for="item in visibleAffectedNodes"
                       :key="item.node.key"
@@ -653,12 +637,9 @@ onBeforeUnmount(() => {
                       </div>
                     </li>
                   </ul>
-                  <p v-if="showAffectedFiles && affectedFilesTruncated" class="hint">
+                  <p v-if="affectedFilesTruncated" class="hint">
                     仅显示前 {{ MAX_AFFECTED_FILES }} 条，共
                     {{ formatCount(summary.affectedFiles) }} 条。
-                  </p>
-                  <p v-else-if="!showAffectedFiles" class="hint">
-                    点击展开查看具体文件路径。
                   </p>
                 </section>
 
@@ -1038,15 +1019,6 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-}
-
-.repair-section-head-files {
-  justify-content: flex-start;
-}
-
-.repair-files-toggle {
-  align-self: center;
-  margin-left: 2px;
 }
 
 .repair-section-title {

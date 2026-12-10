@@ -128,7 +128,9 @@ async function reloadHistory(): Promise<void> {
     if (current !== generation) return
     // 历史日志是异步加载的；渲染完成后主动贴到底部，避免首次打开停在最旧一条。
     await nextTick()
-    if (panelRef.value?.isPaused() !== true) {
+    if (panelRef.value?.isPaused() === true) {
+      panelRef.value?.restoreScrollPosition()
+    } else {
       panelRef.value?.scrollToBottom()
     }
   } catch {

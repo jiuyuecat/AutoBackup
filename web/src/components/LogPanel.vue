@@ -21,6 +21,7 @@ const props = withDefaults(
 )
 
 const PAUSE_STORAGE_KEY = 'autobackup.logs.paused'
+const SCROLL_STORAGE_KEY = 'autobackup.logs.scrollTop'
 
 function readPaused(): boolean {
   try {
@@ -36,6 +37,23 @@ function writePaused(value: boolean): void {
     else sessionStorage.removeItem(PAUSE_STORAGE_KEY)
   } catch {
     // 隐私模式或存储不可用时只保留内存状态。
+  }
+}
+
+function readScrollTop(): number {
+  try {
+    const value = Number(sessionStorage.getItem(SCROLL_STORAGE_KEY))
+    return Number.isFinite(value) && value >= 0 ? value : 0
+  } catch {
+    return 0
+  }
+}
+
+function writeScrollTop(value: number): void {
+  try {
+    sessionStorage.setItem(SCROLL_STORAGE_KEY, String(Math.max(0, Math.round(value))))
+  } catch {
+    // 存储不可用时忽略。
   }
 }
 
@@ -70,9 +88,33 @@ function scrollToBottom(): void {
   el.scrollTop = el.scrollHeight
 }
 
+function saveCurrentScroll(): void {
+  if (!paused.value) return
+  const el = bodyRef.value
+  if (el !== null) writeScrollTop(el.scrollTop)
+}
+
+function restoreScrollPosition(): void {
+  if (!paused.value) return
+  const saved = readScrollTop()
+  void nextTick(() => {
+    requestAnimationFrame(() => {
+      const el = bodyRef.value
+      if (el === null) return
+      el.scrollTop = saved
+    })
+  })
+}
+
+function onBodyScroll(): void {
+  saveCurrentScroll()
+}
+
 function togglePause(): void {
   paused.value = !paused.value
-  if (!paused.value) {
+  if (paused.value) {
+    void nextTick(saveCurrentScroll)
+  } else {
     void nextTick(scrollToBottom)
   }
 }
@@ -84,7 +126,10 @@ watch(tailKey, () => {
 })
 
 onMounted(() => {
-  if (paused.value) return
+  if (paused.value) {
+    restoreScrollPosition()
+    return
+  }
   // 首次进入时日志可能来自 SSE 快照，等布局完成后再贴到底部。
   void nextTick(() => {
     scrollToBottom()
@@ -117,7 +162,14 @@ function isPaused(): boolean {
   return paused.value
 }
 
-defineExpose({ captureScroll, restoreScroll, togglePause, isPaused, scrollToBottom })
+defineExpose({
+  captureScroll,
+  restoreScroll,
+  togglePause,
+  isPaused,
+  scrollToBottom,
+  restoreScrollPosition,
+})
 </script>
 
 <template>
@@ -144,6 +196,7 @@ defineExpose({ captureScroll, restoreScroll, togglePause, isPaused, scrollToBott
       :class="{ 'log-body-tall': tall, 'log-body-fill': fill }"
       role="log"
       aria-live="off"
+      @scroll="onBodyScroll"
     >
       <div
         v-for="(entry, index) in visibleEntries"
