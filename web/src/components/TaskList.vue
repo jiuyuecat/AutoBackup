@@ -184,6 +184,18 @@ function percentOf(id: string): number {
               <span>查看日志</span>
             </button>
             <button
+              v-if="row.type === 'incremental'"
+              type="button"
+              class="task-action"
+              :disabled="busy"
+              :aria-label="`校验与修复任务 ${row.name} 的备份卷`"
+              title="校验备份卷并修复可恢复的坏卷"
+              @click="emit('repair', row.id)"
+            >
+              <AppIcon name="shield" :size="13" />
+              <span>校验修复</span>
+            </button>
+            <button
               type="button"
               class="task-action task-action-danger"
               :disabled="busy"
@@ -292,20 +304,6 @@ function percentOf(id: string): number {
         <div v-else-if="isActiveStatus(row.status)" class="task-progress task-progress-waiting">
           <AppIcon name="loader" :size="13" />
           任务已排队，等待调度器开始…
-        </div>
-
-        <div v-if="row.type === 'incremental'" class="task-repair-row">
-          <button
-            type="button"
-            class="task-repair-btn"
-            :disabled="busy"
-            :aria-label="`校验与修复任务 ${row.name} 的备份卷`"
-            title="校验备份卷并可修复损坏的元数据"
-            @click="emit('repair', row.id)"
-          >
-            <AppIcon name="shield" :size="13" />
-            <span>校验与修复</span>
-          </button>
         </div>
           </div>
         </div>
@@ -703,44 +701,6 @@ function percentOf(id: string): number {
   gap: 6px;
   color: var(--warn);
   font-size: 11.5px;
-}
-
-.task-repair-row {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: -2px;
-}
-
-.task-repair-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 9px;
-  border: 1px solid var(--border-soft);
-  border-radius: 5px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 11.5px;
-  cursor: pointer;
-  transition:
-    border-color 0.15s ease,
-    background 0.15s ease,
-    color 0.15s ease;
-}
-
-.task-repair-btn:hover:not(:disabled) {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent-2);
-}
-
-.task-repair-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.task-repair-btn :deep(.app-icon) {
-  opacity: 0.85;
 }
 
 .tasklist-empty {
