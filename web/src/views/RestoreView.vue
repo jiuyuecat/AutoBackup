@@ -25,7 +25,8 @@ import StepConfirm from '../components/restore/StepConfirm.vue'
 import StepTarget from '../components/restore/StepTarget.vue'
 import StepTask from '../components/restore/StepTask.vue'
 import StepVersionContent from '../components/restore/StepVersionContent.vue'
-import { messageOf } from '../stores/app'
+import { messageOf, setBanner, useAppStore } from '../stores/app'
+import { isActiveStatus } from '../utils/format'
 import {
   isAbsoluteRestorePath,
   isTerminalJobStatus,
@@ -41,6 +42,7 @@ const steps = [
 ]
 
 const route = useRoute()
+const store = useAppStore()
 
 function queryTaskId(): string {
   return typeof route.query.task === 'string' ? route.query.task : ''
@@ -65,6 +67,8 @@ const targetDir = ref('')
 const conflict = ref<RestoreConflict>('overwrite')
 const scope = ref<'all' | 'selected'>('all')
 const selectedPaths = ref<string[]>([])
+const exportZip = ref(false)
+const browserDownload = ref(false)
 
 const submitting = ref(false)
 const jobId = ref('')
@@ -95,6 +99,17 @@ const navigationLocked = computed(
   () => jobId.value !== '' || submitting.value || deleting.value,
 )
 const pendingJob = computed(() => jobId.value !== '' && job.value === null)
+const backupBusy = computed(
+  () =>
+    store.snapshot.active.length > 0 ||
+    store.snapshot.tasks.some((task) => isActiveStatus(task.status)),
+)
+const startButtonLabel = computed(() => {
+  if (submitting.value) return '提交中…'
+  if (browserDownload.value) return '下载 zip'
+  if (exportZip.value) return '导出 zip'
+  return '开始恢复'
+})
 const deletingVersionId = computed(() =>
   deleting.value && deleteTarget.value !== null ? deleteTarget.value.id : null,
 )
@@ -310,6 +325,7 @@ function buildPayload(): RestoreRequest | null {
   const payload: RestoreRequest = {
     target_dir: targetDir.value.trim(),
     conflict: conflict.value,
+    export_zip: exportZip.value,
   }
   if (version.kind === 'full') {
     payload.version = version.name
@@ -362,7 +378,23 @@ async function pollJob(): Promise<void> {
 
 async function startJob(): Promise<void> {
   if (submitting.value || jobId.value !== '') return
+  if (backupBusy.value) {
+    stepError.value = '有备份正在运行或排队，暂不能开始恢复。'
+    return
+  }
   if (!validateAll()) return
+  if (browserDownload.value) {
+    if (exportHref.value === '') {
+      stepError.value = '当前版本无法生成下载地址。'
+      return
+    }
+    const link = document.createElement('a')
+    link.href = exportHref.value
+    link.rel = 'noopener'
+    link.click()
+    setBanner('success', '已开始下载版本 zip')
+    return
+  }
   const payload = buildPayload()
   if (payload === null) {
     step.value = 1
@@ -426,6 +458,8 @@ function resetWizard(): void {
   conflict.value = 'overwrite'
   scope.value = 'all'
   selectedPaths.value = []
+  exportZip.value = false
+  browserDownload.value = false
   step.value = 0
   scrollTop()
 }
@@ -479,9 +513,7 @@ onBeforeUnmount(() => {
         v-else-if="step === 2"
         v-model="targetDir"
         v-model:conflict="conflict"
-        :backup-target="selectedTask?.target_path ?? ''"
         :source-path="selectedTask?.source_path ?? ''"
-        :export-href="exportHref"
         :error="stepError"
       />
       <StepConfirm
@@ -495,6 +527,9 @@ onBeforeUnmount(() => {
         :job="job"
         :job-error="jobError"
         :pending="pendingJob"
+        v-model:export-zip="exportZip"
+        v-model:browser-download="browserDownload"
+        :backup-busy="backupBusy"
       />
 
       <div class="wizard-actions">
@@ -524,10 +559,11 @@ onBeforeUnmount(() => {
             v-if="jobId === ''"
             type="button"
             class="btn btn-primary"
-            :disabled="submitting"
+            :disabled="submitting || backupBusy"
+            :title="backupBusy ? '有备份正在运行或排队，暂不能开始恢复' : ''"
             @click="startJob"
           >
-            {{ submitting ? '提交中…' : '开始恢复' }}
+            {{ startButtonLabel }}
           </button>
           <button
             v-else-if="jobActive"

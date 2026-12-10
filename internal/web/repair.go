@@ -83,6 +83,8 @@ func writeRepairSubmitError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 	case errors.Is(err, repairjob.ErrDuplicateJob):
 		writeError(w, r, http.StatusConflict, err.Error())
+	case errors.Is(err, repairjob.ErrTaskBusy):
+		writeError(w, r, http.StatusConflict, err.Error())
 	case errors.Is(err, repairjob.ErrManagerStopped):
 		writeError(w, r, http.StatusServiceUnavailable, err.Error())
 	default:

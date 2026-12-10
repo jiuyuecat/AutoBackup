@@ -242,7 +242,6 @@ async function confirmDelete(): Promise<void> {
     <RepairDialog
       :open="repairTask !== null"
       :task-id="repairTask?.id ?? ''"
-      :task-name="repairTask?.name ?? ''"
       @close="repairTask = null"
     />
   </div>
@@ -408,10 +407,16 @@ async function confirmDelete(): Promise<void> {
 
 .backups-empty {
   display: flex;
-  flex: 1 0 auto;
+  flex: 0 0 auto;
   flex-direction: column;
-  min-height: 200px;
+  min-height: 180px;
   padding: 0;
+}
+
+.backups-empty .empty-state {
+  flex: 1;
+  gap: 18px;
+  padding: 24px 20px;
 }
 
 .empty-state {

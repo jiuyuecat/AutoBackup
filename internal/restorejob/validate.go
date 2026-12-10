@@ -65,6 +65,7 @@ func (m *Manager) buildEntry(req SubmitRequest) (*jobEntry, error) {
 			TaskType:  task.Type,
 			TargetDir: targetDir,
 			Conflict:  conflict,
+			ExportZip: req.ExportZip,
 			Status:    StatusQueued,
 			Phase:     string(StatusQueued),
 			Warnings:  []string{},
@@ -87,6 +88,7 @@ func (m *Manager) buildEntry(req SubmitRequest) (*jobEntry, error) {
 			return nil, err
 		}
 		entry.versionID = fileSet.ID
+		entry.versionTimestamp = fileSet.Timestamp
 		entry.job.Version = formatVersionTimestamp(fileSet.Timestamp)
 	}
 	return entry, nil

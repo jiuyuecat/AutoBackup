@@ -69,6 +69,7 @@ const PHASE_MAP: Record<string, string> = {
   packing: '封卷',
   finalizing: '收尾',
   restoring: '恢复',
+  exporting: '导出中',
   waiting: '等待中',
   verify: '校验',
   verifying: '校验中',

@@ -33,6 +33,8 @@ var (
 	ErrUnsupportedTask = errors.New("仅增量任务支持校验修复")
 	// ErrDuplicateJob 表示同一任务已有排队或运行中的作业。
 	ErrDuplicateJob = errors.New("该任务已有校验/修复作业在排队或运行中")
+	// ErrTaskBusy 表示任务正在备份或已在备份队列中。
+	ErrTaskBusy = errors.New("任务正在备份，暂不能校验修复")
 )
 
 // RunFunc 是校验/修复引擎入口，默认使用 repair.Run；测试可注入替身。
@@ -151,6 +153,12 @@ func (m *Manager) Submit(taskID string, mode repair.Mode) (*Job, error) {
 	entry, err := m.buildEntry(taskID, mode)
 	if err != nil {
 		return nil, err
+	}
+	if m.sched != nil {
+		status := m.sched.Status(taskID)
+		if status == "running" || status == "queued" {
+			return nil, fmt.Errorf("%w：任务 %s", ErrTaskBusy, taskID)
+		}
 	}
 
 	m.mu.Lock()

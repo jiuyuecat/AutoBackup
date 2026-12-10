@@ -253,6 +253,8 @@ export interface RestoreRequest {
   paths?: string[]
   target_dir: string
   conflict: RestoreConflict
+  /** 为 true 时把整个版本打包成 zip 写入 target_dir，不展开恢复文件。 */
+  export_zip?: boolean
 }
 
 export type RestoreJobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled'
@@ -270,6 +272,9 @@ export interface RestoreJob {
   current_file: string
   restored: number
   skipped: number
+  export_zip: boolean
+  exported: number
+  output_path: string
   warnings: string[]
   warning_count: number
   error: string

@@ -46,7 +46,13 @@ defineProps<{
 
     <div class="field">
       <span class="field-label field-label-strong">备份类型</span>
-      <div class="radio-cards radio-cards-task-type" role="radiogroup" aria-label="备份类型">
+      <div
+        class="radio-cards radio-cards-task-type"
+        :class="{ 'is-incremental': form.type === 'incremental' }"
+        role="radiogroup"
+        aria-label="备份类型"
+      >
+        <span class="task-type-thumb" aria-hidden="true"></span>
         <label class="radio-card" :class="{ active: form.type === 'full' }">
           <input v-model="form.type" type="radio" value="full" name="task-type" />
           <span class="radio-title">全量备份</span>

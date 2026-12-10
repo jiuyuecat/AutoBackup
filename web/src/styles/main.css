@@ -1440,6 +1440,7 @@ select.text-input {
 }
 
 .radio-cards-task-type {
+  position: relative;
   display: flex;
   gap: 2px;
   padding: 4px;
@@ -1448,7 +1449,28 @@ select.text-input {
   background: #1d1d1d;
 }
 
+.radio-cards-task-type .task-type-thumb {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  z-index: 0;
+  width: calc(50% - 5px);
+  border: 1px solid #2c2c2c;
+  border-radius: 7px;
+  background: var(--content-bg, #0f0f0f);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  transition: left 125ms ease-in-out;
+}
+
+.radio-cards-task-type.is-incremental .task-type-thumb {
+  left: calc(50% + 1px);
+}
+
 .radio-cards-task-type .radio-card {
+  position: relative;
+  z-index: 1;
   flex: 1;
   flex-direction: row;
   align-items: center;
@@ -1471,9 +1493,13 @@ select.text-input {
 }
 
 .radio-cards-task-type .radio-card.active {
-  border-color: #2c2c2c;
-  background: var(--content-bg, #0f0f0f);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+
+.radio-cards-task-type .radio-card.active:hover {
+  background: transparent;
 }
 
 .radio-cards-task-type .radio-title {
@@ -1492,7 +1518,7 @@ select.text-input {
   color: var(--text);
 }
 
-.radio-card:focus-within {
+.radio-card:has(input:focus-visible) {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }

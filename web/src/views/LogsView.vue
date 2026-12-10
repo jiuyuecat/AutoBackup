@@ -125,6 +125,12 @@ async function reloadHistory(): Promise<void> {
     history.value = page.logs
     hasMore.value = page.has_more
     loadedOffset = page.logs.length
+    if (current !== generation) return
+    // 历史日志是异步加载的；渲染完成后主动贴到底部，避免首次打开停在最旧一条。
+    await nextTick()
+    if (panelRef.value?.isPaused() !== true) {
+      panelRef.value?.scrollToBottom()
+    }
   } catch {
     // 顶部连接状态已提示断线，页面不再重复展示错误条。
   } finally {

@@ -44,7 +44,6 @@ const compressionOptions = [
         <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
       </div>
       <div v-if="errors.target_path" class="field-error">{{ errors.target_path }}</div>
-      <div v-else class="hint">备份文件写入此目录，必须是绝对路径；不存在时任务运行时自动创建。</div>
     </div>
 
     <div class="form-grid">
@@ -63,7 +62,6 @@ const compressionOptions = [
         <div v-if="errors.compression_level" class="field-error">
           {{ errors.compression_level }}
         </div>
-        <div v-else class="hint">越高越省空间，但 CPU 与耗时也越高。</div>
       </div>
     </div>
 
@@ -80,7 +78,6 @@ const compressionOptions = [
           :aria-invalid="Boolean(errors.blocksize)"
         />
         <div v-if="errors.blocksize" class="field-error">{{ errors.blocksize }}</div>
-        <div v-else class="hint">默认 1 MiB；只在增量任务中生效。</div>
       </div>
 
       <div class="field" :class="{ invalid: errors.dblock_size }">
@@ -95,7 +92,6 @@ const compressionOptions = [
           :aria-invalid="Boolean(errors.dblock_size)"
         />
         <div v-if="errors.dblock_size" class="field-error">{{ errors.dblock_size }}</div>
-        <div v-else class="hint">默认 50 MiB；写满一个 dblock 后封卷。</div>
       </div>
     </div>
 

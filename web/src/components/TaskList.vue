@@ -101,6 +101,7 @@ function percentOf(id: string): number {
           <span class="task-main">
             <span class="task-title-line">
               <span class="task-title">{{ row.name }}</span>
+              <span class="task-id-chip">{{ row.id }}</span>
               <span class="type-pill" :class="`type-${row.type}`">{{ typeLabel(row.type) }}</span>
               <span class="status-pill" :class="`tone-${statusInfo(row.status).tone}`">
                 <span class="status-dot"></span>{{ statusInfo(row.status).label }}
@@ -122,8 +123,6 @@ function percentOf(id: string): number {
             </span>
           </span>
         </button>
-
-        <span class="task-id-chip">{{ row.id }}</span>
 
         <div class="task-actions">
           <div class="task-actions-group" role="group" :aria-label="`${row.name} 任务操作`">
@@ -187,9 +186,9 @@ function percentOf(id: string): number {
               v-if="row.type === 'incremental'"
               type="button"
               class="task-action"
-              :disabled="busy"
+              :disabled="busy || isActiveStatus(row.status)"
               :aria-label="`校验与修复任务 ${row.name} 的备份卷`"
-              title="校验备份卷并修复可恢复的坏卷"
+              :title="isActiveStatus(row.status) ? '任务正在备份，暂不能校验修复' : '校验备份卷并修复可恢复的坏卷'"
               @click="emit('repair', row.id)"
             >
               <AppIcon name="shield" :size="13" />
@@ -723,7 +722,7 @@ function percentOf(id: string): number {
   }
 
   .task-id-chip {
-    margin-left: 58px;
+    margin-left: 0;
   }
 
   .task-actions {

@@ -19,6 +19,9 @@ import (
 	"autobackup/internal/state"
 )
 
+// ErrBackupRunning 表示当前有备份正在运行或排队，不能开始恢复。
+var ErrBackupRunning = errors.New("有备份正在运行或排队，暂不能开始恢复")
+
 const (
 	// maxJobs 是内存中保留的作业数（含排队/运行中的作业）。
 	maxJobs = 100
@@ -42,12 +45,13 @@ type Options struct {
 
 // jobEntry 是队列中的作业及其执行所需的私有字段；字段由 Manager.mu 保护。
 type jobEntry struct {
-	job       Job
-	task      config.Task
-	versionID int64
-	paths     []string
-	cancel    context.CancelFunc
-	done      chan struct{}
+	job              Job
+	task             config.Task
+	versionID        int64
+	versionTimestamp string
+	paths            []string
+	cancel           context.CancelFunc
+	done             chan struct{}
 }
 
 // Manager 串行执行恢复作业。所有导出方法并发安全。
@@ -146,6 +150,15 @@ func (m *Manager) Submit(req SubmitRequest) (*Job, string, error) {
 	entry, err := m.buildEntry(req)
 	if err != nil {
 		return nil, err.Error(), err
+	}
+	if m.sched != nil {
+		busy, busyErr := m.backupsBusy(context.Background(), entry.job.TaskID)
+		if busyErr != nil {
+			return nil, "检查备份状态失败", busyErr
+		}
+		if busy {
+			return nil, ErrBackupRunning.Error(), fmt.Errorf("%w：任务 %s", ErrBackupRunning, entry.job.TaskID)
+		}
 	}
 
 	m.mu.Lock()
@@ -282,8 +295,16 @@ func (m *Manager) run(ctx context.Context, entry *jobEntry) {
 		return
 	}
 
-	m.setPhase(entry, "restoring")
-	m.logInfo("[恢复] 作业 %s 开始恢复任务 %s（版本 %s）", entry.job.ID, entry.job.TaskID, entry.job.Version)
+	phase := "restoring"
+	if entry.job.ExportZip {
+		phase = "exporting"
+	}
+	m.setPhase(entry, phase)
+	if entry.job.ExportZip {
+		m.logInfo("[导出] 作业 %s 开始导出任务 %s（版本 %s）到 %s", entry.job.ID, entry.job.TaskID, entry.job.Version, entry.job.TargetDir)
+	} else {
+		m.logInfo("[恢复] 作业 %s 开始恢复任务 %s（版本 %s）", entry.job.ID, entry.job.TaskID, entry.job.Version)
+	}
 
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	pollDone := make(chan struct{})
@@ -300,6 +321,9 @@ func (m *Manager) run(ctx context.Context, entry *jobEntry) {
 // execute 调用全量或增量恢复引擎。
 func (m *Manager) execute(ctx context.Context, entry *jobEntry) (restoreResult, error) {
 	task := entry.task
+	if entry.job.ExportZip {
+		return m.exportVersion(ctx, entry)
+	}
 	switch task.Type {
 	case config.TaskTypeFull:
 		report, err := full.Restore(ctx, full.RestoreOptions{
@@ -343,11 +367,13 @@ func (m *Manager) execute(ctx context.Context, entry *jobEntry) (restoreResult, 
 
 // restoreResult 是引擎报告在作业层的统一表示。
 type restoreResult struct {
-	restored int64
-	skipped  int64
-	bytes    int64
-	warnings []string
-	errs     []string
+	restored   int64
+	skipped    int64
+	bytes      int64
+	exported   int64
+	outputPath string
+	warnings   []string
+	errs       []string
 }
 
 // finish 写入最终状态、关闭完成信号，并在没有其他恢复作业时恢复调度器。
@@ -374,8 +400,14 @@ func (m *Manager) finish(ctx context.Context, entry *jobEntry, result restoreRes
 	}
 	job.Restored = result.restored
 	job.Skipped = result.skipped
+	job.Exported = result.exported
+	job.OutputPath = result.outputPath
 	job.BytesDone = result.bytes
-	job.FilesDone = result.restored + result.skipped
+	if job.ExportZip {
+		job.FilesDone = result.exported
+	} else {
+		job.FilesDone = result.restored + result.skipped
+	}
 	if job.FilesTotal < job.FilesDone {
 		job.FilesTotal = job.FilesDone
 	}
@@ -504,10 +536,7 @@ func (m *Manager) backupsBusy(ctx context.Context, taskID string) (bool, error) 
 	}
 	for _, task := range tasks {
 		status := m.sched.Status(task.ID)
-		if status == "running" {
-			return true, nil
-		}
-		if task.ID == taskID && status == "queued" {
+		if status == "running" || status == "queued" {
 			return true, nil
 		}
 	}

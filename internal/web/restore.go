@@ -694,7 +694,11 @@ func (s *Server) taskRestore(w http.ResponseWriter, r *http.Request, id string) 
 		if message == "" {
 			message = err.Error()
 		}
-		writeError(w, r, http.StatusBadRequest, message)
+		status := http.StatusBadRequest
+		if errors.Is(err, restorejob.ErrBackupRunning) {
+			status = http.StatusConflict
+		}
+		writeError(w, r, status, message)
 		return
 	}
 	writeJSON(w, r, http.StatusAccepted, restoreSubmitBody{OK: true, JobID: job.ID})

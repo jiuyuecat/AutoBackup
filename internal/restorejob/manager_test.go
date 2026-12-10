@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -265,9 +266,9 @@ func TestSubmitFullRestore(t *testing.T) {
 	}
 }
 
-// TestRestorePausesSchedulerAndWaitsBackup 验证恢复作业暂停调度器、等待运行中的
-// 备份结束后才执行，并在没有恢复作业时恢复调度。
-func TestRestorePausesSchedulerAndWaitsBackup(t *testing.T) {
+// TestRestoreRejectedWhileBackupRuns 验证有备份运行或排队时拒绝提交恢复；
+// 备份结束后恢复可以正常提交、暂停调度并在完成后恢复。
+func TestRestoreRejectedWhileBackupRuns(t *testing.T) {
 	h := restorejobNewHarness(t)
 	task := h.task(func(task *config.Task) { task.Type = config.TaskTypeFull })
 	restorejobWriteZip(t, filepath.Join(h.backupDir, task.ID+"_20261208_030000.zip"), map[string][]byte{
@@ -293,98 +294,87 @@ func TestRestorePausesSchedulerAndWaitsBackup(t *testing.T) {
 
 	restoreDir := filepath.Join(h.root, "restore")
 	job, _, err := m.Submit(SubmitRequest{TaskID: task.ID, TargetDir: restoreDir})
+	if !errors.Is(err, ErrBackupRunning) {
+		t.Fatalf("备份运行中 Submit 错误 = %v，期望 ErrBackupRunning", err)
+	}
+	if job != nil {
+		t.Fatal("拒绝时不应返回作业")
+	}
+	if sched.Paused() {
+		t.Fatal("拒绝恢复不应暂停调度器")
+	}
+
+	close(release)
+	deadline := time.Now().Add(restorejobTestTimeout)
+	for sched.Status(task.ID) != "idle" {
+		if time.Now().After(deadline) {
+			t.Fatal("等待备份结束超时")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	job, _, err = m.Submit(SubmitRequest{TaskID: task.ID, TargetDir: restoreDir})
 	if err != nil {
-		t.Fatalf("Submit 失败: %v", err)
+		t.Fatalf("备份结束后 Submit 失败: %v", err)
 	}
 	if !sched.Paused() {
 		t.Fatal("提交恢复作业后调度器应处于暂停状态")
 	}
-
-	waitCtx, cancel := context.WithTimeout(context.Background(), restorejobTestTimeout)
-	defer cancel()
-	for {
-		current, ok := m.Get(job.ID)
-		if !ok {
-			t.Fatal("作业不存在")
-		}
-		if current.Status == StatusRunning && current.Phase == "waiting" {
-			break
-		}
-		if terminal(current.Status) {
-			t.Fatalf("备份尚未结束，恢复作业已进入 %s: %s", current.Status, current.Error)
-		}
-		select {
-		case <-waitCtx.Done():
-			t.Fatalf("等待作业进入 waiting 超时: %+v", current)
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-
-	close(release)
 	done := restorejobWaitJob(t, m, job.ID)
 	if done.Status != StatusDone {
 		t.Fatalf("恢复作业状态 = %s，错误 %s", done.Status, done.Error)
 	}
-	deadline := time.Now().Add(restorejobTestTimeout)
-	for sched.Paused() {
-		if time.Now().After(deadline) {
-			t.Fatalf("恢复结束后调度器仍处于暂停状态")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
 	if got := restorejobReadFile(t, filepath.Join(restoreDir, "a.txt")); !bytes.Equal(got, []byte("alpha")) {
 		t.Fatalf("a.txt 内容 = %q", got)
 	}
-}
-
-// TestCancelRunningRestoreWhileWaiting 验证等待备份阶段的运行中作业可取消。
-func TestCancelRunningRestoreWhileWaiting(t *testing.T) {
-	h := restorejobNewHarness(t)
-	task := h.task(func(task *config.Task) { task.Type = config.TaskTypeFull })
-	restorejobWriteZip(t, filepath.Join(h.backupDir, task.ID+"_20261208_030000.zip"), map[string][]byte{
-		"a.txt": []byte("alpha"),
-	})
-
-	runner, release := restorejobGateRunner()
-	sched := restorejobStartScheduler(t, h.store, runner)
-	if !sched.Enqueue(task.ID) {
-		t.Fatal("手动入队备份任务失败")
-	}
-	<-runner.started
-
-	m := h.manager(Options{Sched: sched})
-	restorejobStartManager(t, m)
-
-	job, _, err := m.Submit(SubmitRequest{TaskID: task.ID, TargetDir: filepath.Join(h.root, "restore")})
-	if err != nil {
-		t.Fatalf("Submit 失败: %v", err)
-	}
-	deadline := time.Now().Add(restorejobTestTimeout)
-	for {
-		current, _ := m.Get(job.ID)
-		if current.Status == StatusRunning {
-			break
-		}
+	deadline = time.Now().Add(restorejobTestTimeout)
+	for sched.Paused() {
 		if time.Now().After(deadline) {
-			t.Fatalf("等待作业进入 running 超时: %+v", current)
+			t.Fatal("恢复结束后调度器仍处于暂停状态")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-
-	if !m.Cancel(job.ID) {
-		t.Fatal("取消运行中作业应返回 true")
-	}
-	current, ok := m.Get(job.ID)
-	if !ok {
-		t.Fatal("取消后作业应仍可查询")
-	}
-	if current.Status != StatusCancelled {
-		t.Fatalf("取消后状态 = %s，期望 cancelled", current.Status)
-	}
-	close(release)
 }
 
-// TestCancelQueuedRestore 验证排队中的恢复作业可以直接取消且不会执行。
+func TestExportFullVersionToTarget(t *testing.T) {
+	h := restorejobNewHarness(t)
+	task := h.task(func(task *config.Task) { task.Type = config.TaskTypeFull })
+	version := task.ID + "_20261208_030000.zip"
+	restorejobWriteZip(t, filepath.Join(h.backupDir, version), map[string][]byte{
+		"a.txt": []byte("alpha"),
+	})
+
+	m := h.manager(Options{})
+	restorejobStartManager(t, m)
+	exportDir := filepath.Join(h.root, "export")
+	job, _, err := m.Submit(SubmitRequest{
+		TaskID:    task.ID,
+		TargetDir: exportDir,
+		ExportZip: true,
+	})
+	if err != nil {
+		t.Fatalf("提交导出作业失败: %v", err)
+	}
+	done := restorejobWaitJob(t, m, job.ID)
+	if done.Status != StatusDone {
+		t.Fatalf("导出作业状态 = %s，错误 %s", done.Status, done.Error)
+	}
+	if !done.ExportZip || done.Exported != 1 || done.OutputPath == "" {
+		t.Fatalf("导出结果不完整: %+v", done)
+	}
+	got, err := os.ReadFile(done.OutputPath)
+	if err != nil {
+		t.Fatalf("读取导出文件失败: %v", err)
+	}
+	want, err := os.ReadFile(filepath.Join(h.backupDir, version))
+	if err != nil {
+		t.Fatalf("读取源 zip 失败: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("导出的 zip 与源 zip 不一致")
+	}
+}
+
 func TestCancelQueuedRestore(t *testing.T) {
 	h := restorejobNewHarness(t)
 	task := h.task(func(task *config.Task) { task.Type = config.TaskTypeFull })

@@ -46,6 +46,9 @@ type Job struct {
 	Warnings    []string `json:"warnings"`
 	Restored    int64    `json:"restored"`
 	Skipped     int64    `json:"skipped"`
+	ExportZip   bool     `json:"export_zip"`
+	Exported    int64    `json:"exported"`
+	OutputPath  string   `json:"output_path"`
 	StartedAt   string   `json:"started_at"`
 	FinishedAt  string   `json:"finished_at"`
 	CreatedAt   string   `json:"created_at"`
@@ -59,6 +62,7 @@ type SubmitRequest struct {
 	Paths     []string `json:"paths"`
 	TargetDir string   `json:"target_dir"`
 	Conflict  string   `json:"conflict"`
+	ExportZip bool     `json:"export_zip"`
 }
 
 // terminal 判断状态是否已结束。

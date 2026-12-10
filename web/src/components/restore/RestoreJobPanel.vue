@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { RestoreJob } from '../../api/types'
-import { formatBytes, phaseLabel, progressPercent, statusInfo } from '../../utils/format'
+import { formatBytes, progressPercent, statusInfo } from '../../utils/format'
 
 const props = defineProps<{
   job: RestoreJob | null
@@ -34,12 +34,11 @@ function timeLabel(value: string): string {
   <section class="restore-job-card" aria-labelledby="restore-job-title">
     <div class="card-h">
       <div class="card-title-group">
-        <h2 id="restore-job-title">恢复进度</h2>
-        <span v-if="job" class="status-pill" :class="`tone-${status.tone}`">
-          <span class="status-dot"></span>{{ status.label }}
-        </span>
+        <h2 id="restore-job-title">{{ job?.export_zip ? '导出进度' : '恢复进度' }}</h2>
       </div>
-      <span v-if="job" class="hint">{{ phaseLabel(job.phase) }}</span>
+      <span v-if="job" class="status-pill" :class="`tone-${status.tone}`">
+        <span class="status-dot"></span>阶段：{{ status.label }}
+      </span>
     </div>
 
     <div v-if="error" class="inline-banner" role="alert">{{ error }}</div>
@@ -47,7 +46,7 @@ function timeLabel(value: string): string {
     <div v-if="job === null && pending" class="empty">
       恢复任务已提交，正在获取进度…
     </div>
-    <div v-else-if="job === null" class="empty">尚未开始恢复。</div>
+    <div v-else-if="job === null" class="empty">尚未开始恢复或导出。</div>
 
     <template v-else>
       <div class="active-stats">
@@ -67,18 +66,17 @@ function timeLabel(value: string): string {
         <div class="progress-fill" :style="{ width: `${percent}%` }"></div>
       </div>
 
-      <div class="active-phase restore-phase">
-        阶段：{{ phaseLabel(job.phase) }}
-        <span v-if="job.status === 'queued'" class="hint">（排队中，恢复任务优先于备份）</span>
+      <div v-if="job.export_zip" class="active-file">
+        输出文件：{{ job.output_path || '—' }}
       </div>
-      <div class="active-file">当前文件：{{ job.current_file || '—' }}</div>
+      <div v-else class="active-file">当前文件：{{ job.current_file || '—' }}</div>
 
       <div class="restore-result">
         <div class="result-item">
-          <div class="result-num">{{ job.restored }}</div>
-          <div class="result-label">已恢复文件</div>
+          <div class="result-num">{{ job.export_zip ? job.exported : job.restored }}</div>
+          <div class="result-label">{{ job.export_zip ? '已导出文件' : '已恢复文件' }}</div>
         </div>
-        <div class="result-item">
+        <div v-if="!job.export_zip" class="result-item">
           <div class="result-num">{{ job.skipped }}</div>
           <div class="result-label">已跳过</div>
         </div>
@@ -95,7 +93,7 @@ function timeLabel(value: string): string {
         class="inline-banner restore-error"
         role="alert"
       >
-        恢复失败：{{ job.error }}
+        {{ job.export_zip ? '导出失败' : '恢复失败' }}：{{ job.error }}
       </div>
       <p v-else-if="job.error" class="hint restore-times">{{ job.error }}</p>
 

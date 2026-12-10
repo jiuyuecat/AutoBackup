@@ -9,7 +9,6 @@ import AppIcon from './AppIcon.vue'
 const props = defineProps<{
   open: boolean
   taskId: string
-  taskName: string
 }>()
 
 const emit = defineEmits<{
@@ -30,6 +29,7 @@ const canceling = ref(false)
 const lost = ref(false)
 const error = ref('')
 const showAffectedFiles = ref(false)
+const expandedDirs = ref<Set<string>>(new Set())
 
 let pollTimer: number | undefined
 /** 每次打开/切换任务都递增，用来丢弃已过期的异步响应。 */
@@ -84,6 +84,103 @@ const affectedFilesTruncated = computed(() => {
     details.affected_files_count > MAX_AFFECTED_FILES
   )
 })
+
+interface AffectedTreeNode {
+  key: string
+  name: string
+  path: string
+  isDir: boolean
+  children: AffectedTreeNode[]
+  fileCount: number
+}
+
+interface VisibleAffectedNode {
+  node: AffectedTreeNode
+  depth: number
+}
+
+function buildAffectedTree(paths: string[]): AffectedTreeNode[] {
+  const root: AffectedTreeNode = {
+    key: '',
+    name: '',
+    path: '',
+    isDir: true,
+    children: [],
+    fileCount: 0,
+  }
+  for (const item of paths) {
+    const parts = item.split(/[\\/]+/).filter(Boolean)
+    let current = root
+    let currentPath = ''
+    parts.forEach((part, index) => {
+      currentPath = currentPath === '' ? part : `${currentPath}/${part}`
+      const isDir = index < parts.length - 1
+      let node = current.children.find(
+        (child) => child.name === part && child.isDir === isDir,
+      )
+      if (node === undefined) {
+        node = {
+          key: `${isDir ? 'd' : 'f'}:${currentPath}`,
+          name: part,
+          path: currentPath,
+          isDir,
+          children: [],
+          fileCount: 0,
+        }
+        current.children.push(node)
+      }
+      current = node
+    })
+  }
+
+  const finalize = (node: AffectedTreeNode): number => {
+    node.children.sort((a, b) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+      return a.name.localeCompare(b.name, 'zh-CN')
+    })
+    if (!node.isDir) {
+      node.fileCount = 1
+      return 1
+    }
+    let total = 0
+    for (const child of node.children) total += finalize(child)
+    node.fileCount = total
+    return total
+  }
+  finalize(root)
+  return root.children
+}
+
+const affectedTree = computed(() => buildAffectedTree(affectedFiles.value))
+const visibleAffectedNodes = computed<VisibleAffectedNode[]>(() => {
+  const out: VisibleAffectedNode[] = []
+  const walk = (nodes: AffectedTreeNode[], depth: number): void => {
+    for (const node of nodes) {
+      out.push({ node, depth })
+      if (node.isDir && expandedDirs.value.has(node.path)) {
+        walk(node.children, depth + 1)
+      }
+    }
+  }
+  walk(affectedTree.value, 0)
+  return out
+})
+
+function toggleAffectedFiles(): void {
+  showAffectedFiles.value = !showAffectedFiles.value
+  if (!showAffectedFiles.value) expandedDirs.value = new Set()
+}
+
+function toggleDir(path: string): void {
+  const next = new Set(expandedDirs.value)
+  if (next.has(path)) next.delete(path)
+  else next.add(path)
+  expandedDirs.value = next
+}
+
+function isDirOpen(path: string): boolean {
+  return expandedDirs.value.has(path)
+}
 const badVolumes = computed(() =>
   report.value === null ? [] : report.value.bad_volumes.slice(0, MAX_BAD_VOLUMES),
 )
@@ -120,6 +217,11 @@ function formatCount(value: number): string {
   return n.toLocaleString('zh-CN')
 }
 
+/** 把 RFC3339 的 T/Z 去掉，只保留日期和时间；不改变 UTC 时刻。 */
+function formatAffectedVersion(value: string): string {
+  return value.replace('T', ' ').replace(/Z$/, '')
+}
+
 function isTerminalStatus(value: string): boolean {
   return value === 'done' || value === 'error' || value === 'cancelled'
 }
@@ -141,6 +243,7 @@ function resetState(): void {
   lost.value = false
   error.value = ''
   showAffectedFiles.value = false
+  expandedDirs.value = new Set()
 }
 
 function schedulePoll(delay: number): void {
@@ -289,7 +392,9 @@ onBeforeUnmount(() => {
             </span>
             <div class="repair-head-copy">
               <h3 id="repair-dialog-title" class="modal-title">校验与修复</h3>
-              <p class="repair-task-name">{{ taskName || taskId || '未知任务' }}</p>
+              <p class="repair-task-name">
+                检查任务的目标卷与索引是否一致；修复会在此基础上重建损坏的元数据，并尽量恢复可读块。
+              </p>
             </div>
             <span v-if="job" class="status-pill" :class="`tone-${status.tone}`">
               <span class="status-dot"></span>{{ status.label }}
@@ -299,11 +404,6 @@ onBeforeUnmount(() => {
           <div v-if="error" class="inline-banner" role="alert">{{ error }}</div>
 
           <template v-if="job === null">
-            <p class="repair-intro">
-              校验会检查任务的目标卷与索引是否一致；修复会在此基础上重建损坏的元数据，并尽量恢复可读块。
-              操作期间该任务的备份会暂停。
-            </p>
-
             <div class="repair-options">
               <button
                 type="button"
@@ -316,7 +416,6 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="repair-option-copy">
                   <span class="repair-option-title">仅校验</span>
-                  <span class="repair-option-desc">只检查卷与索引，不修改任何备份数据。</span>
                 </span>
               </button>
 
@@ -333,9 +432,6 @@ onBeforeUnmount(() => {
                   <span class="repair-option-title">
                     校验并修复
                     <span class="repair-recommend">推荐</span>
-                  </span>
-                  <span class="repair-option-desc">
-                    校验后自动修复可恢复的坏卷，并汇总不可恢复的数据。
                   </span>
                 </span>
               </button>
@@ -426,10 +522,6 @@ onBeforeUnmount(() => {
               <p v-else-if="job.status === 'cancelled'" class="repair-message">
                 作业已取消，以下为已完成的检查结果。
               </p>
-              <p v-else-if="job.status === 'error'" class="repair-message repair-message-err">
-                <AppIcon name="x-circle" :size="16" />
-                校验失败，以下为已完成的检查结果。
-              </p>
 
               <div class="repair-summary">
                 <div class="repair-stat">
@@ -471,21 +563,15 @@ onBeforeUnmount(() => {
                 </template>
               </p>
 
-              <div
-                v-if="job.error && job.status !== 'cancelled'"
-                class="inline-banner repair-error"
-                role="alert"
-              >
-                校验失败：{{ job.error }}
-              </div>
-              <p v-else-if="job.error" class="hint repair-error-text">{{ job.error }}</p>
-
               <template v-if="report">
                 <section v-if="report.bad_volumes.length > 0" class="repair-section">
                   <h4 class="repair-section-title">坏卷明细</h4>
                   <ul class="repair-bad-list">
                     <li v-for="(volume, index) in badVolumes" :key="index">
                       <div class="repair-bad-head">
+                        <span v-if="volume.problem" class="repair-bad-problem">
+                          {{ volume.problem }}
+                        </span>
                         <span class="repair-mono">{{ volume.name }}</span>
                         <span v-if="volume.type" class="tag repair-bad-type">
                           {{ volume.type }}
@@ -495,7 +581,6 @@ onBeforeUnmount(() => {
                           {{ formatCount(volume.affected_files) }}
                         </span>
                       </div>
-                      <p v-if="volume.problem" class="repair-bad-problem">{{ volume.problem }}</p>
                     </li>
                   </ul>
                   <p v-if="badVolumesTruncated" class="hint">
@@ -514,27 +599,58 @@ onBeforeUnmount(() => {
                       :key="index"
                       class="repair-chip"
                     >
-                      {{ version }}
+                      {{ formatAffectedVersion(version) }}
                     </span>
                   </div>
                 </section>
 
                 <section v-if="report.affected_files.length > 0" class="repair-section">
-                  <div class="repair-section-head">
+                  <div class="repair-section-head repair-section-head-files">
                     <h4 class="repair-section-title">
                       受影响文件（{{ formatCount(summary.affectedFiles) }}）
                     </h4>
                     <button
                       type="button"
-                      class="link-btn"
-                      @click="showAffectedFiles = !showAffectedFiles"
+                      class="link-btn repair-files-toggle"
+                      @click="toggleAffectedFiles"
                     >
                       {{ showAffectedFiles ? '收起' : '展开' }}
                     </button>
                   </div>
-                  <ul v-if="showAffectedFiles" class="repair-file-list">
-                    <li v-for="(file, index) in affectedFiles" :key="index" class="repair-mono">
-                      {{ file }}
+                  <ul v-if="showAffectedFiles" class="repair-file-tree">
+                    <li
+                      v-for="item in visibleAffectedNodes"
+                      :key="item.node.key"
+                      class="repair-tree-item"
+                    >
+                      <button
+                        v-if="item.node.isDir"
+                        type="button"
+                        class="repair-tree-row repair-tree-dir"
+                        :style="{ paddingLeft: `${6 + item.depth * 16}px` }"
+                        :aria-expanded="isDirOpen(item.node.path)"
+                        :title="item.node.path"
+                        @click="toggleDir(item.node.path)"
+                      >
+                        <AppIcon
+                          name="chevron-down"
+                          :size="12"
+                          class="repair-tree-chevron"
+                          :class="{ open: isDirOpen(item.node.path) }"
+                        />
+                        <AppIcon name="folder" :size="13" class="repair-tree-icon" />
+                        <span class="repair-tree-name">{{ item.node.name }}</span>
+                        <span class="repair-tree-count">{{ item.node.fileCount }}</span>
+                      </button>
+                      <div
+                        v-else
+                        class="repair-tree-row repair-tree-file"
+                        :style="{ paddingLeft: `${24 + item.depth * 16}px` }"
+                        :title="item.node.path"
+                      >
+                        <AppIcon name="file" :size="12" class="repair-tree-icon" />
+                        <span class="repair-tree-name">{{ item.node.name }}</span>
+                      </div>
                     </li>
                   </ul>
                   <p v-if="showAffectedFiles && affectedFilesTruncated" class="hint">
@@ -673,20 +789,11 @@ onBeforeUnmount(() => {
 }
 
 .repair-task-name {
-  margin: 2px 0 0;
-  overflow: hidden;
+  margin: 4px 0 0;
   color: var(--muted);
-  font-family: var(--mono);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.repair-intro {
-  margin: 0;
-  color: var(--muted);
-  font-size: 12.5px;
-  line-height: 1.7;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .repair-options {
@@ -698,7 +805,7 @@ onBeforeUnmount(() => {
 
 .repair-option {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 11px;
   padding: 13px 14px;
   border: 1px solid var(--border);
@@ -754,12 +861,6 @@ onBeforeUnmount(() => {
   gap: 6px;
   font-size: 13px;
   font-weight: 600;
-}
-
-.repair-option-desc {
-  color: var(--muted);
-  font-size: 11.5px;
-  line-height: 1.55;
 }
 
 .repair-recommend {
@@ -939,6 +1040,15 @@ onBeforeUnmount(() => {
   gap: 10px;
 }
 
+.repair-section-head-files {
+  justify-content: flex-start;
+}
+
+.repair-files-toggle {
+  align-self: center;
+  margin-left: 2px;
+}
+
 .repair-section-title {
   margin: 0 0 7px;
   color: var(--text);
@@ -991,10 +1101,10 @@ onBeforeUnmount(() => {
 }
 
 .repair-bad-problem {
-  margin: 4px 0 0;
+  flex-shrink: 0;
   color: var(--err);
   font-size: 11px;
-  word-break: break-word;
+  white-space: nowrap;
 }
 
 .repair-chips {
@@ -1032,6 +1142,83 @@ onBeforeUnmount(() => {
 .repair-file-list-err li {
   border-left-color: var(--err);
   color: var(--err);
+}
+
+.repair-file-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.repair-tree-item {
+  min-width: 0;
+}
+
+.repair-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 0;
+  border-left: 3px solid var(--accent);
+  border-radius: 0 3px 3px 0;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.repair-tree-dir {
+  cursor: pointer;
+}
+
+.repair-tree-dir:hover {
+  background: var(--panel-3, #2b2b2f);
+}
+
+.repair-tree-chevron {
+  flex-shrink: 0;
+  color: var(--muted);
+  transform: rotate(-90deg);
+  transition: transform 0.15s ease;
+}
+
+.repair-tree-chevron.open {
+  transform: rotate(0);
+}
+
+.repair-tree-icon {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.repair-tree-dir .repair-tree-icon {
+  color: var(--accent-2);
+}
+
+.repair-tree-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repair-tree-count {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.repair-tree-file {
+  color: var(--text);
 }
 
 .repair-error-list li {

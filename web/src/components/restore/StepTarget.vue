@@ -7,9 +7,7 @@ import FsPicker from '../FsPicker.vue'
 const props = defineProps<{
   modelValue: string
   conflict: RestoreConflict
-  backupTarget: string
   sourcePath: string
-  exportHref: string
   error: string
 }>()
 
@@ -85,19 +83,6 @@ function onInput(event: Event): void {
       <div v-if="error" class="field-error">{{ error }}</div>
     </div>
 
-    <div v-if="exportHref" class="target-export">
-      <a class="btn btn-ghost" :href="exportHref" target="_blank" rel="noopener">
-        导出此版本为 zip
-      </a>
-    </div>
-
-    <div v-if="backupTarget" class="panel-note">
-      任务备份目标：{{ backupTarget }}
-      <p>
-        这是备份卷所在位置，仅作提示，不会自动填入恢复目标；请不要把恢复目录与备份目录混用。
-      </p>
-    </div>
-
     <div class="field">
       <span class="field-label">冲突处理策略</span>
       <div class="radio-cards radio-cards-3" role="radiogroup" aria-label="冲突处理策略">
@@ -131,14 +116,6 @@ function onInput(event: Event): void {
 </template>
 
 <style scoped>
-.target-export {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  margin: -2px 0 14px;
-}
-
 .path-map {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.1fr);

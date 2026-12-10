@@ -15,7 +15,27 @@ const props = defineProps<{
   job: RestoreJob | null
   jobError: string
   pending: boolean
+  exportZip: boolean
+  browserDownload: boolean
+  backupBusy: boolean
 }>()
+
+const emit = defineEmits<{
+  (event: 'update:exportZip', value: boolean): void
+  (event: 'update:browserDownload', value: boolean): void
+}>()
+
+function toggleExportZip(event: Event): void {
+  const checked = (event.target as HTMLInputElement).checked
+  emit('update:exportZip', checked)
+  if (checked) emit('update:browserDownload', false)
+}
+
+function toggleBrowserDownload(event: Event): void {
+  const checked = (event.target as HTMLInputElement).checked
+  emit('update:browserDownload', checked)
+  if (checked) emit('update:exportZip', false)
+}
 
 const scopeLabel = computed(() => {
   const version = props.version
@@ -73,10 +93,28 @@ const conflictText = computed(() => conflictLabel(props.conflict))
       </div>
     </div>
 
-    <div class="panel-note">
-      恢复任务会进入队列并优先于备份执行；提交后每 0.5 秒刷新阶段与进度。
-      <p>请确认目标目录和冲突策略，开始后可以取消，但已写入的文件不会自动回滚。</p>
+    <div class="restore-export-options">
+      <label class="check-row">
+        <input
+          type="checkbox"
+          :checked="exportZip"
+          @change="toggleExportZip"
+        />
+        <span>导出为 zip 文件</span>
+      </label>
+      <label class="check-row">
+        <input
+          type="checkbox"
+          :checked="browserDownload"
+          @change="toggleBrowserDownload"
+        />
+        <span>用浏览器下载</span>
+      </label>
     </div>
+
+    <p v-if="backupBusy" class="inline-banner" role="alert">
+      有备份正在运行或排队，暂不能开始恢复。
+    </p>
 
     <RestoreJobPanel
       :job="job"
@@ -106,5 +144,15 @@ const conflictText = computed(() => conflictLabel(props.conflict))
   .summary-target-row {
     grid-template-columns: 1fr;
   }
+}
+</style>
+
+<style scoped>
+.restore-export-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 24px;
+  margin: 4px 0 12px;
 }
 </style>

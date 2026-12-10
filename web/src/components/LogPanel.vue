@@ -20,7 +20,26 @@ const props = withDefaults(
   },
 )
 
-const paused = ref(false)
+const PAUSE_STORAGE_KEY = 'autobackup.logs.paused'
+
+function readPaused(): boolean {
+  try {
+    return sessionStorage.getItem(PAUSE_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writePaused(value: boolean): void {
+  try {
+    if (value) sessionStorage.setItem(PAUSE_STORAGE_KEY, '1')
+    else sessionStorage.removeItem(PAUSE_STORAGE_KEY)
+  } catch {
+    // 隐私模式或存储不可用时只保留内存状态。
+  }
+}
+
+const paused = ref(readPaused())
 const bodyRef = ref<HTMLElement | null>(null)
 
 const visibleEntries = computed(() => {
@@ -58,12 +77,22 @@ function togglePause(): void {
   }
 }
 
+watch(paused, (value) => writePaused(value))
+
 watch(tailKey, () => {
   if (!paused.value) void nextTick(scrollToBottom)
 })
 
 onMounted(() => {
-  void nextTick(scrollToBottom)
+  if (paused.value) return
+  // 首次进入时日志可能来自 SSE 快照，等布局完成后再贴到底部。
+  void nextTick(() => {
+    scrollToBottom()
+    requestAnimationFrame(() => {
+      scrollToBottom()
+      requestAnimationFrame(scrollToBottom)
+    })
+  })
 })
 
 interface ScrollAnchor {
@@ -88,7 +117,7 @@ function isPaused(): boolean {
   return paused.value
 }
 
-defineExpose({ captureScroll, restoreScroll, togglePause, isPaused })
+defineExpose({ captureScroll, restoreScroll, togglePause, isPaused, scrollToBottom })
 </script>
 
 <template>
