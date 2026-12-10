@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
+import RepairDialog from '../components/RepairDialog.vue'
 import TaskList from '../components/TaskList.vue'
 import {
   cancelTask as apiCancelTask,
@@ -23,6 +24,7 @@ const router = useRouter()
 
 const busy = ref(false)
 const pendingDelete = ref<TaskRow | null>(null)
+const repairTask = ref<{ id: string; name: string } | null>(null)
 
 const rows = computed<TaskRow[]>(() => {
   const runtimeById = new Map(store.snapshot.tasks.map((task) => [task.id, task]))
@@ -76,6 +78,10 @@ function openEdit(id: string): void {
 
 function openRestore(id: string): void {
   void router.push({ path: '/restore', query: { task: id } })
+}
+
+function openRepair(id: string): void {
+  repairTask.value = { id, name: nameOf(id) }
 }
 
 function openLogs(id: string): void {
@@ -217,6 +223,7 @@ async function confirmDelete(): Promise<void> {
         @edit="openEdit"
         @delete="requestDelete"
         @restore="openRestore"
+        @repair="openRepair"
         @logs="openLogs"
       />
     </section>
@@ -230,6 +237,13 @@ async function confirmDelete(): Promise<void> {
       :busy="busy"
       @cancel="pendingDelete = null"
       @confirm="confirmDelete"
+    />
+
+    <RepairDialog
+      :open="repairTask !== null"
+      :task-id="repairTask?.id ?? ''"
+      :task-name="repairTask?.name ?? ''"
+      @close="repairTask = null"
     />
   </div>
 </template>

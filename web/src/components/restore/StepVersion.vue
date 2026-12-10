@@ -125,9 +125,5 @@ function isDeleting(version: RestoreVersion): boolean {
         </tbody>
       </table>
     </div>
-
-    <p v-if="hasVersions" class="hint">
-      默认选中列表中的最新版本；恢复前请确认时间与内容范围。
-    </p>
   </div>
 </template>

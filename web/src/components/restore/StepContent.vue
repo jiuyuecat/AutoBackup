@@ -50,7 +50,6 @@ function setScope(value: 'all' | 'selected'): void {
             @change="setScope('all')"
           />
           <span class="radio-title">整版本</span>
-          <span class="radio-desc">恢复该版本内的全部文件与目录（paths 为空）。</span>
         </label>
         <label class="radio-card" :class="{ active: scope === 'selected' }">
           <input
@@ -61,14 +60,12 @@ function setScope(value: 'all' | 'selected'): void {
             @change="setScope('selected')"
           />
           <span class="radio-title">选择内容</span>
-          <span class="radio-desc">按文件树勾选单个文件或整个目录。</span>
         </label>
       </div>
 
-      <div v-if="scope === 'all'" class="panel-note">
+      <div v-if="scope === 'all'" class="panel-note restore-all-note">
         将恢复整个版本：{{ incrementalVersion.file_count }} 个文件，
         共 {{ formatBytes(incrementalVersion.total_size) }}。
-        <p>无需在文件树中勾选；提交时使用空的 paths。</p>
       </div>
 
       <div v-else>
@@ -86,3 +83,9 @@ function setScope(value: 'all' | 'selected'): void {
     </template>
   </div>
 </template>
+
+<style scoped>
+.restore-all-note {
+  margin-top: 12px;
+}
+</style>

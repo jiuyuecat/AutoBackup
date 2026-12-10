@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import type { RestoreConflict } from '../../api/types'
+import AppIcon from '../AppIcon.vue'
 import FsPicker from '../FsPicker.vue'
 
 const props = defineProps<{
@@ -45,27 +46,41 @@ function onInput(event: Event): void {
 <template>
   <div class="step-body">
     <div class="field" :class="{ invalid: error }">
-      <label class="field-label" for="field-restore-target">恢复目标目录</label>
-      <div class="path-input">
-        <input
-          id="field-restore-target"
-          type="text"
-          class="text-input"
-          :value="modelValue"
-          placeholder="例如：D:\restore 或 /srv/restore"
-          :aria-invalid="Boolean(error)"
-          @input="onInput"
-        />
-        <button
-          type="button"
-          class="btn btn-ghost"
-          :disabled="sourcePath.trim() === ''"
-          title="把恢复目标设为任务的源目录"
-          @click="useOriginalPath"
-        >
-          使用原路径
-        </button>
-        <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
+      <span class="field-label">恢复路径映射</span>
+      <div class="path-map">
+        <div class="path-map-side">
+          <span class="path-map-label">原路径</span>
+          <div class="path-map-source" :title="sourcePath.trim()">
+            <span class="path-map-source-text">{{ sourcePath.trim() || '—' }}</span>
+          </div>
+        </div>
+        <AppIcon class="path-map-arrow" name="arrow-left" :size="18" />
+        <div class="path-map-side">
+          <div class="path-map-head">
+            <label class="path-map-label" for="field-restore-target">新路径</label>
+            <button
+              type="button"
+              class="link-btn"
+              :disabled="sourcePath.trim() === ''"
+              title="把恢复目标设为任务的源目录"
+              @click="useOriginalPath"
+            >
+              使用原路径
+            </button>
+          </div>
+          <div class="path-input">
+            <input
+              id="field-restore-target"
+              type="text"
+              class="text-input"
+              :value="modelValue"
+              placeholder="例如：D:\restore 或 /srv/restore"
+              :aria-invalid="Boolean(error)"
+              @input="onInput"
+            />
+            <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
+          </div>
+        </div>
       </div>
       <div v-if="error" class="field-error">{{ error }}</div>
     </div>
@@ -74,7 +89,6 @@ function onInput(event: Event): void {
       <a class="btn btn-ghost" :href="exportHref" target="_blank" rel="noopener">
         导出此版本为 zip
       </a>
-      <span class="hint">将当前版本全部文件打包成一个 zip 下载，不需要填写恢复目标。</span>
     </div>
 
     <div v-if="backupTarget" class="panel-note">
@@ -123,5 +137,76 @@ function onInput(event: Event): void {
   align-items: center;
   gap: 10px;
   margin: -2px 0 14px;
+}
+
+.path-map {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.1fr);
+  gap: 10px;
+  align-items: end;
+}
+
+.path-map-side {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.path-map-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.path-map-label {
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.4px;
+}
+
+.path-map-source {
+  display: flex;
+  align-items: center;
+  min-height: 39px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.18);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.path-map-source-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+:global(html[data-theme="light"] .path-map-source) {
+  background: #f7f8fa;
+  color: var(--text);
+}
+
+.path-map-arrow {
+  align-self: end;
+  margin-bottom: 10px;
+  color: var(--muted);
+  transform: rotate(180deg);
+}
+
+@media (max-width: 900px) {
+  .path-map {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .path-map-arrow {
+    justify-self: center;
+    margin: 0;
+    transform: rotate(-90deg);
+  }
 }
 </style>

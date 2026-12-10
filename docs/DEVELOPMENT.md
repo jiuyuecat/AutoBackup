@@ -669,10 +669,10 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 | 路由 | 页面 | 内容 |
 |---|---|---|
-| `/` | 主页 | 备份/恢复快捷卡片、我的备份列表（每个任务独立卡片，操作固定在标题行右侧）、空状态大按钮 |
+| `/` | 主页 | 备份/恢复快捷卡片、我的备份列表（每个任务独立卡片，操作固定在标题行右侧；详情内提供增量任务“校验与修复”）、空状态大按钮 |
 | `/tasks/new` | 新建任务 | 先选类型 → 4 步向导 |
 | `/tasks/:id/edit` | 编辑任务 | 同一向导，预填现有配置 |
-| `/restore` | 恢复 | 任务 → 版本与内容 → 目标 → 执行；目标步骤支持使用原路径与导出版本 zip |
+| `/restore` | 恢复 | 任务 → 版本与内容 → 目标 → 执行；目标步骤用“原路径 → 新路径”映射并浏览选择新路径，执行页目标目录与冲突策略并排 |
 | `/system` | 系统状态 | 运行中任务、任务队列、CPU/内存/网络/源读取曲线、服务器运行时信息 |
 | `/logs` | 日志 | 全局/按任务、级别过滤、实时追加 |
 | `/settings` | 设置 | Web、日志、导入/导出 |
@@ -714,6 +714,9 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | GET | `/api/tasks/{id}/export` | 导出单个版本为 zip（全量 `version` / 增量 `version_id`） |
 | POST | `/api/tasks/{id}/restore` | 启动恢复任务 |
 | GET | `/api/restore/{jobid}` | 恢复进度 |
+| POST | `/api/repair/{jobid}/cancel` | 取消校验/修复作业 |
+| GET | `/api/repair/{jobid}` | 校验/修复作业进度与报告 |
+| POST | `/api/tasks/{id}/repair` | 启动增量任务校验/修复（`mode=verify|repair`） |
 | POST | `/api/tasks/{id}/versions/{vid}/delete` | 删除版本（P4） |
 | GET | `/api/logs` | 历史日志（task/level/limit/offset，返回 date/total/has_more） |
 | GET | `/api/settings` | 全局设置 |
@@ -725,6 +728,17 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 `/api/system` 的采样由服务端从进程启动起独立执行，每秒一次，内存中保留最近 5 分钟（约 300 个点）。
 响应中的 `history` 数组按时间正序返回这些点（`time` 为毫秒时间戳，含 CPU/进程 CPU/进程内存/Go 堆/网络收发/源读取），
 浏览器切到后台、刷新页面或重新打开时都能直接回填曲线，不依赖前端定时器是否被节流。
+
+#### 校验与坏卷修复
+
+主页任务详情里的“校验与修复”只对 incremental 任务开放。作业串行执行，开始前暂停调度器、等待运行中的备份并获取任务锁。
+
+- `mode=verify`：只读校验，不改任何卷或索引库。
+- `mode=repair`：先校验，再重建缺失/损坏的 dindex 与 dlist；对坏 dblock，保留仍可读的块，并从源目录重新切块补回哈希匹配的块，写入新 dblock/dindex，更新索引库映射。
+- 报告列出坏卷、受影响文件/版本、已恢复块、未恢复块和不可恢复文件；无法从源目录找回的历史块不会被伪造为成功。
+- 本版本不自动重建损坏的整个索引库；索引库不可用时直接返回错误，需用重建工具处理。
+
+作业状态与报告通过 `/api/repair/{jobid}` 轮询；取消只终止后续处理，已提交的卷和索引事务保持原子一致。
 
 `/api/state` 载荷：
 

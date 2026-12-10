@@ -8,6 +8,11 @@ import type {
   LogEntry,
   LogPage,
   LogQuery,
+  RepairBadVolume,
+  RepairJob,
+  RepairJobStatus,
+  RepairMode,
+  RepairReport,
   RestoreFileEntry,
   RestoreFilePage,
   RestoreJob,
@@ -274,6 +279,29 @@ function numberField(record: Record<string, unknown>, key: string): number {
   return Number.isFinite(value) ? value : 0
 }
 
+/** 兼容数量字段直接给数组的实现；数组取长度，其余按数字解析。 */
+function countOrLengthField(record: Record<string, unknown>, key: string): number {
+  const value = record[key]
+  return Array.isArray(value) ? value.length : numberField(record, key)
+}
+
+/** 字符串数组字段；也兼容 [{message: string}] 形式的旧响应。 */
+function stringArrayField(record: Record<string, unknown>, key: string): string[] {
+  const value = record[key]
+  if (!Array.isArray(value)) return []
+  const out: string[] = []
+  for (const item of value) {
+    if (typeof item === 'string') {
+      if (item !== '') out.push(item)
+      continue
+    }
+    const detail = asRecord(item)
+    const message = textField(detail, 'message') || textField(detail, 'text')
+    if (message !== '') out.push(message)
+  }
+  return out
+}
+
 function normalizeVersion(raw: unknown): RestoreVersion | null {
   const record = asRecord(raw)
   if (record.kind === 'incremental' || (record.kind === undefined && record.id !== undefined)) {
@@ -371,6 +399,84 @@ function normalizeRestoreJob(raw: unknown): RestoreJob {
   }
 }
 
+function normalizeRepairMode(value: unknown, fallback: RepairMode = 'repair'): RepairMode {
+  return value === 'verify' || value === 'repair' ? value : fallback
+}
+
+function normalizeRepairBadVolume(raw: unknown): RepairBadVolume | null {
+  const record = asRecord(raw)
+  const name = textField(record, 'name')
+  if (name === '') return null
+  return {
+    name,
+    type: textField(record, 'type'),
+    problem: textField(record, 'problem'),
+    blocks: countOrLengthField(record, 'blocks'),
+    affected_files: countOrLengthField(record, 'affected_files'),
+  }
+}
+
+function normalizeRepairReport(raw: unknown, fallbackMode: RepairMode): RepairReport {
+  const record = asRecord(raw)
+  const affectedFiles = stringArrayField(record, 'affected_files')
+  const rawCount = Number(record.affected_files_count)
+  return {
+    mode: normalizeRepairMode(record.mode, fallbackMode),
+    volumes_checked: numberField(record, 'volumes_checked'),
+    bad_volumes: Array.isArray(record.bad_volumes)
+      ? record.bad_volumes
+          .map((item) => normalizeRepairBadVolume(item))
+          .filter((item): item is RepairBadVolume => item !== null)
+      : [],
+    affected_files: affectedFiles,
+    affected_files_count:
+      Number.isFinite(rawCount) && rawCount >= 0 ? rawCount : affectedFiles.length,
+    affected_files_truncated: record.affected_files_truncated === true,
+    affected_versions: stringArrayField(record, 'affected_versions'),
+    repaired_metadata: stringArrayField(record, 'repaired_metadata'),
+    recovered_blocks: numberField(record, 'recovered_blocks'),
+    unrecovered_blocks: numberField(record, 'unrecovered_blocks'),
+    unrecoverable_files: stringArrayField(record, 'unrecoverable_files'),
+    warnings: stringArrayField(record, 'warnings'),
+    errors: stringArrayField(record, 'errors'),
+  }
+}
+
+/** RepairJob 的字段缺失时按空值/0 处理，避免轮询期间页面崩溃。 */
+export function normalizeRepairJob(raw: unknown): RepairJob {
+  const record = asRecord(raw)
+  const status = normalizeJobStatus(record.status) as RepairJobStatus
+  const mode = normalizeRepairMode(record.mode)
+  const job: RepairJob = {
+    id: textField(record, 'id'),
+    task_id: textField(record, 'task_id'),
+    mode,
+    status,
+    phase: textField(record, 'phase') || status,
+    volumes_total: numberField(record, 'volumes_total'),
+    volumes_checked: numberField(record, 'volumes_checked'),
+    // 兼容服务端把坏卷明细直接放在作业对象上的实现。
+    bad_volumes: countOrLengthField(record, 'bad_volumes'),
+    blocks_total: numberField(record, 'blocks_total'),
+    blocks_checked: numberField(record, 'blocks_checked'),
+    blocks_recovered: numberField(record, 'blocks_recovered'),
+    current_volume: textField(record, 'current_volume'),
+    error: textField(record, 'error'),
+    warnings: stringArrayField(record, 'warnings'),
+    created_at: textField(record, 'created_at'),
+    started_at: textField(record, 'started_at'),
+    finished_at: textField(record, 'finished_at'),
+  }
+  if (
+    record.report !== null &&
+    typeof record.report === 'object' &&
+    !Array.isArray(record.report)
+  ) {
+    job.report = normalizeRepairReport(record.report, mode)
+  }
+  return job
+}
+
 export async function listVersions(
   taskId: string,
   signal?: AbortSignal,
@@ -448,6 +554,49 @@ export async function cancelRestore(jobId: string): Promise<void> {
   await request<{ ok: true }>(`/restore/${encodeURIComponent(jobId)}/cancel`, {
     method: 'POST',
   })
+}
+
+/** 启动校验/修复作业；mode 缺省为 repair。 */
+export async function startRepair(
+  taskId: string,
+  mode: RepairMode = 'repair',
+): Promise<RepairJob> {
+  const data = await request<{ ok: true; job?: unknown }>(
+    `/tasks/${encodeURIComponent(taskId)}/repair`,
+    { method: 'POST', body: { mode } },
+  )
+  if (data.job === undefined || data.job === null) {
+    throw new ApiError('服务没有返回校验任务。', 0)
+  }
+  const job = normalizeRepairJob(data.job)
+  if (job.id === '') throw new ApiError('服务没有返回校验任务编号。', 0)
+  return job
+}
+
+export async function getRepairJob(
+  jobId: string,
+  signal?: AbortSignal,
+): Promise<RepairJob> {
+  const data = await request<{ ok: true; job?: unknown }>(
+    `/repair/${encodeURIComponent(jobId)}`,
+    { signal },
+  )
+  if (data.job === undefined || data.job === null) {
+    throw new ApiError('服务没有返回校验进度。', 0)
+  }
+  return normalizeRepairJob(data.job)
+}
+
+/** 取消校验/修复作业，返回取消后的最新作业状态。 */
+export async function cancelRepair(jobId: string): Promise<RepairJob> {
+  const data = await request<{ ok: true; job?: unknown }>(
+    `/repair/${encodeURIComponent(jobId)}/cancel`,
+    { method: 'POST' },
+  )
+  if (data.job === undefined || data.job === null) {
+    throw new ApiError('服务没有返回校验进度。', 0)
+  }
+  return normalizeRepairJob(data.job)
 }
 
 export async function fetchVersion(): Promise<string> {

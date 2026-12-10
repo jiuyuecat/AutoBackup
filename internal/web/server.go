@@ -17,6 +17,7 @@ import (
 
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
+	"autobackup/internal/repairjob"
 	"autobackup/internal/restorejob"
 	"autobackup/internal/scheduler"
 	"autobackup/internal/state"
@@ -37,6 +38,8 @@ type Options struct {
 	Sched *scheduler.Scheduler
 	// Restore 提供版本浏览与恢复作业管理；为 nil 时恢复相关 API 返回 503。
 	Restore *restorejob.Manager
+	// Repair 提供校验/坏卷修复作业管理；为 nil 时修复相关 API 返回 503。
+	Repair *repairjob.Manager
 	// DataDir 是 {data-dir}，历史日志从这里读取 logs/*.log；为空时回退
 	// Restore.DataDir()，两者都为空时 /api/logs 返回空结果。
 	DataDir string
@@ -55,6 +58,7 @@ type Server struct {
 	store     *config.Store
 	sched     *scheduler.Scheduler
 	restore   *restorejob.Manager
+	repair    *repairjob.Manager
 	dataDir   string
 	listen    string
 	startedAt time.Time
@@ -91,6 +95,7 @@ func New(opts Options) *Server {
 		store:     opts.Store,
 		sched:     opts.Sched,
 		restore:   opts.Restore,
+		repair:    opts.Repair,
 		dataDir:   opts.DataDir,
 		listen:    opts.Listen,
 		startedAt: opts.StartedAt,
@@ -118,6 +123,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleTaskPath(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/restore/"):
 		s.handleRestorePath(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/repair/"):
+		s.handleRepairPath(w, r)
 	case r.URL.Path == "/api/logs":
 		s.handleLogs(w, r)
 	case r.URL.Path == "/api/settings":

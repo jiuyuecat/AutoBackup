@@ -1,0 +1,670 @@
+package repairjob
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"autobackup/internal/backup/incr/repair"
+	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
+	"autobackup/internal/logfile"
+	"autobackup/internal/scheduler"
+)
+
+const (
+	// maxJobs 是内存中保留的作业数（含排队/运行中的作业）。
+	maxJobs = 100
+	// backupPollInterval 是等待运行中备份结束的轮询间隔。
+	backupPollInterval = 200 * time.Millisecond
+)
+
+// 提交阶段的错误分类；Web 层用 errors.Is 映射 HTTP 状态码。
+var (
+	// ErrManagerStopped 表示管理器已停止，无法提交新作业。
+	ErrManagerStopped = errors.New("校验/修复管理器已停止")
+	// ErrUnsupportedTask 表示任务类型不是 incremental。
+	ErrUnsupportedTask = errors.New("仅增量任务支持校验修复")
+	// ErrDuplicateJob 表示同一任务已有排队或运行中的作业。
+	ErrDuplicateJob = errors.New("该任务已有校验/修复作业在排队或运行中")
+)
+
+// RunFunc 是校验/修复引擎入口，默认使用 repair.Run；测试可注入替身。
+type RunFunc func(context.Context, repair.Options) (repair.Report, error)
+
+// Options 是校验/修复作业管理器的构造参数。
+type Options struct {
+	DataDir string // {data-dir}，用于 index/ 与 locks/
+	Store   *config.Store
+	Sched   *scheduler.Scheduler
+	Log     *logfile.Logger
+	Now     func() time.Time
+	// Run 可替换校验/修复引擎；为 nil 时使用 repair.Run。
+	Run RunFunc
+}
+
+// jobEntry 是队列中的作业及其执行所需的私有字段；字段由 Manager.mu 保护。
+type jobEntry struct {
+	job    Job
+	task   config.Task
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// Manager 串行执行校验/修复作业。所有导出方法并发安全。
+type Manager struct {
+	dataDir string
+	store   *config.Store
+	sched   *scheduler.Scheduler
+	log     *logfile.Logger
+	now     func() time.Time
+	run     RunFunc
+
+	startMu sync.Mutex
+	wg      sync.WaitGroup
+
+	mu        sync.Mutex
+	jobs      map[string]*jobEntry
+	order     []string // 按创建顺序排列的作业 ID
+	queue     []*jobEntry
+	lifecycle context.Context
+	started   bool
+	closed    bool
+	// pausedScheduler 表示当前暂停是管理器为校验/修复作业造成的，结束时只
+	// 恢复自己暂停的调度器。
+	pausedScheduler bool
+	notify          chan struct{}
+}
+
+// New 构造校验/修复作业管理器，不做 IO。
+func New(opts Options) *Manager {
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	run := opts.Run
+	if run == nil {
+		run = repair.Run
+	}
+	return &Manager{
+		dataDir: opts.DataDir,
+		store:   opts.Store,
+		sched:   opts.Sched,
+		log:     opts.Log,
+		now:     now,
+		run:     run,
+		jobs:    make(map[string]*jobEntry),
+		notify:  make(chan struct{}, 1),
+	}
+}
+
+// Start 非阻塞地启动串行 worker；只能调用一次。
+func (m *Manager) Start(ctx context.Context) error {
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+
+	if ctx == nil {
+		return errors.New("校验/修复管理器的启动上下文不能为空")
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("校验/修复管理器启动失败: %w", err)
+	}
+	if strings.TrimSpace(m.dataDir) == "" {
+		return errors.New("校验/修复管理器缺少数据目录")
+	}
+	if m.store == nil {
+		return errors.New("校验/修复管理器缺少任务存储")
+	}
+
+	m.mu.Lock()
+	if m.started {
+		m.mu.Unlock()
+		return errors.New("校验/修复管理器已启动，不能重复启动")
+	}
+	if m.closed {
+		m.mu.Unlock()
+		return errors.New("校验/修复管理器已停止")
+	}
+	m.started = true
+	m.lifecycle = ctx
+	m.mu.Unlock()
+
+	m.wg.Add(1)
+	go m.worker(ctx)
+	return nil
+}
+
+// Wait 等待 worker 退出。
+func (m *Manager) Wait() {
+	m.wg.Wait()
+}
+
+// Submit 校验请求并加入队列。mode 为空按 repair 处理；同一任务已有排队或
+// 运行中的作业时返回 ErrDuplicateJob。第一个作业入队时会暂停调度器。
+func (m *Manager) Submit(taskID string, mode repair.Mode) (*Job, error) {
+	entry, err := m.buildEntry(taskID, mode)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	if m.closed || (m.lifecycle != nil && m.lifecycle.Err() != nil) {
+		m.mu.Unlock()
+		return nil, ErrManagerStopped
+	}
+	if m.hasActiveTaskLocked(entry.job.TaskID) {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w：任务 %s", ErrDuplicateJob, entry.job.TaskID)
+	}
+	m.jobs[entry.job.ID] = entry
+	m.order = append(m.order, entry.job.ID)
+	m.queue = append(m.queue, entry)
+	m.trimLocked()
+	m.pauseSchedulerLocked()
+	// worker 可能在解锁后立刻修改作业状态，快照必须在锁内完成。
+	job := cloneJob(entry.job)
+	m.mu.Unlock()
+
+	m.signal()
+	m.logInfo("[修复] 作业 %s 已提交：任务 %s，模式 %s", job.ID, job.TaskID, job.Mode)
+
+	return &job, nil
+}
+
+// Get 返回作业快照。
+func (m *Manager) Get(jobID string) (*Job, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry := m.jobs[jobID]
+	if entry == nil {
+		return nil, false
+	}
+	job := cloneJob(entry.job)
+	return &job, true
+}
+
+// Cancel 取消作业：排队中的直接标记取消并移出队列；运行中的取消执行上下文
+// 并等待其结束。返回作业是否存在。
+func (m *Manager) Cancel(jobID string) bool {
+	m.mu.Lock()
+	entry := m.jobs[jobID]
+	if entry == nil {
+		m.mu.Unlock()
+		return false
+	}
+
+	switch entry.job.Status {
+	case StatusQueued:
+		m.removeQueuedLocked(entry)
+		entry.job.Status = StatusCancelled
+		entry.job.Phase = string(StatusCancelled)
+		entry.job.Error = ""
+		entry.job.FinishedAt = formatTime(m.now())
+		close(entry.done)
+		m.resumeIfIdleLocked()
+		m.mu.Unlock()
+		m.logWarn("[修复] 作业 %s 已从队列取消", jobID)
+		return true
+	case StatusRunning:
+		cancel := entry.cancel
+		done := entry.done
+		m.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if done != nil {
+			<-done
+		}
+		return true
+	default:
+		m.mu.Unlock()
+		return true
+	}
+}
+
+// buildEntry 读取并校验任务，构造待入队作业。
+func (m *Manager) buildEntry(taskID string, mode repair.Mode) (*jobEntry, error) {
+	if strings.TrimSpace(m.dataDir) == "" {
+		return nil, errors.New("校验/修复管理器缺少数据目录")
+	}
+	if m.store == nil {
+		return nil, errors.New("任务存储未配置")
+	}
+
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, errors.New("任务 ID 不能为空")
+	}
+	normalized, err := normalizeMode(mode)
+	if err != nil {
+		return nil, err
+	}
+
+	task, err := m.store.GetTask(context.Background(), taskID)
+	if err != nil {
+		if errors.Is(err, config.ErrNotFound) {
+			return nil, fmt.Errorf("任务 %q 不存在: %w", taskID, config.ErrNotFound)
+		}
+		return nil, fmt.Errorf("读取任务 %q 失败: %w", taskID, err)
+	}
+	if task.Type != config.TaskTypeIncremental {
+		return nil, fmt.Errorf("%w：任务 %s 的类型为 %s", ErrUnsupportedTask, task.ID, task.Type)
+	}
+
+	return &jobEntry{
+		task: task,
+		done: make(chan struct{}),
+		job: Job{
+			ID:        newJobID(),
+			TaskID:    task.ID,
+			Mode:      normalized,
+			Status:    StatusQueued,
+			Phase:     string(StatusQueued),
+			Warnings:  []string{},
+			CreatedAt: formatTime(m.now()),
+		},
+	}, nil
+}
+
+// normalizeMode 校验请求模式；空值按 repair 处理。
+func normalizeMode(mode repair.Mode) (repair.Mode, error) {
+	switch repair.Mode(strings.ToLower(strings.TrimSpace(string(mode)))) {
+	case "":
+		return repair.ModeRepair, nil
+	case repair.ModeVerify:
+		return repair.ModeVerify, nil
+	case repair.ModeRepair:
+		return repair.ModeRepair, nil
+	default:
+		return "", fmt.Errorf("模式 %q 无效：只支持 verify、repair", mode)
+	}
+}
+
+// hasActiveTaskLocked 判断任务是否已有排队或运行中的作业；调用方必须持有 m.mu。
+func (m *Manager) hasActiveTaskLocked(taskID string) bool {
+	for _, entry := range m.jobs {
+		if entry.job.TaskID != taskID {
+			continue
+		}
+		if entry.job.Status == StatusQueued || entry.job.Status == StatusRunning {
+			return true
+		}
+	}
+	return false
+}
+
+// worker 串行取出并执行作业，直到生命周期上下文结束。
+func (m *Manager) worker(ctx context.Context) {
+	defer m.wg.Done()
+	for {
+		entry, jobCtx, ok := m.take(ctx)
+		if !ok {
+			break
+		}
+		m.runJob(jobCtx, entry)
+	}
+	m.shutdown()
+}
+
+// take 取出队首作业并置为 running；队列为空时等待通知。
+func (m *Manager) take(ctx context.Context) (*jobEntry, context.Context, bool) {
+	for {
+		m.mu.Lock()
+		if m.closed || ctx.Err() != nil {
+			m.mu.Unlock()
+			return nil, nil, false
+		}
+		if len(m.queue) > 0 {
+			entry := m.queue[0]
+			m.queue = m.queue[1:]
+			if entry == nil || entry.job.Status != StatusQueued {
+				m.mu.Unlock()
+				continue
+			}
+			jobCtx, cancel := context.WithCancel(ctx)
+			entry.cancel = cancel
+			entry.job.Status = StatusRunning
+			entry.job.Phase = "waiting"
+			entry.job.StartedAt = formatTime(m.now())
+			m.mu.Unlock()
+			return entry, jobCtx, true
+		}
+		m.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return nil, nil, false
+		case <-m.notify:
+		}
+	}
+}
+
+// runJob 执行一个作业：等待运行中的备份 → 获取任务锁 → 调用修复引擎。
+func (m *Manager) runJob(ctx context.Context, entry *jobEntry) {
+	if err := m.waitForBackups(ctx, entry.job.TaskID); err != nil {
+		m.finish(ctx, entry, repair.Report{}, err)
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		m.finish(ctx, entry, repair.Report{}, err)
+		return
+	}
+
+	lock, err := m.lockTask(entry.job.TaskID)
+	if err != nil {
+		m.finish(ctx, entry, repair.Report{}, err)
+		return
+	}
+
+	// 引擎会通过 Progress 覆盖阶段；这里先给出可读的初始阶段。
+	m.setPhase(entry, string(entry.job.Mode))
+	m.logInfo("[修复] 作业 %s 开始%s任务 %s", entry.job.ID, modeLabel(entry.job.Mode), entry.job.TaskID)
+
+	report, runErr := m.run(ctx, repair.Options{
+		Task:       entry.task,
+		IndexPath:  filepath.Join(m.dataDir, "index", entry.job.TaskID+".db"),
+		Log:        m.log,
+		Now:        m.now,
+		VerifyOnly: entry.job.Mode == repair.ModeVerify,
+		Progress: func(progress repair.Progress) {
+			m.applyProgress(entry, progress)
+		},
+	})
+
+	m.unlockTask(lock)
+	m.finish(ctx, entry, report, runErr)
+}
+
+// applyProgress 把引擎进度复制到运行中的作业。
+func (m *Manager) applyProgress(entry *jobEntry, progress repair.Progress) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if entry.job.Status != StatusRunning {
+		return
+	}
+	if progress.Phase != "" {
+		entry.job.Phase = progress.Phase
+	}
+	entry.job.VolumesTotal = progress.VolumesTotal
+	entry.job.VolumesChecked = progress.VolumesChecked
+	entry.job.BadVolumes = progress.BadVolumes
+	entry.job.BlocksTotal = progress.BlocksTotal
+	entry.job.BlocksChecked = progress.BlocksChecked
+	entry.job.BlocksRecovered = progress.BlocksRecovered
+	entry.job.CurrentVolume = progress.CurrentVolume
+}
+
+// finish 写入最终状态、关闭完成信号，并在没有其他作业时恢复调度器。
+func (m *Manager) finish(ctx context.Context, entry *jobEntry, report repair.Report, runErr error) {
+	status := StatusDone
+	errText := ""
+	switch {
+	case ctx.Err() != nil:
+		status = StatusCancelled
+	case runErr != nil:
+		status = StatusError
+		errText = runErr.Error()
+	case len(report.Errors) > 0:
+		status = StatusError
+		errText = report.Errors[0]
+	}
+
+	m.mu.Lock()
+	job := &entry.job
+	if job.Status != StatusRunning {
+		// 运行中作业不会在别处被改为终态；这里只做防御。
+		m.mu.Unlock()
+		return
+	}
+	if report.VolumesChecked > job.VolumesChecked {
+		job.VolumesChecked = report.VolumesChecked
+	}
+	if report.RecoveredBlocks > job.BlocksRecovered {
+		job.BlocksRecovered = report.RecoveredBlocks
+	}
+	if len(report.BadVolumes) > job.BadVolumes {
+		job.BadVolumes = len(report.BadVolumes)
+	}
+	if len(report.Warnings) > 0 {
+		job.Warnings = append(job.Warnings, report.Warnings...)
+	}
+	copied := cloneReport(report)
+	job.Report = &copied
+	job.Status = status
+	job.Phase = string(status)
+	job.Error = errText
+	job.FinishedAt = formatTime(m.now())
+	close(entry.done)
+	entry.cancel = nil
+	m.resumeIfIdleLocked()
+	m.trimLocked()
+	m.mu.Unlock()
+
+	switch status {
+	case StatusDone:
+		m.logInfo("[修复] 作业 %s 完成 — 校验 %d 个卷，恢复 %d 个块",
+			job.ID, job.VolumesChecked, job.BlocksRecovered)
+	case StatusCancelled:
+		m.logWarn("[修复] 作业 %s 已取消", job.ID)
+	default:
+		m.logError("[修复] 作业 %s 失败: %s", job.ID, errText)
+	}
+}
+
+// setPhase 更新运行中作业的阶段。
+func (m *Manager) setPhase(entry *jobEntry, phase string) {
+	m.mu.Lock()
+	if entry.job.Status == StatusRunning {
+		entry.job.Phase = phase
+	}
+	m.mu.Unlock()
+}
+
+// waitForBackups 暂停调度器后等待运行中的备份结束。
+//
+// 等待范围：所有任务中状态为 running 的备份，以及同一任务中已排队但尚未
+// 开始的备份（避免校验/修复与随后启动的备份争抢任务锁）。轮询间隔 200ms，
+// 通过生命周期/作业上下文支持取消。
+func (m *Manager) waitForBackups(ctx context.Context, taskID string) error {
+	if m.sched == nil {
+		return nil
+	}
+
+	ticker := time.NewTicker(backupPollInterval)
+	defer ticker.Stop()
+	logged := false
+	for {
+		busy, err := m.backupsBusy(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		if !busy {
+			return nil
+		}
+		if !logged {
+			m.logInfo("[修复] 等待任务 %s 的运行中备份结束", taskID)
+			logged = true
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// backupsBusy 检查是否有运行中的备份，或目标任务尚有排队中的备份。
+func (m *Manager) backupsBusy(ctx context.Context, taskID string) (bool, error) {
+	tasks, err := m.store.ListTasks(ctx)
+	if err != nil {
+		return false, fmt.Errorf("读取任务列表失败: %w", err)
+	}
+	for _, task := range tasks {
+		status := m.sched.Status(task.ID)
+		if status == "running" {
+			return true, nil
+		}
+		if task.ID == taskID && status == "queued" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// lockTask 获取任务运行锁；被其他备份/恢复占用时返回中文错误。
+func (m *Manager) lockTask(taskID string) (fsutil.Lock, error) {
+	lock, err := fsutil.NewLock(filepath.Join(m.dataDir, "locks", taskID+".lock"))
+	if err != nil {
+		return nil, fmt.Errorf("准备任务锁失败: %w", err)
+	}
+	if err := lock.Lock(); err != nil {
+		_ = lock.Close()
+		if errors.Is(err, fsutil.ErrLocked) {
+			return nil, fmt.Errorf("任务 %s 正在运行，无法开始校验修复（任务锁被占用）", taskID)
+		}
+		return nil, fmt.Errorf("获取任务锁失败: %w", err)
+	}
+	return lock, nil
+}
+
+// unlockTask 释放任务锁；失败只记日志，不影响修复结果。
+func (m *Manager) unlockTask(lock fsutil.Lock) {
+	if lock == nil {
+		return
+	}
+	if err := lock.Unlock(); err != nil {
+		m.logWarn("释放任务锁失败: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		m.logWarn("关闭任务锁失败: %v", err)
+	}
+}
+
+// pauseSchedulerLocked 暂停调度器；调用方必须持有 m.mu。
+//
+// 调度器可能已被恢复作业管理器暂停，此时不记录为本管理器造成的暂停，
+// 避免本管理器结束时错误地恢复调度器。
+func (m *Manager) pauseSchedulerLocked() {
+	if m.sched == nil || m.pausedScheduler || m.sched.Paused() {
+		return
+	}
+	m.sched.Pause()
+	m.pausedScheduler = true
+}
+
+// resumeIfIdleLocked 在没有排队/运行中的校验修复作业时恢复调度器。
+func (m *Manager) resumeIfIdleLocked() {
+	if m.sched == nil || !m.pausedScheduler {
+		return
+	}
+	for _, entry := range m.jobs {
+		if entry.job.Status == StatusQueued || entry.job.Status == StatusRunning {
+			return
+		}
+	}
+	m.sched.Resume()
+	m.pausedScheduler = false
+}
+
+// removeQueuedLocked 从队列移除指定作业指针。
+func (m *Manager) removeQueuedLocked(entry *jobEntry) {
+	for i, item := range m.queue {
+		if item == entry {
+			m.queue = append(m.queue[:i], m.queue[i+1:]...)
+			return
+		}
+	}
+}
+
+// trimLocked 把内存中的作业裁剪到最近 maxJobs 个；只淘汰已结束的作业。
+func (m *Manager) trimLocked() {
+	for len(m.order) > maxJobs {
+		removed := false
+		for i, id := range m.order {
+			entry := m.jobs[id]
+			if entry == nil || terminal(entry.job.Status) {
+				delete(m.jobs, id)
+				m.order = append(m.order[:i], m.order[i+1:]...)
+				removed = true
+				break
+			}
+		}
+		if !removed {
+			return
+		}
+	}
+}
+
+// shutdown 在生命周期结束时取消剩余排队作业并标记管理器关闭。
+func (m *Manager) shutdown() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	for _, entry := range m.queue {
+		if entry == nil || entry.job.Status != StatusQueued {
+			continue
+		}
+		entry.job.Status = StatusCancelled
+		entry.job.Phase = string(StatusCancelled)
+		entry.job.Error = ErrManagerStopped.Error()
+		entry.job.FinishedAt = formatTime(m.now())
+		close(entry.done)
+	}
+	m.queue = nil
+	m.resumeIfIdleLocked()
+	m.mu.Unlock()
+	m.signal()
+	m.logInfo("校验/修复管理器已停止")
+}
+
+// signal 非阻塞唤醒等待队列的 worker。
+func (m *Manager) signal() {
+	select {
+	case m.notify <- struct{}{}:
+	default:
+	}
+}
+
+// newJobID 生成作业 ID：8 字节随机数的十六进制；随机源失败时退回时间戳。
+func newJobID() string {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return fmt.Sprintf("job-%d", time.Now().UnixNano())
+}
+
+// modeLabel 返回日志用的模式名称。
+func modeLabel(mode repair.Mode) string {
+	if mode == repair.ModeVerify {
+		return "校验"
+	}
+	return "修复"
+}
+
+func (m *Manager) logInfo(format string, args ...any) {
+	if m.log != nil {
+		m.log.Info(format, args...)
+	}
+}
+
+func (m *Manager) logWarn(format string, args ...any) {
+	if m.log != nil {
+		m.log.Warn(format, args...)
+	}
+}
+
+func (m *Manager) logError(format string, args ...any) {
+	if m.log != nil {
+		m.log.Error(format, args...)
+	}
+}

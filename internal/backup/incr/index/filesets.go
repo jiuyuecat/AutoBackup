@@ -83,6 +83,15 @@ func (q *Queries) ListFileSets(ctx context.Context) ([]FileSet, error) {
 	return filesets, nil
 }
 
+// UpdateFileSetVolume 把版本关联的清单卷改为新的 dlist 卷。
+func (q *Queries) UpdateFileSetVolume(ctx context.Context, filesetID, volumeID int64) error {
+	res, err := q.q.ExecContext(ctx, `UPDATE fileset SET volume_id = ? WHERE id = ?`, volumeID, filesetID)
+	if err != nil {
+		return fmt.Errorf("更新版本 %d 的清单卷失败: %w", filesetID, err)
+	}
+	return checkAffected(res, fmt.Sprintf("版本 %d", filesetID))
+}
+
 // DeleteFileSet 删除版本；filesetentry 依赖外键级联删除。版本不存在时
 // 返回 ErrNotFound。
 func (q *Queries) DeleteFileSet(ctx context.Context, id int64) error {

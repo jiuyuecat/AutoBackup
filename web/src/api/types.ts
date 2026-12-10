@@ -277,6 +277,60 @@ export interface RestoreJob {
   finished_at: string
 }
 
+// ---- 校验与坏卷修复（POST /api/tasks/{id}/repair、GET /api/repair/{jobid}） ----
+
+export type RepairMode = 'verify' | 'repair'
+export type RepairJobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled'
+
+/** 报告中一个损坏卷的详情；blocks/affected_files 为数量。 */
+export interface RepairBadVolume {
+  name: string
+  type: string
+  problem: string
+  blocks: number
+  affected_files: number
+}
+
+/** 校验/修复结束后的完整报告；缺失字段由 client 归一化为空值/0。 */
+export interface RepairReport {
+  mode: RepairMode
+  volumes_checked: number
+  bad_volumes: RepairBadVolume[]
+  affected_files: string[]
+  affected_files_count: number
+  affected_files_truncated: boolean
+  affected_versions: string[]
+  repaired_metadata: string[]
+  recovered_blocks: number
+  unrecovered_blocks: number
+  unrecoverable_files: string[]
+  warnings: string[]
+  errors: string[]
+}
+
+/** 校验/修复异步作业；report 只在进入终态后返回。 */
+export interface RepairJob {
+  id: string
+  task_id: string
+  mode: RepairMode
+  status: RepairJobStatus
+  phase: string
+  volumes_total: number
+  volumes_checked: number
+  /** 已发现的坏卷数量；报告里的 bad_volumes 是明细。 */
+  bad_volumes: number
+  blocks_total: number
+  blocks_checked: number
+  blocks_recovered: number
+  current_volume: string
+  error: string
+  warnings: string[]
+  created_at: string
+  started_at: string
+  finished_at: string
+  report?: RepairReport
+}
+
 // ---- 设置、YAML 导入导出与目录浏览（docs/DEVELOPMENT.md 第 14.3 节） ----
 
 /** GET/PUT /api/settings 的设置映射；值统一为字符串。 */

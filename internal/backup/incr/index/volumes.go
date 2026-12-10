@@ -87,6 +87,15 @@ func (q *Queries) ListVolumes(ctx context.Context, volumeType string) ([]RemoteV
 	return volumes, nil
 }
 
+// UpdateVolumeName 修改卷记录的文件名；用于修复时给即将替换的旧卷让出原名。
+func (q *Queries) UpdateVolumeName(ctx context.Context, id int64, name string) error {
+	res, err := q.q.ExecContext(ctx, `UPDATE remotevolume SET name = ? WHERE id = ?`, name, id)
+	if err != nil {
+		return fmt.Errorf("更新卷 %d 的文件名失败: %w", id, err)
+	}
+	return checkAffected(res, fmt.Sprintf("卷 %d", id))
+}
+
 // UpdateVolumeState 更新卷状态；卷不存在时返回 ErrNotFound。
 func (q *Queries) UpdateVolumeState(ctx context.Context, id int64, state string) error {
 	res, err := q.q.ExecContext(ctx, `UPDATE remotevolume SET state = ? WHERE id = ?`, state, id)

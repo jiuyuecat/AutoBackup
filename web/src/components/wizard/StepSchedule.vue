@@ -106,7 +106,6 @@ function selectWorkdays(form: TaskForm): void {
         <button type="button" class="link-btn" @click="selectWorkdays(form)">工作日</button>
       </div>
       <div v-if="errors.schedule_days" class="field-error">{{ errors.schedule_days }}</div>
-      <div v-else-if="form.schedule_mode === 'fixed'" class="hint">仅在选中的星期触发固定时间计划。</div>
     </div>
 
     <div class="field">

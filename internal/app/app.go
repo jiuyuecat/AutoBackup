@@ -20,6 +20,7 @@ import (
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
+	"autobackup/internal/repairjob"
 	"autobackup/internal/restorejob"
 	"autobackup/internal/scheduler"
 	"autobackup/internal/state"
@@ -143,6 +144,19 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("启动恢复管理器失败: %w", err)
 	}
 
+	repairMgr := repairjob.New(repairjob.Options{
+		DataDir: dataDir,
+		Store:   store,
+		Sched:   sched,
+		Log:     logger,
+	})
+	if err := repairMgr.Start(runCtx); err != nil {
+		cancel()
+		restoreMgr.Wait()
+		sched.Wait()
+		return fmt.Errorf("启动校验/修复管理器失败: %w", err)
+	}
+
 	syncDone := make(chan struct{})
 	go func() {
 		defer close(syncDone)
@@ -152,6 +166,7 @@ func Run(ctx context.Context, opts Options) error {
 	addr, err := listenAddress(opts.Listen, settings)
 	if err != nil {
 		cancel()
+		repairMgr.Wait()
 		restoreMgr.Wait()
 		sched.Wait()
 		<-syncDone
@@ -164,6 +179,7 @@ func Run(ctx context.Context, opts Options) error {
 		Store:     store,
 		Sched:     sched,
 		Restore:   restoreMgr,
+		Repair:    repairMgr,
 		DataDir:   dataDir,
 		Listen:    addr,
 		StartedAt: startedAt,
@@ -171,9 +187,10 @@ func Run(ctx context.Context, opts Options) error {
 	webServer.StartSystemSampling(runCtx)
 	runErr := serveHTTP(runCtx, logger, webServer.Handler(), addr)
 
-	// 先取消内部上下文，确保恢复/调度/同步协程都退出后再返回，
+	// 先取消内部上下文，确保恢复/修复/调度/同步协程都退出后再返回，
 	// 避免日志关闭后仍有协程写入。
 	cancel()
+	repairMgr.Wait()
 	restoreMgr.Wait()
 	sched.Wait()
 	<-syncDone

@@ -52,13 +52,15 @@ const conflictText = computed(() => conflictLabel(props.conflict))
           {{ paths.length > 0 ? '按勾选的文件/目录恢复' : 'paths 为空，服务端按整版本处理' }}
         </div>
       </div>
-      <div class="summary-item summary-item-wide">
-        <div class="summary-label">目标目录</div>
-        <div class="summary-value summary-mono">{{ targetDir || '—' }}</div>
-      </div>
-      <div class="summary-item">
-        <div class="summary-label">冲突策略</div>
-        <div class="summary-value">{{ conflictText }}</div>
+      <div class="summary-target-row">
+        <div class="summary-item">
+          <div class="summary-label">目标目录</div>
+          <div class="summary-value summary-mono">{{ targetDir || '—' }}</div>
+        </div>
+        <div class="summary-item">
+          <div class="summary-label">冲突策略</div>
+          <div class="summary-value">{{ conflictText }}</div>
+        </div>
       </div>
     </div>
 
@@ -83,3 +85,26 @@ const conflictText = computed(() => conflictLabel(props.conflict))
     />
   </div>
 </template>
+
+<style scoped>
+.restore-summary {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.summary-target-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+@media (max-width: 900px) {
+  .restore-summary {
+    grid-template-columns: 1fr;
+  }
+
+  .summary-target-row {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

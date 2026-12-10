@@ -1,0 +1,368 @@
+package repair
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"autobackup/internal/backup/incr/chunk"
+	"autobackup/internal/backup/incr/core"
+	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/scan"
+	"autobackup/internal/backup/incr/volume"
+	"autobackup/internal/fsutil"
+)
+
+type writtenVolume struct {
+	blocks volume.SealedVolume
+	index  volume.SealedVolume
+	hashes []string
+}
+
+// repairBlocks 尝试从源目录恢复坏 dblock 中缺失的块，并把可恢复块写入新卷。
+func (r *runner) repairBlocks(ctx context.Context) error {
+	for _, bv := range r.blockVolumes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !bv.bad || len(bv.missing) == 0 {
+			continue
+		}
+		r.progress("扫描源目录", bv.vol.Name)
+		wanted := make(map[string]index.Block, len(bv.missing))
+		for _, block := range bv.missing {
+			wanted[block.Hash] = block
+		}
+		recovered := make(map[string][]byte)
+		if strings.TrimSpace(r.task.SourcePath) != "" {
+			var err error
+			recovered, err = r.recoverFromSource(ctx, wanted)
+			if err != nil {
+				r.report.Errors = append(r.report.Errors,
+					fmt.Sprintf("扫描源目录恢复数据卷 %s 失败: %v", bv.vol.Name, err))
+			}
+		}
+
+		data := make(map[string][]byte, len(bv.good)+len(recovered))
+		for hash, block := range bv.good {
+			data[hash] = block
+		}
+		for hash, block := range recovered {
+			if expected, ok := wanted[hash]; ok && int64(len(block)) == expected.Size {
+				data[hash] = block
+			}
+		}
+
+		remaining := make([]index.Block, 0, len(wanted))
+		for _, block := range bv.missing {
+			if _, ok := data[block.Hash]; !ok {
+				remaining = append(remaining, block)
+			}
+		}
+
+		if len(recovered) > 0 {
+			r.report.RecoveredBlocks += len(recovered)
+			r.warn("数据卷 %s 从源目录恢复 %d 个块", bv.vol.Name, len(recovered))
+		}
+		if len(data) > 0 {
+			r.progress("写入新数据卷", bv.vol.Name)
+			written, err := r.writeVolumes(ctx, data)
+			if err != nil {
+				r.report.Errors = append(r.report.Errors,
+					fmt.Sprintf("写入数据卷 %s 的修复卷失败: %v", bv.vol.Name, err))
+				continue
+			}
+			if err := r.recordRepairedVolumes(ctx, bv, written); err != nil {
+				cleanupWritten(written)
+				r.report.Errors = append(r.report.Errors,
+					fmt.Sprintf("登记数据卷 %s 的修复卷失败: %v", bv.vol.Name, err))
+				continue
+			}
+			bv.repaired = true
+			r.report.RepairedMetadata = append(r.report.RepairedMetadata, bv.vol.Name)
+			r.cleanupOldVolume(ctx, bv, len(remaining) == 0)
+		}
+
+		if len(remaining) > 0 {
+			r.report.UnrecoveredBlocks += len(remaining)
+			msg := fmt.Sprintf("数据卷 %s 有 %d 个块无法从源目录恢复", bv.vol.Name, len(remaining))
+			r.report.Errors = append(r.report.Errors, msg)
+			for _, block := range remaining {
+				refs, err := r.db.ListFilesByBlock(ctx, block.ID)
+				if err != nil {
+					r.warn("查询块 %s 的受影响文件失败: %v", block.Hash, err)
+					continue
+				}
+				for _, ref := range refs {
+					r.report.UnrecoverableFiles = append(r.report.UnrecoverableFiles, ref.Path)
+				}
+			}
+		}
+		bv.good = nil
+	}
+	r.report.UnrecoverableFiles = uniqueSorted(r.report.UnrecoverableFiles, maxReportItems)
+	return nil
+}
+
+// recoverFromSource 扫描源目录，按原块大小重新切块，收集哈希匹配的块。
+func (r *runner) recoverFromSource(ctx context.Context, wanted map[string]index.Block) (map[string][]byte, error) {
+	entries, warnings, err := scan.Scan(ctx, scan.Options{
+		SourcePath: r.task.SourcePath,
+		Depth:      r.task.Depth,
+		Filters:    r.task.Filters,
+		TaskID:     "",
+	})
+	for _, warning := range warnings {
+		r.warn("扫描源目录: %s", warning)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	chunker, err := chunk.NewChunker(r.task.Blocksize)
+	if err != nil {
+		return nil, err
+	}
+	recovered := make(map[string][]byte)
+	allFound := func() bool {
+		return len(recovered) >= len(wanted)
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return recovered, err
+		}
+		if allFound() {
+			break
+		}
+		if entry.Meta.Type != "file" {
+			continue
+		}
+		path := filepath.Join(r.task.SourcePath, filepath.FromSlash(entry.Path))
+		content, readErr := chunker.Stream(ctx, path, func(ref core.BlockRef, data []byte) error {
+			if _, ok := wanted[ref.Hash]; !ok {
+				return nil
+			}
+			if _, exists := recovered[ref.Hash]; !exists {
+				recovered[ref.Hash] = append([]byte(nil), data...)
+			}
+			return nil
+		})
+		if readErr != nil {
+			r.warn("读取源文件 %s 失败: %v", entry.Path, readErr)
+			continue
+		}
+		for _, list := range content.BlockLists {
+			if _, ok := wanted[list.Ref.Hash]; !ok {
+				continue
+			}
+			if _, exists := recovered[list.Ref.Hash]; !exists {
+				recovered[list.Ref.Hash] = append([]byte(nil), list.Data...)
+			}
+		}
+	}
+	return recovered, nil
+}
+
+// writeVolumes 把块写成若干新 dblock，并为每个 dblock 生成 dindex。
+func (r *runner) writeVolumes(ctx context.Context, data map[string][]byte) ([]writtenVolume, error) {
+	hashes := sortedHashes(data)
+	written := make([]writtenVolume, 0)
+	var writer *volume.BlockWriter
+	var currentHashes []string
+	var currentLists map[string][]byte
+
+	seal := func() error {
+		if writer == nil {
+			return nil
+		}
+		sealed, err := writer.Seal()
+		if err != nil {
+			if errors.Is(err, volume.ErrNoBlocks) {
+				writer = nil
+				return nil
+			}
+			return err
+		}
+		indexVol, err := volume.WriteIndexVolume(volume.WriteIndexOptions{
+			TargetDir:   r.task.TargetPath,
+			TaskID:      r.task.ID,
+			Blocksize:   r.task.Blocksize,
+			SourceOS:    fsutil.OSName(),
+			Now:         r.now,
+			BlockVolume: *sealed,
+			Blocks:      writer.Blocks(),
+			ListItems:   currentLists,
+		})
+		if err != nil {
+			_ = os.Remove(sealed.Path)
+			return err
+		}
+		written = append(written, writtenVolume{
+			blocks: *sealed,
+			index:  *indexVol,
+			hashes: append([]string(nil), currentHashes...),
+		})
+		writer = nil
+		currentHashes = nil
+		currentLists = make(map[string][]byte)
+		return nil
+	}
+
+	for _, hash := range hashes {
+		if err := ctx.Err(); err != nil {
+			cleanupWritten(written)
+			return nil, err
+		}
+		if writer == nil {
+			var err error
+			writer, err = volume.NewBlockWriter(volume.BlockWriterOptions{
+				TargetDir:  r.task.TargetPath,
+				TaskID:     r.task.ID,
+				Blocksize:  r.task.Blocksize,
+				DblockSize: r.task.DblockSize,
+				SourceOS:   fsutil.OSName(),
+				Now:        r.now,
+			})
+			if err != nil {
+				cleanupWritten(written)
+				return nil, err
+			}
+			currentLists = make(map[string][]byte)
+		}
+		if err := writer.Add(hash, data[hash]); err != nil {
+			_ = writer.Abort()
+			cleanupWritten(written)
+			return nil, err
+		}
+		currentHashes = append(currentHashes, hash)
+		if r.blocklistHashes[hash] {
+			currentLists[hash] = append([]byte(nil), data[hash]...)
+		}
+		if writer.ShouldSeal() {
+			if err := seal(); err != nil {
+				cleanupWritten(written)
+				return nil, err
+			}
+		}
+	}
+	if err := seal(); err != nil {
+		cleanupWritten(written)
+		return nil, err
+	}
+	return written, nil
+}
+
+// recordRepairedVolumes 在索引事务中登记新卷并把迁移块的 volume_id 指向新卷。
+func (r *runner) recordRepairedVolumes(ctx context.Context, bv *blockVolumeState, written []writtenVolume) error {
+	byHash := make(map[string]index.Block, len(bv.blocks))
+	for _, block := range bv.blocks {
+		byHash[block.Hash] = block
+	}
+	createdAt := r.now().UTC().Format(time.RFC3339)
+
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	for i := range written {
+		item := &written[i]
+		blockVol := &index.RemoteVolume{
+			Name:      item.blocks.Name,
+			Type:      "blocks",
+			Size:      item.blocks.Size,
+			Hash:      item.blocks.Hash,
+			State:     "uploaded",
+			CreatedAt: createdAt,
+		}
+		if err := tx.InsertVolume(ctx, blockVol); err != nil {
+			return err
+		}
+		indexVol := &index.RemoteVolume{
+			Name:      item.index.Name,
+			Type:      "index",
+			Size:      item.index.Size,
+			Hash:      item.index.Hash,
+			State:     "uploaded",
+			CreatedAt: createdAt,
+		}
+		if err := tx.InsertVolume(ctx, indexVol); err != nil {
+			return err
+		}
+		if err := tx.InsertIndexBlockLink(ctx, indexVol.ID, blockVol.ID); err != nil {
+			return err
+		}
+		for _, hash := range item.hashes {
+			block, ok := byHash[hash]
+			if !ok {
+				return fmt.Errorf("新卷包含未知块 %s", hash)
+			}
+			if err := tx.UpdateBlockVolume(ctx, block.ID, blockVol.ID); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// cleanupOldVolume 在全部块迁移完成后删除旧卷记录并隔离旧文件；部分恢复时
+// 只记录警告，保留旧记录供后续继续修复。
+func (r *runner) cleanupOldVolume(ctx context.Context, bv *blockVolumeState, complete bool) {
+	if !complete {
+		r.warn("数据卷 %s 仍有未恢复的块，保留旧卷记录以便后续修复", bv.vol.Name)
+		return
+	}
+	for _, iv := range bv.indexVolumes {
+		if err := r.removeIndexVolume(ctx, iv); err != nil {
+			r.warn("清理数据卷 %s 的旧索引卷 %s 失败: %v", bv.vol.Name, iv.Name, err)
+		}
+	}
+	if err := r.db.DeleteVolume(ctx, bv.vol.ID); err != nil && !errors.Is(err, index.ErrNotFound) {
+		r.warn("删除旧数据卷记录 %s 失败: %v", bv.vol.Name, err)
+	}
+	if bv.path != "" {
+		if err := quarantineFile(bv.path); err != nil {
+			r.warn("隔离旧数据卷 %s 失败: %v", bv.vol.Name, err)
+		}
+	}
+}
+
+func cleanupWritten(written []writtenVolume) {
+	for _, item := range written {
+		_ = os.Remove(item.blocks.Path)
+		_ = os.Remove(item.index.Path)
+	}
+}
+
+func uniqueSorted(values []string, limit int) []string {
+	set := make(map[string]bool, len(values))
+	for _, value := range values {
+		if value != "" {
+			set[value] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for value := range set {
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
