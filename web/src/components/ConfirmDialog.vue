@@ -35,25 +35,27 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="modal-backdrop" @click.self="emit('cancel')">
-      <div class="modal" role="dialog" aria-modal="true" :aria-label="title">
-        <h3 class="modal-title">{{ title }}</h3>
-        <p class="modal-message">{{ message }}</p>
-        <div class="modal-actions">
-          <button type="button" class="btn btn-ghost" :disabled="busy" @click="emit('cancel')">
-            {{ cancelText }}
-          </button>
-          <button
-            type="button"
-            class="btn"
-            :class="danger ? 'btn-danger' : 'btn-primary'"
-            :disabled="busy"
-            @click="emit('confirm')"
-          >
-            {{ busy ? '处理中…' : confirmText }}
-          </button>
+    <Transition name="dialog">
+      <div v-if="open" class="modal-backdrop" @click.self="emit('cancel')">
+        <div class="modal" role="dialog" aria-modal="true" :aria-label="title">
+          <h3 class="modal-title">{{ title }}</h3>
+          <p class="modal-message">{{ message }}</p>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" :disabled="busy" @click="emit('cancel')">
+              {{ cancelText }}
+            </button>
+            <button
+              type="button"
+              class="btn"
+              :class="danger ? 'btn-danger' : 'btn-primary'"
+              :disabled="busy"
+              @click="emit('confirm')"
+            >
+              {{ busy ? '处理中…' : confirmText }}
+            </button>
+          </div>
         </div>
       </div>
-    </div>
+    </Transition>
   </Teleport>
 </template>

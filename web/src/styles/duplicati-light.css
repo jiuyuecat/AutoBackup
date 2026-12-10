@@ -1109,6 +1109,10 @@ html[data-theme="light"] .task-item {
   background: var(--panel);
 }
 
+html[data-theme="light"] .task-item:hover {
+  box-shadow: 0 4px 14px rgba(16, 24, 40, 0.08);
+}
+
 html[data-theme="light"] .task-head:hover {
   background: #f7f8fa;
 }

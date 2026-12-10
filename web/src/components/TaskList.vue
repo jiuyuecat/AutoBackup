@@ -31,10 +31,16 @@ const emit = defineEmits<{
   (e: 'logs', id: string): void
 }>()
 
-const expandedId = ref('')
+const expandedIds = ref<string[]>([])
+
+function isExpanded(id: string): boolean {
+  return expandedIds.value.includes(id)
+}
 
 function toggle(id: string): void {
-  expandedId.value = expandedId.value === id ? '' : id
+  expandedIds.value = isExpanded(id)
+    ? expandedIds.value.filter((item) => item !== id)
+    : [...expandedIds.value, id]
 }
 
 function canCancel(row: TaskRow): boolean {
@@ -77,13 +83,13 @@ function percentOf(id: string): number {
       v-for="row in rows"
       :key="row.id"
       class="task-item"
-      :class="{ open: expandedId === row.id, disabled: !row.enabled }"
+      :class="{ open: isExpanded(row.id), disabled: !row.enabled }"
     >
       <div class="task-head">
         <button
           type="button"
           class="task-toggle"
-          :aria-expanded="expandedId === row.id"
+          :aria-expanded="isExpanded(row.id)"
           :aria-controls="`task-panel-${row.id}`"
           @click="toggle(row.id)"
         >
@@ -192,9 +198,9 @@ function percentOf(id: string): number {
           <button
             type="button"
             class="task-expand"
-            :aria-expanded="expandedId === row.id"
+            :aria-expanded="isExpanded(row.id)"
             :aria-controls="`task-panel-${row.id}`"
-            :aria-label="expandedId === row.id ? `收起任务 ${row.name}` : `展开任务 ${row.name}`"
+            :aria-label="isExpanded(row.id) ? `收起任务 ${row.name}` : `展开任务 ${row.name}`"
             @click="toggle(row.id)"
           >
             <AppIcon name="chevron-down" :size="18" class="task-chevron" />
@@ -203,12 +209,17 @@ function percentOf(id: string): number {
       </div>
 
       <div
-        v-if="expandedId === row.id"
-        :id="`task-panel-${row.id}`"
-        class="task-body"
-        role="region"
-        :aria-label="`${row.name} 任务详情`"
+        class="task-body-shell"
+        :class="{ open: isExpanded(row.id) }"
+        :aria-hidden="!isExpanded(row.id)"
       >
+        <div class="task-body-clip">
+          <div
+            :id="`task-panel-${row.id}`"
+            class="task-body"
+            role="region"
+            :aria-label="`${row.name} 任务详情`"
+          >
         <dl class="task-config">
           <div>
             <dt>计划</dt>
@@ -281,8 +292,9 @@ function percentOf(id: string): number {
           <AppIcon name="loader" :size="13" />
           任务已排队，等待调度器开始…
         </div>
+          </div>
+        </div>
       </div>
-
     </article>
 
     <div v-if="rows.length === 0" class="tasklist-empty empty">没有可显示的任务。</div>
@@ -307,6 +319,14 @@ function percentOf(id: string): number {
   border: 1px solid var(--border-soft);
   border-radius: 8px;
   background: var(--panel);
+  transition:
+    border-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.task-item:hover {
+  border-color: var(--border);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
 }
 
 .task-head {
@@ -452,6 +472,21 @@ function percentOf(id: string): number {
   transform: rotate(180deg);
 }
 
+.task-body-shell {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.32s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.task-body-shell.open {
+  grid-template-rows: 1fr;
+}
+
+.task-body-clip {
+  min-height: 0;
+  overflow: hidden;
+}
+
 .task-body {
   display: flex;
   flex-direction: column;
@@ -459,6 +494,16 @@ function percentOf(id: string): number {
   padding: 12px 14px 14px 58px;
   border-top: 1px solid var(--border-soft);
   background: #222224;
+  opacity: 0;
+  transform: translateY(-4px);
+  transition:
+    opacity 0.2s ease,
+    transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.task-body-shell.open .task-body {
+  opacity: 1;
+  transform: none;
 }
 
 .task-actions {
@@ -493,6 +538,14 @@ function percentOf(id: string): number {
   font-size: 12.5px;
   white-space: nowrap;
   cursor: pointer;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
+}
+
+.task-action:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .task-action :deep(.app-icon) {

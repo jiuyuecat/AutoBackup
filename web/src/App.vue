@@ -140,7 +140,11 @@ onBeforeUnmount(() => {
 
       <main class="app-main" :class="{ 'app-main-fixed': isViewportPage }">
         <BannerView v-if="store.banner" :banner="store.banner" @close="clearBanner" />
-        <RouterView />
+        <RouterView v-slot="{ Component }">
+          <Transition name="page" appear>
+            <component :is="Component" :key="route.path" />
+          </Transition>
+        </RouterView>
       </main>
     </div>
 

@@ -53,13 +53,14 @@ onMounted(() => {
 
 <template>
   <div class="notification-center">
-    <section
-      v-if="open"
-      id="notification-panel"
-      class="notification-panel"
-      role="dialog"
-      aria-label="通知"
-    >
+    <Transition name="notification-panel">
+      <section
+        v-if="open"
+        id="notification-panel"
+        class="notification-panel"
+        role="dialog"
+        aria-label="通知"
+      >
       <header class="notification-head">
         <div class="notification-title">
           <AppIcon name="bell" :size="15" />
@@ -88,7 +89,8 @@ onMounted(() => {
       <footer v-if="warnings.length > 0" class="notification-foot">
         <button type="button" class="notification-dismiss" @click="close">全部关闭</button>
       </footer>
-    </section>
+      </section>
+    </Transition>
 
     <div class="notification-buttons">
       <RouterLink
@@ -193,6 +195,20 @@ onMounted(() => {
   background: var(--panel);
   color: var(--text);
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.5);
+  transform-origin: bottom right;
+}
+
+.notification-panel-enter-active,
+.notification-panel-leave-active {
+  transition:
+    opacity 0.18s ease,
+    transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.notification-panel-enter-from,
+.notification-panel-leave-to {
+  opacity: 0;
+  transform: translateY(8px) scale(0.98);
 }
 
 .notification-head {
