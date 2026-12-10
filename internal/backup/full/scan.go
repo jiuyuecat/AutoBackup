@@ -6,78 +6,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"unicode/utf8"
-
-	"autobackup/internal/config"
 )
-
-// filterSet 是编译后的过滤器正则集合。
-//
-// include/exclude 语义与 reference/autobackup/core/engine.py 一致：正则使用
-// “查找”而非整串匹配（Python re.search / Go MatchString），区分大小写；匹配
-// 对象是相对源目录、以 "/" 分隔的文件路径；只作用于文件，不过滤目录。
-// exclude_dir 单独作用于目录：匹配对象是相对源目录、以 "/" 分隔且无结尾
-// "/" 的目录路径，命中后整棵子树不扫描、不写入 zip。
-type filterSet struct {
-	include     []*regexp.Regexp
-	exclude     []*regexp.Regexp
-	excludeDirs []*regexp.Regexp
-}
-
-func compileFilters(filters []config.Filter) (*filterSet, error) {
-	set := &filterSet{}
-	for _, filter := range filters {
-		re, err := regexp.Compile(filter.Pattern)
-		if err != nil {
-			return nil, fmt.Errorf("过滤器正则无效 %q: %w", filter.Pattern, err)
-		}
-		switch filter.Kind {
-		case config.FilterKindInclude:
-			set.include = append(set.include, re)
-		case config.FilterKindExclude:
-			set.exclude = append(set.exclude, re)
-		case config.FilterKindExcludeDir:
-			set.excludeDirs = append(set.excludeDirs, re)
-		default:
-			return nil, fmt.Errorf("过滤器类型无效 %q：必须是 include、exclude 或 exclude_dir", filter.Kind)
-		}
-	}
-	return set, nil
-}
-
-// match 判断相对路径的文件是否应被备份。
-func (f *filterSet) match(relPath string) bool {
-	if len(f.include) > 0 {
-		matched := false
-		for _, re := range f.include {
-			if re.MatchString(relPath) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-	}
-	for _, re := range f.exclude {
-		if re.MatchString(relPath) {
-			return false
-		}
-	}
-	return true
-}
-
-// excludeDir 报告相对目录路径是否命中 exclude_dir。调用方只在处理目录
-// 条目时使用；源目录根（relDir == ""）由调用方保证不检查。
-func (f *filterSet) excludeDir(relDir string) bool {
-	for _, re := range f.excludeDirs {
-		if re.MatchString(relDir) {
-			return true
-		}
-	}
-	return false
-}
 
 type scanStats struct {
 	files int64

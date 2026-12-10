@@ -319,6 +319,64 @@ func (v *verifier) findBlockByHash(hash string) (index.Block, bool, error) {
 	return block, ok, nil
 }
 
+// verifyBlockKey 定位一个 dblock 内的块条目。缓存按卷名 + 块哈希区分，避免
+// 索引库中同一哈希出现在多个卷时误用别处读到的内容。
+type verifyBlockKey struct {
+	volume string
+	hash   string
+}
+
+// blockListContentHook 在 checkBlockListContents 取得 blocklist 块内容后调用，
+// source 为 "cache"（复用 checkDBlock 已读取的内容）或 "disk"（BlockReader
+// 回退读取）；仅本包测试用于确认 blocklist 块没有被重复读取。
+var blockListContentHook func(source, hash string)
+
+// collectBlockListHashes 在 checkDBlock 读取卷之前登记本次 run 需要复核内容的
+// blocklist 块。只登记确实会进入内容比对的块，避免缓存无关数据。
+func (v *verifier) collectBlockListHashes(infos map[int64]*verifyBlockSetInfo) {
+	if v.blocksize <= 0 {
+		return
+	}
+	for _, info := range infos {
+		if !info.complete || len(info.blockListHashes) == 0 || len(info.blocks) == 0 {
+			continue
+		}
+		rawLen := int64(len(info.blocks)) * sha256.Size
+		for i := range info.blockListHashes {
+			h := &info.blockListHashes[i]
+			if !verifyValidHash(h.Hash) {
+				continue
+			}
+			if _, ok := info.blockListBlocks[h.Idx]; !ok {
+				continue
+			}
+			if int64(h.Idx)*v.blocksize >= rawLen {
+				continue
+			}
+			v.blockListHashes[h.Hash] = true
+		}
+	}
+}
+
+// cacheBlockListContent 保存 checkDBlock 已读取并校验通过的 blocklist 块内容。
+// 只有本次 run 需要复核的 blocklist 块会被保留，普通数据块读完即丢。
+func (v *verifier) cacheBlockListContent(volumeName, hash string, data []byte) {
+	if !v.blockListHashes[hash] {
+		return
+	}
+	v.cacheMu.Lock()
+	v.blockListCache[verifyBlockKey{volume: volumeName, hash: hash}] = data
+	v.cacheMu.Unlock()
+}
+
+// cachedBlockListContent 取得本次 run 已缓存的 blocklist 块内容。
+func (v *verifier) cachedBlockListContent(volumeName, hash string) ([]byte, bool) {
+	v.cacheMu.Lock()
+	data, ok := v.blockListCache[verifyBlockKey{volume: volumeName, hash: hash}]
+	v.cacheMu.Unlock()
+	return data, ok
+}
+
 // checkBlockListContents 复核 blocklist 块内容是否等于按顺序拼接的数据块哈希。
 func (v *verifier) checkBlockListContents(infos map[int64]*verifyBlockSetInfo) error {
 	ids := make([]int64, 0, len(infos))
@@ -327,13 +385,15 @@ func (v *verifier) checkBlockListContents(infos map[int64]*verifyBlockSetInfo) e
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
-	// 整个校验 run 共用一个块读取器：blocklist 块通常集中在少数 dblock 上，
-	// 逐块 volume.ReadBlock 会反复打开 zip、解析中央目录。
-	reader, err := volume.NewBlockReader(v.target)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = reader.Close() }()
+	// checkDBlock 已读取全部块内容，命中缓存时无需再打开 zip。整个 run 共用
+	// 一个块读取器兜底：blocklist 块通常集中在少数 dblock 上，逐块
+	// volume.ReadBlock 会反复打开 zip、解析中央目录。
+	var reader *volume.BlockReader
+	defer func() {
+		if reader != nil {
+			_ = reader.Close()
+		}
+	}()
 
 	for _, id := range ids {
 		if err := v.checkCtx(); err != nil {
@@ -383,6 +443,26 @@ func (v *verifier) checkBlockListContents(infos map[int64]*verifyBlockSetInfo) e
 			}
 			if _, ok := v.volumePath(vol.Name); !ok {
 				continue
+			}
+			if data, ok := v.cachedBlockListContent(vol.Name, h.Hash); ok {
+				if blockListContentHook != nil {
+					blockListContentHook("cache", h.Hash)
+				}
+				if !bytes.Equal(data, expected) {
+					v.errorf("blocklist 块 %s 的内容与块序列 %d 的数据块哈希序列不一致", h.Hash, info.id)
+				}
+				continue
+			}
+
+			if reader == nil {
+				var err error
+				reader, err = volume.NewBlockReader(v.target)
+				if err != nil {
+					return err
+				}
+			}
+			if blockListContentHook != nil {
+				blockListContentHook("disk", h.Hash)
 			}
 			data, err := reader.ReadBlock(vol.Name, h.Hash)
 			if err != nil {

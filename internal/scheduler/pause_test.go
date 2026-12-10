@@ -5,6 +5,74 @@ import (
 	"time"
 )
 
+// TestPauseOwnersAreIndependent 验证多个 owner 的暂停引用互相独立：
+// 任一 owner 持有时保持暂停，只有最后一个释放后才恢复；重复获取幂等。
+func TestPauseOwnersAreIndependent(t *testing.T) {
+	clock := newFakeClock(at(2026, 12, 8, 10, 0))
+	scheduler := New(testOptions(newTestStore(t), clock, newChannelRunner()))
+
+	if scheduler.Paused() {
+		t.Fatal("初始状态不应暂停")
+	}
+
+	scheduler.AcquirePause("repair")
+	if !scheduler.Paused() {
+		t.Fatal("repair 获取暂停后 Paused 应为 true")
+	}
+	scheduler.AcquirePause("repair")
+	if !scheduler.Paused() {
+		t.Fatal("重复获取同一 owner 不应改变暂停状态")
+	}
+
+	scheduler.AcquirePause("restore")
+	scheduler.ReleasePause("repair")
+	if !scheduler.Paused() {
+		t.Fatal("restore 仍持有暂停时 Paused 应为 true")
+	}
+
+	scheduler.ReleasePause("unknown")
+	if !scheduler.Paused() {
+		t.Fatal("释放未持有的 owner 不应影响其他暂停引用")
+	}
+
+	scheduler.ReleasePause("restore")
+	if scheduler.Paused() {
+		t.Fatal("最后一个 owner 释放后 Paused 应为 false")
+	}
+	scheduler.ReleasePause("repair")
+	if scheduler.Paused() {
+		t.Fatal("重复释放不应改变暂停状态")
+	}
+}
+
+// TestPauseResumeManualOwner 验证 Pause/Resume 是 owner="manual" 的兼容
+// 包装：Resume 只释放 manual 引用，不会提前恢复其他 owner 的暂停。
+func TestPauseResumeManualOwner(t *testing.T) {
+	clock := newFakeClock(at(2026, 12, 8, 10, 0))
+	scheduler := New(testOptions(newTestStore(t), clock, newChannelRunner()))
+
+	scheduler.Pause()
+	if !scheduler.Paused() {
+		t.Fatal("Pause 后 Paused 应为 true")
+	}
+	scheduler.Pause()
+	scheduler.AcquirePause("restore")
+	scheduler.Resume()
+	if !scheduler.Paused() {
+		t.Fatal("Resume 只应释放 manual 引用，restore 仍持有暂停")
+	}
+	scheduler.ReleasePause("restore")
+	if scheduler.Paused() {
+		t.Fatal("restore 释放后 Paused 应为 false")
+	}
+
+	// 未持有时 Resume 是空操作。
+	scheduler.Resume()
+	if scheduler.Paused() {
+		t.Fatal("空 Resume 不应改变暂停状态")
+	}
+}
+
 // TestPauseBlocksAutoTriggerAndEnqueue 验证暂停期间不触发、不可手动入队，
 // Resume 后已到点的任务立即恢复执行。
 func TestPauseBlocksAutoTriggerAndEnqueue(t *testing.T) {

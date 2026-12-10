@@ -80,6 +80,8 @@ const canceling = ref(false)
 
 let pollTimer: number | undefined
 let versionRequest = 0
+/** 每次换作业、取消或重置都递增；响应回来时与当前值不一致即丢弃。 */
+let jobGeneration = 0
 
 const isCustomSource = computed(() => taskId.value.startsWith('custom:'))
 const taskReady = computed(() => {
@@ -379,9 +381,13 @@ function buildPayload(): RestoreRequest | null {
 
 function startPolling(delay: number): void {
   stopPolling()
+  const id = jobId.value
+  const generation = jobGeneration
+  if (id === '') return
   pollTimer = window.setTimeout(() => {
     pollTimer = undefined
-    void pollJob()
+    if (generation !== jobGeneration || jobId.value !== id) return
+    void pollJob(generation)
   }, delay)
 }
 
@@ -392,20 +398,22 @@ function stopPolling(): void {
   }
 }
 
-async function pollJob(): Promise<void> {
+async function pollJob(generation: number): Promise<void> {
   const id = jobId.value
   if (id === '') return
+  if (generation !== jobGeneration) return
   try {
     const current = await getRestoreJob(id)
-    if (jobId.value !== id) return
+    if (generation !== jobGeneration || jobId.value !== id) return
     job.value = current
     jobError.value = ''
     if (!isTerminalJobStatus(current.status)) {
       startPolling(500)
     }
   } catch (err) {
-    if (jobId.value !== id) return
+    if (generation !== jobGeneration || jobId.value !== id) return
     if (err instanceof ApiError && err.status === 404) {
+      jobGeneration += 1
       stopPolling()
       jobId.value = ''
       job.value = null
@@ -447,6 +455,7 @@ async function startJob(): Promise<void> {
   jobError.value = ''
   try {
     const id = await startRestore(taskId.value, payload)
+    jobGeneration += 1
     jobId.value = id
     job.value = null
     step.value = steps.length - 1
@@ -461,26 +470,39 @@ async function startJob(): Promise<void> {
 
 async function cancelJob(): Promise<void> {
   if (!jobActive.value || canceling.value) return
+  const id = jobId.value
+  if (id === '') return
   canceling.value = true
   jobError.value = ''
+  // 取消前发出的轮询响应可能带回 running 快照，必须整批作废。
+  jobGeneration += 1
+  stopPolling()
+  const generation = jobGeneration
   try {
-    await cancelRestore(jobId.value)
+    await cancelRestore(id)
+    if (generation !== jobGeneration || jobId.value !== id) return
     startPolling(250)
   } catch (err) {
+    if (generation !== jobGeneration || jobId.value !== id) return
     if (err instanceof ApiError && err.status === 404) {
+      canceling.value = false
+      jobGeneration += 1
       stopPolling()
       jobId.value = ''
       job.value = null
       jobError.value = `恢复任务不存在或已过期：${messageOf(err)}`
     } else {
       jobError.value = `取消恢复失败：${messageOf(err)}`
+      // 取消失败后作业仍在运行，恢复进度轮询。
+      startPolling(500)
     }
   } finally {
-    canceling.value = false
+    if (generation === jobGeneration) canceling.value = false
   }
 }
 
 function resetWizard(): void {
+  jobGeneration += 1
   stopPolling()
   jobId.value = ''
   job.value = null
@@ -511,6 +533,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  jobGeneration += 1
   stopPolling()
 })
 </script>

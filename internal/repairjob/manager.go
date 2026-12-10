@@ -95,8 +95,8 @@ type Manager struct {
 	lifecycle context.Context
 	started   bool
 	closed    bool
-	// pausedScheduler 表示当前暂停是管理器为校验/修复作业造成的，结束时只
-	// 恢复自己暂停的调度器。
+	// pausedScheduler 表示本管理器是否持有 "repair" 暂停引用；为 true 时
+	// 调度器可能同时被其他 owner 暂停，释放只移除本管理器的引用。
 	pausedScheduler bool
 	notify          chan struct{}
 }
@@ -697,19 +697,17 @@ func (m *Manager) unlockTask(lock fsutil.Lock) {
 	}
 }
 
-// pauseSchedulerLocked 暂停调度器；调用方必须持有 m.mu。
-//
-// 调度器可能已被恢复作业管理器暂停，此时不记录为本管理器造成的暂停，
-// 避免本管理器结束时错误地恢复调度器。
+// pauseSchedulerLocked 以 "repair" owner 暂停调度器；调用方必须持有 m.mu。
 func (m *Manager) pauseSchedulerLocked() {
-	if m.sched == nil || m.pausedScheduler || m.sched.Paused() {
+	if m.sched == nil || m.pausedScheduler {
 		return
 	}
-	m.sched.Pause()
+	m.sched.AcquirePause("repair")
 	m.pausedScheduler = true
 }
 
-// resumeIfIdleLocked 在没有排队/运行中的校验修复作业时恢复调度器。
+// resumeIfIdleLocked 在没有排队/运行中的校验修复作业时释放 "repair" 暂停
+// 引用；其他 owner 仍持有时调度器保持暂停。
 func (m *Manager) resumeIfIdleLocked() {
 	if m.sched == nil || !m.pausedScheduler {
 		return
@@ -719,7 +717,7 @@ func (m *Manager) resumeIfIdleLocked() {
 			return
 		}
 	}
-	m.sched.Resume()
+	m.sched.ReleasePause("repair")
 	m.pausedScheduler = false
 }
 

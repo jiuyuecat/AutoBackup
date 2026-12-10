@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // --------------------------------- blockset ---------------------------------
@@ -276,4 +277,165 @@ func scanBlock(scanner interface{ Scan(dest ...any) error }) (*Block, error) {
 		return nil, err
 	}
 	return &b, nil
+}
+
+// ---------------------------- 批量读取块序列内容 ----------------------------
+
+// blockSetBatchLimit 是 IN 查询单批的最大 ID 数，远低于 SQLite 的参数上限，
+// 同时避免生成的 SQL 过长。
+const blockSetBatchLimit = 500
+
+// GetBlockSetContents 批量读取一组 blockset 的完整块信息，返回以 blockset ID
+// 为键的 map。ids 为空时直接返回空 map；非正数 ID 与重复 ID 会被忽略；不存在
+// 的 ID 不会出现在结果中，调用方按 GetBlockSet 的 ErrNotFound 语义处理。
+//
+// 查询次数只与批次数量有关：每批固定执行 blockset、blocklisthash、blocksetentry
+// 三条查询，不会随文件数量增长。空块序列没有数据块，跳过 blocksetentry 查询。
+func (q *Queries) GetBlockSetContents(ctx context.Context, ids []int64) (map[int64]*BlockSetContent, error) {
+	contents := make(map[int64]*BlockSetContent)
+	unique := uniqueBlockSetIDs(ids)
+	if len(unique) == 0 {
+		return contents, nil
+	}
+
+	for start := 0; start < len(unique); start += blockSetBatchLimit {
+		end := start + blockSetBatchLimit
+		if end > len(unique) {
+			end = len(unique)
+		}
+		if err := q.loadBlockSetContents(ctx, unique[start:end], contents); err != nil {
+			return nil, err
+		}
+	}
+	return contents, nil
+}
+
+// loadBlockSetContents 读取一批（不超过 blockSetBatchLimit 个）blockset。
+func (q *Queries) loadBlockSetContents(ctx context.Context, ids []int64, contents map[int64]*BlockSetContent) error {
+	placeholders, args := inPlaceholders(ids)
+
+	rows, err := q.q.QueryContext(ctx,
+		`SELECT id, length, full_hash FROM blockset WHERE id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return fmt.Errorf("批量读取块序列失败: %w", err)
+	}
+	for rows.Next() {
+		var bs BlockSet
+		if err := rows.Scan(&bs.ID, &bs.Length, &bs.FullHash); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("批量读取块序列失败: %w", err)
+		}
+		contents[bs.ID] = &BlockSetContent{BlockSet: bs}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("批量读取块序列失败: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("关闭块序列批量查询失败: %w", err)
+	}
+
+	rows, err = q.q.QueryContext(ctx,
+		`SELECT blockset_id, idx, hash FROM blocklisthash
+		 WHERE blockset_id IN (`+placeholders+`) ORDER BY blockset_id, idx`, args...)
+	if err != nil {
+		return fmt.Errorf("批量读取 blocklist 哈希失败: %w", err)
+	}
+	for rows.Next() {
+		var (
+			blockSetID int64
+			idx        int
+			hash       string
+		)
+		if err := rows.Scan(&blockSetID, &idx, &hash); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("批量读取 blocklist 哈希失败: %w", err)
+		}
+		if content := contents[blockSetID]; content != nil {
+			content.ListHashes = append(content.ListHashes, hash)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("批量读取 blocklist 哈希失败: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("关闭 blocklist 哈希批量查询失败: %w", err)
+	}
+
+	// 空块序列没有数据块，不需要查询 blocksetentry。
+	entryIDs := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if content := contents[id]; content != nil && content.BlockSet.Length > 0 {
+			entryIDs = append(entryIDs, id)
+		}
+	}
+	if len(entryIDs) == 0 {
+		return nil
+	}
+
+	entryPlaceholders, entryArgs := inPlaceholders(entryIDs)
+	rows, err = q.q.QueryContext(ctx,
+		`SELECT e.blockset_id, e.idx, b.id, b.hash, b.size, b.volume_id
+		 FROM blocksetentry e
+		 JOIN block b ON b.id = e.block_id
+		 WHERE e.blockset_id IN (`+entryPlaceholders+`)
+		 ORDER BY e.blockset_id, e.idx`, entryArgs...)
+	if err != nil {
+		return fmt.Errorf("批量读取块序列条目失败: %w", err)
+	}
+	for rows.Next() {
+		var (
+			blockSetID int64
+			idx        int
+			block      Block
+		)
+		if err := rows.Scan(&blockSetID, &idx, &block.ID, &block.Hash, &block.Size, &block.VolumeID); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("批量读取块序列条目失败: %w", err)
+		}
+		if content := contents[blockSetID]; content != nil {
+			content.Entries = append(content.Entries, BlockSetBlock{Idx: idx, Block: block})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("批量读取块序列条目失败: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("关闭块序列条目批量查询失败: %w", err)
+	}
+	return nil
+}
+
+// uniqueBlockSetIDs 过滤非正数 ID 并去重，保持首次出现的顺序。
+func uniqueBlockSetIDs(ids []int64) []int64 {
+	seen := make(map[int64]struct{}, len(ids))
+	unique := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	return unique
+}
+
+// inPlaceholders 生成 n 个逗号分隔的 ? 以及对应参数。
+func inPlaceholders(ids []int64) (string, []any) {
+	args := make([]any, len(ids))
+	var b strings.Builder
+	b.Grow(len(ids) * 2)
+	for i, id := range ids {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('?')
+		args[i] = id
+	}
+	return b.String(), args
 }

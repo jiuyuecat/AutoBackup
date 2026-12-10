@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"autobackup/internal/backup/incr"
+	"autobackup/internal/backup/incr/repair"
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
+	"autobackup/internal/repairjob"
 	"autobackup/internal/scheduler"
 	"autobackup/internal/state"
 )
@@ -333,6 +335,102 @@ func TestRestoreRejectedWhileBackupRuns(t *testing.T) {
 			t.Fatal("恢复结束后调度器仍处于暂停状态")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestRestoreDoesNotReleaseRepairPause 验证修复作业运行期间提交并完成恢复时，
+// 恢复只释放自己的暂停引用，调度器仍因修复作业保持暂停；修复结束后才恢复。
+func TestRestoreDoesNotReleaseRepairPause(t *testing.T) {
+	h := restorejobNewHarness(t)
+	fullTask := h.task(func(task *config.Task) { task.Type = config.TaskTypeFull })
+	incrTask := h.task(func(task *config.Task) {
+		task.ID = "incr"
+		task.Type = config.TaskTypeIncremental
+		task.TargetPath = filepath.Join(h.root, "incr-backup")
+	})
+	restorejobWriteZip(t, filepath.Join(h.backupDir, fullTask.ID+"_20261208_030000.zip"), map[string][]byte{
+		"a.txt": []byte("alpha"),
+	})
+
+	sched := restorejobStartScheduler(t, h.store, &restorejobGate{
+		started: make(chan string, 4),
+		release: make(chan struct{}),
+	})
+
+	repairStarted := make(chan struct{}, 1)
+	repairRelease := make(chan struct{})
+	rm := repairjob.New(repairjob.Options{
+		DataDir: h.dataDir,
+		Store:   h.store,
+		Sched:   sched,
+		Run: func(ctx context.Context, _ repair.Options) (repair.Report, error) {
+			select {
+			case repairStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-repairRelease:
+				return repair.Report{}, nil
+			case <-ctx.Done():
+				return repair.Report{}, ctx.Err()
+			}
+		},
+	})
+	repairCtx, repairCancel := context.WithCancel(context.Background())
+	if err := rm.Start(repairCtx); err != nil {
+		repairCancel()
+		t.Fatalf("启动修复管理器失败: %v", err)
+	}
+	t.Cleanup(func() {
+		repairCancel()
+		rm.Wait()
+	})
+
+	repairJob, err := rm.Submit(incrTask.ID, repairjob.ModeRepair)
+	if err != nil {
+		t.Fatalf("提交修复作业失败: %v", err)
+	}
+	select {
+	case <-repairStarted:
+	case <-time.After(restorejobTestTimeout):
+		t.Fatal("等待修复作业启动超时")
+	}
+	if !sched.Paused() {
+		t.Fatal("修复作业运行期间调度器应处于暂停状态")
+	}
+
+	m := h.manager(Options{Sched: sched})
+	restorejobStartManager(t, m)
+	restoreDir := filepath.Join(h.root, "restore")
+	job, msg, err := m.Submit(SubmitRequest{TaskID: fullTask.ID, TargetDir: restoreDir})
+	if err != nil {
+		t.Fatalf("修复期间提交恢复失败: %v（%s）", err, msg)
+	}
+	done := restorejobWaitJob(t, m, job.ID)
+	if done.Status != StatusDone {
+		t.Fatalf("恢复作业状态 = %s，错误 %s", done.Status, done.Error)
+	}
+	if !sched.Paused() {
+		t.Fatal("恢复完成后修复作业仍持有暂停，调度器不应恢复")
+	}
+
+	close(repairRelease)
+	deadline := time.Now().Add(restorejobTestTimeout)
+	for {
+		got, ok := rm.Get(repairJob.ID)
+		if !ok {
+			t.Fatalf("修复作业 %s 不存在", repairJob.ID)
+		}
+		if got.Status == repairjob.StatusDone {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("等待修复作业结束超时，当前状态 %s（%s）", got.Status, got.Error)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sched.Paused() {
+		t.Fatal("修复作业结束后调度器应恢复")
 	}
 }
 

@@ -66,6 +66,25 @@ const visibleEntries = computed(() => {
   return props.entries
 })
 
+interface KeyedLogEntry {
+  entry: LogEntry
+  key: string
+}
+
+/**
+ * 用“日期 + 时间 + 级别 + 消息 + 同内容序号”生成稳定 key。
+ * 加载更早日志是在数组头部插入，index key 会让所有行重新渲染并丢失滚动锚点。
+ */
+const keyedEntries = computed<KeyedLogEntry[]>(() => {
+  const seen = new Map<string, number>()
+  return visibleEntries.value.map((entry) => {
+    const base = `${entry.date ?? ''}\u0000${entry.time}\u0000${entry.level}\u0000${entry.msg}`
+    const occurrence = seen.get(base) ?? 0
+    seen.set(base, occurrence + 1)
+    return { entry, key: `${base}\u0000${occurrence}` }
+  })
+})
+
 const hasDate = computed(() =>
   visibleEntries.value.some((entry) => typeof entry.date === 'string' && entry.date !== ''),
 )
@@ -194,20 +213,20 @@ defineExpose({
       @scroll="onBodyScroll"
     >
       <div
-        v-for="(entry, index) in visibleEntries"
-        :key="index"
+        v-for="item in keyedEntries"
+        :key="item.key"
         class="log-line"
         :class="[
           { 'log-line-dated': hasDate },
-          `lvl-${normalizeLogLevel(entry.level)}`,
+          `lvl-${normalizeLogLevel(item.entry.level)}`,
         ]"
       >
-        <span v-if="hasDate" class="log-date">{{ entry.date ?? '' }}</span>
-        <span class="log-time">{{ entry.time }}</span>
-        <span class="log-level" :class="`lvl-${normalizeLogLevel(entry.level)}`">
-          {{ String(entry.level || 'INFO').toUpperCase() }}
+        <span v-if="hasDate" class="log-date">{{ item.entry.date ?? '' }}</span>
+        <span class="log-time">{{ item.entry.time }}</span>
+        <span class="log-level" :class="`lvl-${normalizeLogLevel(item.entry.level)}`">
+          {{ String(item.entry.level || 'INFO').toUpperCase() }}
         </span>
-        <span class="log-msg">{{ entry.msg }}</span>
+        <span class="log-msg">{{ item.entry.msg }}</span>
       </div>
     </div>
     <div v-if="visibleEntries.length === 0" class="empty log-empty">{{ emptyText }}</div>

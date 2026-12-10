@@ -55,6 +55,89 @@ func TestRunValidVersion(t *testing.T) {
 	}
 }
 
+// TestRunReusesBlockListContentAndBlockQueries 一次校验 run 内 blocklist 块内容
+// 只读取一次，每个数据卷的块列表只查询一次，结果与优化前一致。
+func TestRunReusesBlockListContentAndBlockQueries(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{})
+
+	var cacheHits, diskReads int
+	oldContentHook := blockListContentHook
+	blockListContentHook = func(source, hash string) {
+		if hash != env.blockListHash {
+			return
+		}
+		switch source {
+		case "cache":
+			cacheHits++
+		case "disk":
+			diskReads++
+		}
+	}
+	t.Cleanup(func() { blockListContentHook = oldContentHook })
+
+	var queryCounts []int64
+	oldQueryHook := volumeBlocksQueryHook
+	volumeBlocksQueryHook = func(volumeID int64) { queryCounts = append(queryCounts, volumeID) }
+	t.Cleanup(func() { volumeBlocksQueryHook = oldQueryHook })
+
+	report, err := Run(context.Background(), Options{Task: env.task, IndexPath: env.indexPath})
+	if err != nil {
+		t.Fatalf("Run 返回错误: %v", err)
+	}
+	if len(report.Errors) != 0 || len(report.Warnings) != 0 {
+		t.Fatalf("合法版本不应有问题: errors=%v warnings=%v", report.Errors, report.Warnings)
+	}
+	if report.BlocksChecked != env.totalBlocks {
+		t.Fatalf("BlocksChecked = %d，期望 %d", report.BlocksChecked, env.totalBlocks)
+	}
+	if cacheHits != 1 {
+		t.Fatalf("blocklist 块命中内容缓存 %d 次，期望 1", cacheHits)
+	}
+	if diskReads != 0 {
+		t.Fatalf("blocklist 块回退读取 %d 次，期望 0", diskReads)
+	}
+	if len(queryCounts) != 1 {
+		t.Fatalf("按卷查询块列表 %d 次（%v），期望每个数据卷 1 次", len(queryCounts), queryCounts)
+	}
+}
+
+// TestRunTamperedBlockListContent 缓存只在块内容哈希校验通过时生效；blocklist
+// 块被篡改时仍回退到读取器，并报告与优化前相同的错误。
+func TestRunTamperedBlockListContent(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{})
+	entries := verifyReadZipEntries(t, env.dblock.Path)
+	data, ok := entries[env.blockListHash]
+	if !ok {
+		t.Fatalf("数据卷中不存在 blocklist 块 %s", env.blockListHash)
+	}
+	tampered := append([]byte(nil), data...)
+	tampered[0] ^= 0xFF
+	verifyTamperDBlockEntry(t, env.dblock.Path, env.blockListHash, tampered)
+
+	var diskReads int
+	oldHook := blockListContentHook
+	blockListContentHook = func(source, hash string) {
+		if hash == env.blockListHash && source == "disk" {
+			diskReads++
+		}
+	}
+	t.Cleanup(func() { blockListContentHook = oldHook })
+
+	report, err := Run(context.Background(), Options{Task: env.task, IndexPath: env.indexPath})
+	if err != nil {
+		t.Fatalf("Run 返回错误: %v", err)
+	}
+	if !verifyContains(report.Errors, "内容哈希") {
+		t.Fatalf("篡改 blocklist 块应产生内容哈希错误: %v", report.Errors)
+	}
+	if !verifyContains(report.Errors, "读取 blocklist 块") {
+		t.Fatalf("篡改 blocklist 块应产生读取失败错误: %v", report.Errors)
+	}
+	if diskReads != 1 {
+		t.Fatalf("blocklist 块回退读取 %d 次，期望 1", diskReads)
+	}
+}
+
 func TestRunUsesIndexDir(t *testing.T) {
 	env := verifyBuildEnv(t, verifyTestOptions{})
 

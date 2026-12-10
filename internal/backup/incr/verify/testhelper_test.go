@@ -32,15 +32,16 @@ func verifyTestNowFunc() time.Time { return verifyTestNow }
 
 // verifyTestEnv 是一个手工构造的合法增量版本。
 type verifyTestEnv struct {
-	task        config.Task
-	indexPath   string
-	target      string
-	dblock      *volume.SealedVolume
-	dindex      *volume.SealedVolume
-	dlist       *volume.SealedVolume
-	dataBlocks  []core.BlockRef
-	totalBlocks int
-	filesetID   int64
+	task          config.Task
+	indexPath     string
+	target        string
+	dblock        *volume.SealedVolume
+	dindex        *volume.SealedVolume
+	dlist         *volume.SealedVolume
+	dataBlocks    []core.BlockRef
+	blockListHash string
+	totalBlocks   int
+	filesetID     int64
 }
 
 type verifyTestOptions struct {
@@ -305,15 +306,16 @@ func verifyBuildEnv(t *testing.T, opts verifyTestOptions) *verifyTestEnv {
 	closed = true
 
 	return &verifyTestEnv{
-		task:        task,
-		indexPath:   indexPath,
-		target:      target,
-		dblock:      dblock,
-		dindex:      dindex,
-		dlist:       dlist,
-		dataBlocks:  singleBlocks,
-		totalBlocks: len(allRefs),
-		filesetID:   fileset.ID,
+		task:          task,
+		indexPath:     indexPath,
+		target:        target,
+		dblock:        dblock,
+		dindex:        dindex,
+		dlist:         dlist,
+		dataBlocks:    singleBlocks,
+		blockListHash: blockListRef.Hash,
+		totalBlocks:   len(allRefs),
+		filesetID:     fileset.ID,
 	}
 }
 

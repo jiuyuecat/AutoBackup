@@ -31,7 +31,7 @@ func (m *Manager) buildEntry(req SubmitRequest) (*jobEntry, error) {
 	if strings.TrimSpace(req.SourceID) != "" {
 		source, ok := m.GetCustomSource(req.SourceID)
 		if !ok {
-			return nil, errors.New("自定义恢复源不存在或已过期，请重新扫描目录")
+			return nil, errors.New("自定义恢复源不存在，请重新扫描目录")
 		}
 		task = source.Task()
 		indexDir = source.IndexDir

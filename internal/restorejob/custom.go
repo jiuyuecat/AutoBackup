@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"time"
 
 	"autobackup/internal/backup/incr/rebuild"
 	"autobackup/internal/config"
@@ -40,7 +39,6 @@ type CustomSource struct {
 	TaskID    string `json:"task_id"`
 	IndexDir  string `json:"-"` // 增量目录的临时索引目录
 	Signature string `json:"-"`
-	CreatedAt time.Time
 }
 
 // Task 返回供恢复引擎使用的合成任务；只填恢复所需字段。
@@ -116,7 +114,6 @@ func (m *Manager) ScanCustomSource(ctx context.Context, path string) (CustomSour
 		Kind:      scan.kind,
 		TaskID:    scan.taskID,
 		Signature: scan.signature,
-		CreatedAt: m.now(),
 	}
 	if scan.kind == config.TaskTypeIncremental {
 		// 缓存目录按 token+签名版本化：重扫同一目录时新缓存写入新目录，

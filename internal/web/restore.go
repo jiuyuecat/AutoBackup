@@ -126,7 +126,7 @@ func (s *Server) customSourceFor(w http.ResponseWriter, r *http.Request, id stri
 	}
 	source, ok := s.restore.GetCustomSource(token)
 	if !ok {
-		writeError(w, r, http.StatusNotFound, "自定义恢复源不存在或已过期，请重新扫描目录")
+		writeError(w, r, http.StatusNotFound, "自定义恢复源不存在，请重新扫描目录")
 		return nil, false
 	}
 	return &source, true

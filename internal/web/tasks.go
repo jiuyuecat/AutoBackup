@@ -431,7 +431,7 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 
-	removeData := queryBool(r, "delete_data") || queryBool(r, "delete_backup")
+	removeData := queryBool(r, "delete_data")
 	resolvedTarget := ""
 	if removeData {
 		tasks, err := s.store.ListTasks(r.Context())

@@ -74,8 +74,8 @@ type Manager struct {
 	lifecycle context.Context
 	started   bool
 	closed    bool
-	// pausedScheduler 表示当前暂停是管理器为恢复作业造成的，结束时只恢复
-	// 自己暂停的调度器。
+	// pausedScheduler 表示本管理器是否持有 "restore" 暂停引用；为 true 时
+	// 调度器可能同时被其他 owner 暂停，释放只移除本管理器的引用。
 	pausedScheduler bool
 	notify          chan struct{}
 
@@ -166,7 +166,7 @@ func (m *Manager) Submit(req SubmitRequest) (*Job, string, error) {
 		return nil, err.Error(), err
 	}
 	if m.sched != nil {
-		busy, busyErr := m.backupsBusy(context.Background(), entry.job.TaskID)
+		busy, busyErr := m.backupsBusy(context.Background())
 		if busyErr != nil {
 			return nil, "检查备份状态失败", busyErr
 		}
@@ -519,9 +519,8 @@ func (m *Manager) copyProgress(entry *jobEntry) {
 
 // waitForBackups 暂停调度器后等待运行中的备份结束。
 //
-// 等待范围：所有任务中状态为 running 的备份，以及同一任务中已排队但尚未
-// 开始的备份（避免恢复与随后启动的备份争抢任务锁）。轮询间隔 200ms，
-// 通过生命周期/作业上下文支持取消。
+// 等待范围：所有任务中状态为 running 或 queued 的备份，避免恢复与备份争抢
+// 任务锁。轮询间隔 200ms，通过生命周期/作业上下文支持取消。
 func (m *Manager) waitForBackups(ctx context.Context, taskID string) error {
 	if m.sched == nil {
 		return nil
@@ -531,7 +530,7 @@ func (m *Manager) waitForBackups(ctx context.Context, taskID string) error {
 	defer ticker.Stop()
 	logged := false
 	for {
-		busy, err := m.backupsBusy(ctx, taskID)
+		busy, err := m.backupsBusy(ctx)
 		if err != nil {
 			return err
 		}
@@ -550,8 +549,8 @@ func (m *Manager) waitForBackups(ctx context.Context, taskID string) error {
 	}
 }
 
-// backupsBusy 检查是否有运行中的备份，或目标任务尚有排队中的备份。
-func (m *Manager) backupsBusy(ctx context.Context, taskID string) (bool, error) {
+// backupsBusy 检查是否有任意 running/queued 备份；有则阻止恢复。
+func (m *Manager) backupsBusy(ctx context.Context) (bool, error) {
 	tasks, err := m.store.ListTasks(ctx)
 	if err != nil {
 		return false, fmt.Errorf("读取任务列表失败: %w", err)
@@ -594,16 +593,17 @@ func (m *Manager) unlockTask(lock fsutil.Lock) {
 	}
 }
 
-// pauseSchedulerLocked 暂停调度器；调用方必须持有 m.mu。
+// pauseSchedulerLocked 以 "restore" owner 暂停调度器；调用方必须持有 m.mu。
 func (m *Manager) pauseSchedulerLocked() {
 	if m.sched == nil || m.pausedScheduler {
 		return
 	}
-	m.sched.Pause()
+	m.sched.AcquirePause("restore")
 	m.pausedScheduler = true
 }
 
-// resumeIfIdleLocked 在没有排队/运行中的恢复作业时恢复调度器。
+// resumeIfIdleLocked 在没有排队/运行中的恢复作业时释放 "restore" 暂停引用；
+// 其他 owner（如修复作业）仍持有时调度器保持暂停。
 func (m *Manager) resumeIfIdleLocked() {
 	if m.sched == nil || !m.pausedScheduler {
 		return
@@ -613,7 +613,7 @@ func (m *Manager) resumeIfIdleLocked() {
 			return
 		}
 	}
-	m.sched.Resume()
+	m.sched.ReleasePause("restore")
 	m.pausedScheduler = false
 }
 

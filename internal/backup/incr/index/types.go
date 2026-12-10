@@ -78,6 +78,23 @@ type BlockListHash struct {
 	Hash       string
 }
 
+// BlockSetContent 是一个块序列的完整只读快照，供批量重建文件清单使用。
+//
+// ListHashes 按 idx 升序；Entries 按 idx 升序，空块序列没有 Entries。
+// 同时加载两者是为了与 GetBlockSet/ListBlockListHashes/ListBlockSetEntries
+// 的单条读取语义保持一致。
+type BlockSetContent struct {
+	BlockSet   BlockSet
+	ListHashes []string
+	Entries    []BlockSetBlock
+}
+
+// BlockSetBlock 是块序列中的一个数据块及其完整块记录。
+type BlockSetBlock struct {
+	Idx   int
+	Block Block
+}
+
 // DeletedBlock 记录已从 block 表移除、仍存在于旧卷中的块。
 type DeletedBlock struct {
 	ID       int64

@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"autobackup/internal/backup/incr/core"
 	"autobackup/internal/backup/incr/index"
@@ -74,6 +75,20 @@ type verifier struct {
 
 	blockMap       map[string]index.Block
 	blockMapLoaded bool
+
+	// 以下缓存生命周期仅本次校验 run，只保存成功结果。校验目前单 goroutine
+	// 执行；互斥锁保证将来并发调用时缓存本身仍然安全。
+	cacheMu sync.Mutex
+
+	// volumeBlocks 按卷 ID 缓存 ListBlocksByVolume 的结果：同一数据卷的块
+	// 列表会被 checkDBlock 与每个关联 dindex 各查询一次。
+	volumeBlocks map[int64][]index.Block
+
+	// blockListHashes 是本次 run 中 checkBlockListContents 需要复核内容的
+	// blocklist 块哈希集合；blockListCache 保存 checkDBlock 已读取并校验通过
+	// 的块内容，避免内容复核阶段再次打开 zip。
+	blockListHashes map[string]bool
+	blockListCache  map[verifyBlockKey][]byte
 }
 
 // Run 校验一个增量任务的卷与索引库。
@@ -156,6 +171,10 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		volumeByName: make(map[string]*index.RemoteVolume),
 		actualVolume: make(map[int64]verifyVolumeFile),
 		dindexCache:  make(map[int64]*verifyDIndexResult),
+
+		volumeBlocks:    make(map[int64][]index.Block),
+		blockListHashes: make(map[string]bool),
+		blockListCache:  make(map[verifyBlockKey][]byte),
 	}
 	v.checkConfig()
 
@@ -180,6 +199,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	if err != nil {
 		return report, err
 	}
+	// checkDBlock 稍后读取全部块内容；先登记 blocklist 块，读到这些块时
+	// 顺带缓存内容，checkBlockListContents 无需二次读 zip。
+	v.collectBlockListHashes(infos)
 
 	indexesByBlock, err := v.loadIndexLinks()
 	if err != nil {
@@ -215,6 +237,8 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 				return report, err
 			}
 		}
+		// 该卷的块列表不会再被查询，及时释放以限制峰值内存。
+		v.forgetVolumeBlocks(blockVolumeID)
 	}
 
 	if err := v.checkBlockListContents(infos); err != nil {

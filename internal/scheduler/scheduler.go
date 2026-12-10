@@ -97,8 +97,10 @@ type Scheduler struct {
 	lifecycle context.Context
 	started   bool
 	closed    bool
-	paused    bool
-	initErr   error
+	// pauses 记录当前持有暂停引用的 owner；任一 owner 存在即视为暂停。
+	// 同一 owner 重复获取只算一次，释放只影响自己的引用。
+	pauses  map[string]struct{}
+	initErr error
 }
 
 // New 构造调度器，不做 IO。opts 非法时错误记录在内部，由 Start 返回。
@@ -112,6 +114,7 @@ func New(opts Options) *Scheduler {
 		reloadInterval: opts.Reload,
 		notify:         make(chan struct{}, 1),
 		tasks:          make(map[string]*taskEntry),
+		pauses:         make(map[string]struct{}),
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -204,7 +207,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	s.lifecycle = ctx
 	s.started = true
 	for _, taskID := range due {
-		if s.paused {
+		if s.pausedLocked() {
 			// 读取任务期间被暂停：保留到点状态，Resume 后触发。
 			if entry := s.tasks[taskID]; entry != nil {
 				entry.next = now
@@ -241,40 +244,67 @@ func (s *Scheduler) Refresh(ctx context.Context) {
 	s.reload(ctx)
 }
 
-// Pause 暂停自动触发与新的备份入队；已在运行的任务继续完成。
+// AcquirePause 以 owner 身份暂停自动触发与新的备份入队；同一 owner 重复
+// 获取只算一次，必须由同一 owner 调用 ReleasePause 才会释放。
 //
-// 已排队的任务不会被清空，调度循环仍会派发；恢复作业管理器在需要
-// “恢复优先于备份”时先 Pause，再等待运行中的备份结束。
-func (s *Scheduler) Pause() {
+// 已排队的任务不会被清空，调度循环仍会派发；恢复/修复作业管理器在需要
+// “作业优先于备份”时先获取暂停引用，再等待运行中的备份结束。
+func (s *Scheduler) AcquirePause(owner string) {
+	owner = strings.TrimSpace(owner)
 	s.mu.Lock()
-	if s.paused {
+	if _, ok := s.pauses[owner]; ok {
 		s.mu.Unlock()
 		return
 	}
-	s.paused = true
+	s.pauses[owner] = struct{}{}
+	first := len(s.pauses) == 1
 	s.mu.Unlock()
-	s.logInfo("调度器已暂停：不再触发或入队新备份")
+	if first {
+		s.logInfo("调度器已暂停：不再触发或入队新备份")
+	}
 }
 
-// Resume 恢复自动触发与手动入队，并立即检查一次已到点的任务。
-func (s *Scheduler) Resume() {
+// ReleasePause 释放 owner 持有的暂停引用；其他 owner 仍持有时调度器保持
+// 暂停。最后一个引用释放后恢复自动触发，并立即检查一次已到点的任务。
+func (s *Scheduler) ReleasePause(owner string) {
+	owner = strings.TrimSpace(owner)
 	s.mu.Lock()
-	if !s.paused {
+	if _, ok := s.pauses[owner]; !ok {
 		s.mu.Unlock()
 		return
 	}
-	s.paused = false
+	delete(s.pauses, owner)
+	last := len(s.pauses) == 0
 	s.mu.Unlock()
+	if !last {
+		return
+	}
 	s.logInfo("调度器已恢复")
 	// 暂停期间可能已经到点；立即检查一次，避免等待下一个 tick。
 	s.checkDue()
 }
 
-// Paused 返回调度器当前是否处于暂停状态。
+// Pause 暂停调度器，等价于以 owner="manual" 调用 AcquirePause。
+func (s *Scheduler) Pause() {
+	s.AcquirePause("manual")
+}
+
+// Resume 释放 owner="manual" 的暂停引用，等价于 ReleasePause("manual")。
+// 其他 owner（如恢复/修复作业）仍持有时调度器不会恢复。
+func (s *Scheduler) Resume() {
+	s.ReleasePause("manual")
+}
+
+// Paused 返回调度器当前是否被任一 owner 暂停。
 func (s *Scheduler) Paused() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.paused
+	return s.pausedLocked()
+}
+
+// pausedLocked 判断是否有 owner 持有暂停引用；调用方必须持有 s.mu。
+func (s *Scheduler) pausedLocked() bool {
+	return len(s.pauses) > 0
 }
 
 // Enqueue 手动把任务加入队列；已排队/运行中、调度器暂停、任务不存在、
@@ -282,7 +312,7 @@ func (s *Scheduler) Paused() bool {
 func (s *Scheduler) Enqueue(taskID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.started || s.closed || s.paused || (s.lifecycle != nil && s.lifecycle.Err() != nil) {
+	if !s.started || s.closed || s.pausedLocked() || (s.lifecycle != nil && s.lifecycle.Err() != nil) {
 		return false
 	}
 	return s.enqueueLocked(taskID)
@@ -375,7 +405,7 @@ func (s *Scheduler) checkDue() {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.paused {
+	if s.closed || s.pausedLocked() {
 		return
 	}
 
@@ -457,7 +487,7 @@ func (s *Scheduler) reload(ctx context.Context) {
 					if fallback, err := NextRun(task.Schedule, task.ScheduleDays, now, entry.lastRun); err == nil {
 						entry.next = fallback
 					}
-				case s.paused:
+				case s.pausedLocked():
 					// 暂停期间不自动入队；保留已到点状态，Resume 后触发。
 					entry.next = now
 				default:
@@ -486,7 +516,7 @@ func (s *Scheduler) reload(ctx context.Context) {
 		}
 		entry.next = next
 		if task.Enabled && !next.After(now) {
-			if s.paused {
+			if s.pausedLocked() {
 				entry.next = now
 			} else {
 				s.enqueueLocked(task.ID)

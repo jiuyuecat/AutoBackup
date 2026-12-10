@@ -16,6 +16,7 @@ import type {
   RepairMode,
   RepairReport,
 } from '../api/types'
+import { useDialogFocus } from '../composables/useDialogFocus'
 import { messageOf } from '../stores/app'
 import { formatBytes, formatDateTime, phaseLabel, progressPercent, statusInfo } from '../utils/format'
 import { isTerminalJobStatus } from '../utils/restore'
@@ -52,11 +53,14 @@ const orphansLoading = ref(false)
 const orphansError = ref('')
 const deleteConfirm = ref(false)
 const lastCleanupMode = ref<CleanupMode | null>(null)
+const dialogRef = ref<HTMLElement | null>(null)
 
 let pollTimer: number | undefined
 let deleteConfirmTimer: number | undefined
 /** 每次打开/切换任务都递增，用来丢弃已过期的异步响应。 */
 let session = 0
+/** 同一作业内每次启动/取消轮询都递增，丢弃取消前发出的在途响应。 */
+let jobGeneration = 0
 
 const status = computed(() => statusInfo(job.value?.status))
 const isActive = computed(() => {
@@ -292,6 +296,7 @@ function stopDeleteConfirm(): void {
 
 function resetState(): void {
   session += 1
+  jobGeneration += 1
   stopPolling()
   stopDeleteConfirm()
   job.value = null
@@ -327,6 +332,7 @@ async function loadOrphans(): Promise<void> {
 }
 
 function applyStartedJob(started: RepairJob): void {
+  jobGeneration += 1
   job.value = started
   jobId.value = started.id
   if (isTerminalJobStatus(started.status)) {
@@ -338,21 +344,38 @@ function applyStartedJob(started: RepairJob): void {
 
 function schedulePoll(delay: number): void {
   stopPolling()
+  const id = jobId.value
   const mySession = session
+  const generation = jobGeneration
+  if (id === '') return
   pollTimer = window.setTimeout(() => {
     pollTimer = undefined
-    if (mySession !== session || !props.open) return
-    void pollJob()
+    if (
+      mySession !== session ||
+      generation !== jobGeneration ||
+      jobId.value !== id ||
+      !props.open
+    ) {
+      return
+    }
+    void pollJob(mySession, generation)
   }, delay)
 }
 
-async function pollJob(): Promise<void> {
+async function pollJob(mySession: number, generation: number): Promise<void> {
   const id = jobId.value
   if (id === '' || !props.open) return
-  const mySession = session
+  if (mySession !== session || generation !== jobGeneration) return
   try {
     const current = await getRepairJob(id)
-    if (mySession !== session || jobId.value !== id || !props.open) return
+    if (
+      mySession !== session ||
+      generation !== jobGeneration ||
+      jobId.value !== id ||
+      !props.open
+    ) {
+      return
+    }
     job.value = current
     error.value = ''
     if (isTerminalJobStatus(current.status)) {
@@ -361,7 +384,14 @@ async function pollJob(): Promise<void> {
       schedulePoll(POLL_INTERVAL_MS)
     }
   } catch (err) {
-    if (mySession !== session || jobId.value !== id || !props.open) return
+    if (
+      mySession !== session ||
+      generation !== jobGeneration ||
+      jobId.value !== id ||
+      !props.open
+    ) {
+      return
+    }
     if (err instanceof ApiError && err.status === 404) {
       stopPolling()
       lost.value = true
@@ -455,9 +485,20 @@ async function cancelJob(): Promise<void> {
   const mySession = session
   canceling.value = true
   error.value = ''
+  // 取消前的在途轮询可能带回过期的 running 快照，统一作废。
+  jobGeneration += 1
+  stopPolling()
+  const generation = jobGeneration
   try {
     const updated = await cancelRepair(id)
-    if (mySession !== session || jobId.value !== id || !props.open) return
+    if (
+      mySession !== session ||
+      generation !== jobGeneration ||
+      jobId.value !== id ||
+      !props.open
+    ) {
+      return
+    }
     job.value = updated
     if (isTerminalJobStatus(updated.status)) {
       stopPolling()
@@ -465,13 +506,22 @@ async function cancelJob(): Promise<void> {
       schedulePoll(250)
     }
   } catch (err) {
-    if (mySession !== session || jobId.value !== id || !props.open) return
+    if (
+      mySession !== session ||
+      generation !== jobGeneration ||
+      jobId.value !== id ||
+      !props.open
+    ) {
+      return
+    }
     if (err instanceof ApiError && err.status === 404) {
       stopPolling()
       lost.value = true
       error.value = `校验作业不存在或已过期：${messageOf(err)}`
     } else {
       error.value = `取消校验失败：${messageOf(err)}`
+      // 取消失败后作业仍在运行，恢复进度轮询。
+      schedulePoll(POLL_INTERVAL_MS)
     }
   } finally {
     if (mySession === session) canceling.value = false
@@ -488,15 +538,19 @@ function requestClose(): void {
   close()
 }
 
-function onKeydown(event: KeyboardEvent): void {
-  if (!props.open || event.key !== 'Escape') return
-  requestClose()
-}
+// Escape 只在运行时被 requestClose 拦截；对话框打开时焦点落在“仅校验”上。
+useDialogFocus({
+  open: computed(() => props.open),
+  dialog: dialogRef,
+  onEscape: requestClose,
+  initialFocus: '[data-autofocus]',
+})
 
 watch(
   [() => props.open, () => props.taskId],
   ([open, taskId], [wasOpen, previousTaskId]) => {
     if (!open) {
+      jobGeneration += 1
       stopPolling()
       stopDeleteConfirm()
       return
@@ -509,7 +563,6 @@ watch(
 )
 
 onMounted(() => {
-  window.addEventListener('keydown', onKeydown)
   if (props.open) {
     resetState()
     void loadOrphans()
@@ -518,9 +571,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   // 让仍在途的启动/轮询请求返回后直接丢弃，避免卸载后继续轮询。
   session += 1
+  jobGeneration += 1
   stopPolling()
   stopDeleteConfirm()
-  window.removeEventListener('keydown', onKeydown)
 })
 </script>
 
@@ -529,10 +582,12 @@ onBeforeUnmount(() => {
     <Transition name="dialog">
       <div v-if="open" class="modal-backdrop" @click.self="requestClose">
         <div
+          ref="dialogRef"
           class="modal repair-modal"
           role="dialog"
           aria-modal="true"
           aria-labelledby="repair-dialog-title"
+          tabindex="-1"
         >
           <div class="repair-head">
             <span class="repair-head-icon">
@@ -578,6 +633,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="repair-option"
+                data-autofocus
                 :disabled="starting"
                 @click="begin('verify')"
               >
@@ -1069,6 +1125,11 @@ onBeforeUnmount(() => {
   width: min(760px, 100%);
   max-height: min(86vh, 900px);
   overflow-y: auto;
+}
+
+/* 无按钮可聚焦时焦点落在容器上，保持原视觉不出现描边。 */
+.repair-modal:focus {
+  outline: none;
 }
 
 .repair-head {

@@ -9,6 +9,8 @@ import { normalizeLogLevel } from '../utils/format'
 import { useAppStore } from '../stores/app'
 
 const PAGE_SIZE = 500
+/** 历史日志的 DOM 上限；超过后丢弃最旧记录，避免无限增长。 */
+const MAX_HISTORY = 2000
 
 const store = useAppStore()
 const route = useRoute()
@@ -22,6 +24,7 @@ const levelFilter = ref('')
 
 const history = ref<LogEntry[]>([])
 const hasMore = ref(false)
+const historyLimited = ref(false)
 const loadingHistory = ref(false)
 const loadingMore = ref(false)
 const panelRef = ref<InstanceType<typeof LogPanel> | null>(null)
@@ -113,6 +116,7 @@ async function reloadHistory(): Promise<void> {
   loadedOffset = 0
   history.value = []
   hasMore.value = false
+  historyLimited.value = false
   loadingHistory.value = true
   try {
     const page = await fetchLogs(queryFor(0))
@@ -145,9 +149,23 @@ async function loadMore(): Promise<void> {
     if (current !== generation) return
     const existing = new Set(history.value.map((entry) => historyKey(entry)))
     const older = page.logs.filter((entry) => !existing.has(historyKey(entry)))
-    if (older.length > 0) history.value = [...older, ...history.value]
+    const combined = [...older, ...history.value]
     loadedOffset += page.logs.length
-    hasMore.value = page.has_more
+    if (combined.length > MAX_HISTORY) {
+      // 只保留最近的 MAX_HISTORY 条，丢弃数组头部（最旧）的记录。
+      history.value = combined.slice(combined.length - MAX_HISTORY)
+      historyLimited.value = true
+      hasMore.value = false
+    } else {
+      history.value = combined
+      if (combined.length >= MAX_HISTORY && page.has_more) {
+        // 已到上限，继续加载也会被丢弃，直接停止分页并提示。
+        historyLimited.value = true
+        hasMore.value = false
+      } else {
+        hasMore.value = page.has_more
+      }
+    }
     await nextTick()
     panelRef.value?.restoreScroll(anchor)
   } catch {
@@ -212,6 +230,9 @@ onBeforeUnmount(() => {
               </select>
             </label>
           </div>
+          <p v-if="historyLimited" class="hint logs-history-limit">
+            仅保留最近 {{ MAX_HISTORY }} 条历史日志
+          </p>
         </template>
 
         <template #actions>
@@ -263,6 +284,10 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px 14px;
   margin-bottom: 0;
+}
+
+.logs-history-limit {
+  margin: 6px 0 0;
 }
 
 .logs-filter {

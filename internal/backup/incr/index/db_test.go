@@ -244,7 +244,7 @@ func TestAPIMethodsOnDBAndTx(t *testing.T) {
 		"InsertFileLookup", "FindFileLookup", "ListFileLookupsByFileSet",
 		"DeleteOrphanFileLookups",
 		"InsertFileSetEntry", "ListFileSetEntries", "DeleteFileSetEntries",
-		"InsertBlockSet", "FindBlockSet", "GetBlockSet", "DeleteBlockSet",
+		"InsertBlockSet", "FindBlockSet", "GetBlockSet", "GetBlockSetContents", "DeleteBlockSet",
 		"InsertBlockSetEntry", "ListBlockSetEntries",
 		"InsertBlock", "FindBlock", "GetBlock", "ListBlocksByVolume",
 		"UpdateBlockVolume", "DeleteBlock", "ListUnreferencedBlocks",

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { listFs } from '../api/client'
 import type { FsEntry, FsListing } from '../api/types'
+import { useDialogFocus } from '../composables/useDialogFocus'
 import { messageOf } from '../stores/app'
 
 const props = withDefaults(
@@ -21,6 +22,7 @@ const emit = defineEmits<{
   (event: 'close'): void
 }>()
 
+const dialogRef = ref<HTMLElement | null>(null)
 const roots = ref<string[]>([])
 const currentPath = ref('')
 const pathInput = ref('')
@@ -135,10 +137,12 @@ async function selectCurrent(): Promise<void> {
   }
 }
 
-function onKeydown(event: KeyboardEvent): void {
-  if (!props.open) return
-  if (event.key === 'Escape') emit('close')
-}
+useDialogFocus({
+  open: computed(() => props.open),
+  dialog: dialogRef,
+  onEscape: () => emit('close'),
+  initialFocus: '.fs-path',
+})
 
 watch(
   () => props.open,
@@ -147,15 +151,19 @@ watch(
   },
   { immediate: true },
 )
-
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 </script>
 
 <template>
   <Teleport to="body">
     <div v-if="open" class="modal-backdrop" @click.self="emit('close')">
-      <div class="modal fs-picker" role="dialog" aria-modal="true" :aria-label="title">
+      <div
+        ref="dialogRef"
+        class="modal fs-picker"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="title"
+        tabindex="-1"
+      >
         <div class="fs-picker-head">
           <h3 class="modal-title">{{ title }}</h3>
           <button type="button" class="link-btn" @click="emit('close')">关闭</button>
@@ -243,6 +251,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+/* 无按钮可聚焦时焦点落在容器上，保持原视觉不出现描边。 */
+.fs-picker:focus {
+  outline: none;
 }
 
 .fs-picker-head {

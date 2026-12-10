@@ -32,6 +32,42 @@ type verifyDIndexResult struct {
 	err   error
 }
 
+// volumeBlocksQueryHook 在真正执行 ListBlocksByVolume 前调用；仅本包测试
+// 用于统计每个卷的块列表查询次数。
+var volumeBlocksQueryHook func(volumeID int64)
+
+// blocksInVolume 返回卷内块列表，并在本次 run 内按卷 ID 缓存成功结果。
+// checkDBlock 与每个关联 dindex 都需要同一份列表；校验只读，调用方不得
+// 修改返回的切片。
+func (v *verifier) blocksInVolume(volumeID int64) ([]index.Block, error) {
+	v.cacheMu.Lock()
+	if blocks, ok := v.volumeBlocks[volumeID]; ok {
+		v.cacheMu.Unlock()
+		return blocks, nil
+	}
+	v.cacheMu.Unlock()
+
+	if volumeBlocksQueryHook != nil {
+		volumeBlocksQueryHook(volumeID)
+	}
+	blocks, err := v.db.ListBlocksByVolume(v.ctx, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	v.cacheMu.Lock()
+	v.volumeBlocks[volumeID] = blocks
+	v.cacheMu.Unlock()
+	return blocks, nil
+}
+
+// forgetVolumeBlocks 在一个数据卷的 dblock/dindex 检查完成后释放块列表缓存，
+// 把峰值内存限制在单个卷的块元数据规模。本次 run 后续不再查询该卷。
+func (v *verifier) forgetVolumeBlocks(volumeID int64) {
+	v.cacheMu.Lock()
+	delete(v.volumeBlocks, volumeID)
+	v.cacheMu.Unlock()
+}
+
 // checkReferencedVolumeFiles 校验选中版本引用到的卷文件：存在性、普通文件、
 // 实际大小与整体 SHA256。
 func (v *verifier) checkReferencedVolumeFiles(refs *verifyVersionRefs) error {
@@ -238,7 +274,7 @@ func (v *verifier) loadIndexLinks() (map[int64][]index.RemoteVolume, error) {
 // checkDBlock 读取一个被引用的 dblock：manifest、zip 条目名/大小/内容哈希，
 // 以及 block 表中该卷的块是否全部存在。
 func (v *verifier) checkDBlock(vol *index.RemoteVolume) error {
-	blocks, err := v.db.ListBlocksByVolume(v.ctx, vol.ID)
+	blocks, err := v.blocksInVolume(vol.ID)
 	if err != nil {
 		return err
 	}
@@ -335,6 +371,11 @@ func (v *verifier) checkDBlock(vol *index.RemoteVolume) error {
 			continue
 		}
 		v.report.BlocksChecked++
+		// 哈希与大小都一致的内容才与 BlockReader 的读取结果等价；只有
+		// blocklist 块会被保留，供 checkBlockListContents 复用。
+		if int64(len(data)) == block.Size {
+			v.cacheBlockListContent(vol.Name, block.Hash, data)
+		}
 	}
 
 	if manifest == nil {
@@ -400,7 +441,7 @@ func (v *verifier) checkDIndex(idxVol index.RemoteVolume, blockVol *index.Remote
 			idxVol.Name, idx.Volume.VolumeHash, blockVol.Name, wantHash)
 	}
 
-	blocks, err := v.db.ListBlocksByVolume(v.ctx, blockVol.ID)
+	blocks, err := v.blocksInVolume(blockVol.ID)
 	if err != nil {
 		return err
 	}
