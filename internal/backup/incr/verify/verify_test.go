@@ -189,6 +189,47 @@ func TestRunExtraVolumeFile(t *testing.T) {
 	}
 }
 
+func TestRunExtraVolumeFilesSummary(t *testing.T) {
+	env := verifyBuildEnv(t, verifyTestOptions{})
+	extras := []string{
+		env.task.ID + "_b" + strings.Repeat("0", 32) + ".dblock.zip",
+		env.task.ID + "_i" + strings.Repeat("1", 32) + ".dindex.zip",
+		env.task.ID + "_20261208_040000.dlist.zip",
+	}
+	sizes := []int{100, 2048, 500}
+	for i, name := range extras {
+		if err := os.WriteFile(filepath.Join(env.target, name), []byte(strings.Repeat("x", sizes[i])), 0o644); err != nil {
+			t.Fatalf("写入额外卷文件失败: %v", err)
+		}
+	}
+
+	report, err := Run(context.Background(), Options{Task: env.task, IndexPath: env.indexPath})
+	if err != nil {
+		t.Fatalf("Run 返回错误: %v", err)
+	}
+	if len(report.Errors) != 0 {
+		t.Fatalf("额外卷文件不应产生错误: %v", report.Errors)
+	}
+	var matched []string
+	for _, warning := range report.Warnings {
+		if strings.Contains(warning, "未记录的卷") {
+			matched = append(matched, warning)
+		}
+	}
+	if len(matched) != 1 {
+		t.Fatalf("Warnings = %v，期望只产生一条多余卷汇总", report.Warnings)
+	}
+	for _, want := range []string{
+		"3 个索引库未记录的卷",
+		"dlist 1 / dblock 1 / dindex 1",
+		"共 2.6 KB",
+	} {
+		if !strings.Contains(matched[0], want) {
+			t.Errorf("汇总 warning 缺少 %q: %s", want, matched[0])
+		}
+	}
+}
+
 func TestRunNoVersions(t *testing.T) {
 	root := t.TempDir()
 	target := filepath.Join(root, "target")

@@ -40,6 +40,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         <div class="modal" role="dialog" aria-modal="true" :aria-label="title">
           <h3 class="modal-title">{{ title }}</h3>
           <p class="modal-message">{{ message }}</p>
+          <slot></slot>
           <div class="modal-actions">
             <button type="button" class="btn btn-ghost" :disabled="busy" @click="emit('cancel')">
               {{ cancelText }}

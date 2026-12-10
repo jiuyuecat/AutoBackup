@@ -222,6 +222,8 @@ func (r *run) writeDList(records []volume.FileListRecord, files, bytes int64) (*
 		}
 		return nil, fmt.Errorf("写清单卷失败: %w", err)
 	}
+	// dlist 已落盘但 fileset 事务尚未提交；先写入 pending 清单。
+	r.journal.add(sealed.Name)
 	return sealed, nil
 }
 
@@ -290,6 +292,8 @@ func (r *run) commitFileSet(records []volume.FileListRecord, files, bytes int64,
 		return fmt.Errorf("提交版本失败: %w", err)
 	}
 	committed = true
+	// fileset 事务已提交，dlist 的卷记录已在索引库中。
+	r.journal.remove(dlist.Name)
 	return nil
 }
 

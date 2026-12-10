@@ -7,13 +7,15 @@
 //  4. 把既不被 blocksetentry 引用、也不匹配 blocklisthash.hash 的块
 //     移入 deletedblock。
 //
-// 设计原则是只做安全、可恢复的操作：磁盘上多出的卷文件只告警不删除；
-// 索引库外键或写操作失败只记 warning，不中断其余卷/块的清理。ctx 取消时
-// 返回已经完成的 Report 与 ctx.Err()。
+// 设计原则是只做安全、可恢复的操作：无索引库记录的卷文件只告警不删除，
+// 唯一例外是 pipeline 通过 pending 清单明确标记为“已落盘、未记账”的卷
+// （中断运行的残留），对账会删除它们。索引库外键或写操作失败只记 warning，
+// 不中断其余卷/块的清理。ctx 取消时返回已经完成的 Report 与 ctx.Err()。
 package reconcile
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -59,11 +61,14 @@ type Options struct {
 
 // Report 汇总一次对账的结果。
 //
-// Missing 与 Extra 的卷名来自索引库/磁盘原始文件名；TemporaryRemoved 与
-// OrphanBlocks 只统计本次实际删除成功的数量。Warnings 包含非致命问题，
-// 调用方可直接展示。
+// Missing 与 Extra 的卷名来自索引库/磁盘原始文件名；TemporaryRemoved、
+// PendingRemoved 与 OrphanBlocks 只统计本次实际删除成功的数量。
+// PendingRemoved 来自 {target}/.tmp/{taskid}.pending.json：pipeline 在卷落盘
+// 但尚未记账时写入，对账据此删除中断运行留下的未记录卷。Warnings 包含
+// 非致命问题，调用方可直接展示。
 type Report struct {
 	TemporaryRemoved int      // 删除的 temporary 卷数量
+	PendingRemoved   int      // 依据 pending 清单删除的残留卷数量
 	Missing          []string // DB 有、磁盘缺失的卷名
 	Extra            []string // 磁盘有、DB 无记录的卷名
 	OrphanBlocks     int64    // 移到 deletedblock 并删除的孤立 block 数
@@ -146,6 +151,17 @@ func (r *runner) run(ctx context.Context) error {
 	volumes, err := r.db.ListVolumes(ctx, "")
 	if err != nil {
 		return fmt.Errorf("[%s] 读取索引库卷列表失败: %w", r.taskID, err)
+	}
+
+	if targetUsable {
+		// 先按 pending 清单删除中断运行的残留，再与磁盘对比：已被清理的卷
+		// 不应出现在 Extra 汇总里。
+		if err := r.cleanPendingVolumes(ctx, volumes, diskVolumes); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	if targetUsable {
@@ -297,11 +313,110 @@ func (r *runner) scanVolumeFiles(ctx context.Context) (map[string]diskVolume, er
 	return volumes, nil
 }
 
+// pendingJournalFile 是 pipeline 写出的 pending 清单的磁盘格式。
+// 与 incr.pendingJournal 保持一致，但本包独立解码，避免从 pipeline 包
+// 暴露未导出的实现类型。
+type pendingJournalFile struct {
+	TaskID  string   `json:"task_id"`
+	Volumes []string `json:"volumes"`
+}
+
+// cleanPendingVolumes 按 {target}/.tmp/{taskid}.pending.json 删除“已落盘、
+// 尚未记账”的残留卷。
+//
+// pipeline 写卷顺序是“文件原子改名 → 索引库事务提交”，两步之间进程被强杀
+// 会留下磁盘有、索引库无记录的卷。清单里的卷名只信任本任务的合法卷名；已出现
+// 在 remotevolume 中的条目说明其实已经记账，必须保留文件。文件不存在时跳过。
+// 处理完成后删除清单；上下文取消或删除文件失败时保留清单，供下次重试。
+//
+// 成功删除的卷同时从 disk 中移除，避免后续 compareVolumes 把它们计入 Extra。
+func (r *runner) cleanPendingVolumes(ctx context.Context, volumes []index.RemoteVolume, disk map[string]diskVolume) error {
+	path := filepath.Join(r.target, ".tmp", r.taskID+".pending.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		r.warn("读取 pending 卷清单失败 %s: %v", path, err)
+		return nil
+	}
+
+	var journal pendingJournalFile
+	if err := json.Unmarshal(data, &journal); err != nil {
+		r.warn("解析 pending 卷清单失败 %s: %v", path, err)
+		return nil
+	}
+	if journal.TaskID != r.taskID {
+		r.warn("pending 卷清单 %s 的任务 ID %q 与当前任务 %q 不一致，跳过", path, journal.TaskID, r.taskID)
+		return nil
+	}
+
+	known := make(map[string]struct{}, len(volumes))
+	for i := range volumes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		known[volumes[i].Name] = struct{}{}
+	}
+
+	names := append([]string(nil), journal.Volumes...)
+	sort.Strings(names)
+	removeFailed := false
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			// 保留清单，下次启动继续处理。
+			return err
+		}
+		// 只信任本任务的正式卷名，且必须是目标目录下的普通文件名。
+		if !r.isVolumeName(name) || filepath.Base(name) != name {
+			continue
+		}
+		if _, ok := known[name]; ok {
+			// 已记账（崩溃发生在提交之后、移除清单之前），保留文件。
+			continue
+		}
+		volumePath := filepath.Join(r.target, name)
+		info, err := os.Lstat(volumePath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			r.warn("读取 pending 卷文件信息失败 %s: %v", volumePath, err)
+			removeFailed = true
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			// 正式卷必须是普通文件；目录/设备等不在这里删除。
+			continue
+		}
+		if err := os.Remove(volumePath); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			r.warn("删除 pending 卷文件失败 %s: %v", volumePath, err)
+			removeFailed = true
+			continue
+		}
+		delete(disk, name)
+		r.report.PendingRemoved++
+		r.logInfo("启动对账: 清理中断运行的残留卷 %s", volumePath)
+	}
+
+	if removeFailed {
+		// 有文件删不掉时保留清单，下次启动可以重试。
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		r.warn("删除 pending 卷清单失败 %s: %v", path, err)
+	}
+	return nil
+}
+
 // compareVolumes 把索引库记录与磁盘卷文件对比。
 //
 //   - DB 有、磁盘无：uploaded/missing 卷标记为 missing（已是 missing 时不
 //     重复写库与记 error 日志）；temporary/deleting/deleted 不在这里处理。
-//   - 磁盘有、DB 无：只记 warning，不自动删除。
+//   - 磁盘有、DB 无：收集后生成一条汇总 warning，不自动删除。
 //   - 两边都有但大小不一致：记 warning，不修改状态。
 //
 // 整卷哈希校验成本高（卷可达数十 MB），不在启动对账中重复计算；体积
@@ -355,11 +470,48 @@ func (r *runner) compareVolumes(ctx context.Context, volumes []index.RemoteVolum
 		extra = append(extra, name)
 	}
 	sort.Strings(extra)
-	for _, name := range extra {
-		r.report.Extra = append(r.report.Extra, name)
-		r.warn("发现索引库未记录的卷文件 %s（可能来自中断的运行，不自动删除）", name)
+	if len(extra) == 0 {
+		return nil
 	}
+
+	// 每个任务只生成一条汇总 warning，避免中断运行后刷屏。
+	var dblock, dindex, dlist int
+	var totalSize int64
+	for _, name := range extra {
+		totalSize += disk[name].size
+		switch {
+		case strings.HasSuffix(name, ".dblock.zip"):
+			dblock++
+		case strings.HasSuffix(name, ".dindex.zip"):
+			dindex++
+		case strings.HasSuffix(name, ".dlist.zip"):
+			dlist++
+		}
+	}
+	r.report.Extra = append(r.report.Extra, extra...)
+	r.warn("发现 %d 个索引库未记录的卷（dlist %d / dblock %d / dindex %d，共 %s）："+
+		"可能来自中断的运行，或索引库重建前留下的旧版本；可在“校验与修复”中查看和处理",
+		len(extra), dlist, dblock, dindex, humanSize(totalSize))
 	return nil
+}
+
+// humanSize 把字节数格式化为 B/KB/MB/GB，保留 1 位小数（B 不带小数）。
+func humanSize(size int64) string {
+	if size < 0 {
+		size = 0
+	}
+	if size < 1024 {
+		return fmt.Sprintf("%d B", size)
+	}
+	units := []string{"KB", "MB", "GB"}
+	value := float64(size)
+	for i, unit := range units {
+		value /= 1024
+		if value < 1024 || i == len(units)-1 {
+			return fmt.Sprintf("%.1f %s", value, unit)
+		}
+	}
+	return fmt.Sprintf("%d B", size)
 }
 
 // cleanupTemporaryVolumes 删除 state=temporary 的卷记录与卷文件。

@@ -11,6 +11,9 @@ import type {
   ActiveProgress,
   BatchResult,
   LogEntry,
+  OrphanItem,
+  OrphanReport,
+  RepairJob,
   RestoreEntryType,
   RestoreFileEntry,
   RestoreJob,
@@ -375,6 +378,82 @@ function seedRestoreData(): void {
 }
 
 seedRestoreData()
+
+// ---- 未记录卷 mock：固定返回 1 个 dblock + 1 个 dindex，便于验证清理入口 ----
+
+const orphanVolumes: OrphanItem[] = [
+  { name: 'dblock-orphan-0001.dblock.zip', type: 'dblock', size: 1_887_437 },
+  { name: 'dindex-orphan-0001.dindex.zip', type: 'dindex', size: 28_672 },
+]
+
+function mockOrphanReport(): OrphanReport {
+  return {
+    items: orphanVolumes.map((item) => ({ ...item })),
+    by_type: { dblock: 1, dindex: 1 },
+    total_size: orphanVolumes.reduce((sum, item) => sum + item.size, 0),
+    recoverable: 0,
+    blocked_reason: '',
+  }
+}
+
+let repairCounter = 0
+
+function repairJobBase(taskId: string, mode: RepairJob['mode']): RepairJob {
+  const now = new Date().toISOString()
+  repairCounter += 1
+  return {
+    id: `repair-${taskId}-${Date.now()}-${repairCounter}`,
+    task_id: taskId,
+    mode,
+    status: 'done',
+    phase: 'done',
+    volumes_total: 0,
+    volumes_checked: 0,
+    bad_volumes: 0,
+    blocks_total: 0,
+    blocks_checked: 0,
+    blocks_recovered: 0,
+    current_volume: '',
+    error: '',
+    warnings: [],
+    created_at: now,
+    started_at: now,
+    finished_at: now,
+  }
+}
+
+function completedRebuildJob(taskId: string): RepairJob {
+  const job = repairJobBase(taskId, 'rebuild')
+  job.rebuild = {
+    versions: 3,
+    files: 42,
+    blocks: 1280,
+    block_sets: 7,
+    index_backup: 'D:\\AutoBackupData\\index\\mock\\index.db.bak',
+    warnings: ['示例警告：1 个 dblock 的引用已按卷内容补全。'],
+  }
+  return job
+}
+
+function completedCleanupJob(
+  taskId: string,
+  mode: 'quarantine' | 'delete',
+  names: string[],
+): RepairJob {
+  const job = repairJobBase(taskId, 'cleanup')
+  const bytes = orphanVolumes
+    .filter((item) => names.includes(item.name))
+    .reduce((sum, item) => sum + item.size, 0)
+  job.cleanup = {
+    quarantine_dir:
+      mode === 'quarantine' ? 'D:\\AutoBackupData\\quarantine\\mock' : '',
+    quarantined: mode === 'quarantine' ? names.length : 0,
+    deleted: mode === 'delete' ? names.length : 0,
+    skipped: [],
+    bytes,
+  }
+  return job
+}
 
 function isRunning(status: string): boolean {
   return [
@@ -1067,6 +1146,75 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       return error === undefined ? { id, ok: true } : { id, ok: false, error }
     })
     sendJSON(res, 200, { ok: true, results })
+    return
+  }
+
+  const cleanupMatch = /^\/api\/tasks\/([^/]+)\/orphans\/cleanup$/.exec(path)
+  if (cleanupMatch !== null) {
+    if (method !== 'POST') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const id = decodeID(cleanupMatch[1])
+    const task = tasks.get(id)
+    if (task === undefined) {
+      sendError(res, 404, '任务不存在')
+      return
+    }
+    if (isRunning(task.status)) {
+      sendError(res, 409, '任务正在运行，无法清理未记录卷')
+      return
+    }
+    const body = await readJSON(req)
+    const mode = str(body.mode)
+    if (mode !== 'quarantine' && mode !== 'delete') {
+      sendError(res, 400, '清理方式必须是 quarantine 或 delete')
+      return
+    }
+    const names = Array.isArray(body.names)
+      ? body.names.map((value) => str(value)).filter((value) => value !== '')
+      : []
+    sendJSON(res, 202, { ok: true, job: completedCleanupJob(id, mode, names) })
+    return
+  }
+
+  const orphansMatch = /^\/api\/tasks\/([^/]+)\/orphans$/.exec(path)
+  if (orphansMatch !== null) {
+    if (method !== 'GET') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const id = decodeID(orphansMatch[1])
+    const task = tasks.get(id)
+    if (task === undefined) {
+      sendError(res, 404, '任务不存在')
+      return
+    }
+    if (isRunning(task.status)) {
+      sendError(res, 409, '任务正在运行，无法分析未记录卷')
+      return
+    }
+    sendJSON(res, 200, { ok: true, report: mockOrphanReport() })
+    return
+  }
+
+  const rebuildMatch = /^\/api\/tasks\/([^/]+)\/rebuild$/.exec(path)
+  if (rebuildMatch !== null) {
+    if (method !== 'POST') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const id = decodeID(rebuildMatch[1])
+    const task = tasks.get(id)
+    if (task === undefined) {
+      sendError(res, 404, '任务不存在')
+      return
+    }
+    if (isRunning(task.status)) {
+      sendError(res, 409, '任务正在运行，无法重建索引')
+      return
+    }
+    sendJSON(res, 202, { ok: true, job: completedRebuildJob(id) })
     return
   }
 

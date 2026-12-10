@@ -1,5 +1,6 @@
 import type {
   BatchResult,
+  CleanupReport,
   ConfigImportAction,
   ConfigImportItem,
   ConfigImportResult,
@@ -8,6 +9,10 @@ import type {
   LogEntry,
   LogPage,
   LogQuery,
+  OrphanItem,
+  OrphanReport,
+  OrphanType,
+  RebuildReport,
   RepairBadVolume,
   RepairJob,
   RepairJobStatus,
@@ -185,8 +190,25 @@ export async function updateTask(id: string, payload: TaskPayload): Promise<Task
   return normalizeTask(data.task)
 }
 
-export async function deleteTask(id: string): Promise<void> {
-  await request<{ ok: true }>(`/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' })
+export interface DeleteTaskOptions {
+  /** 同时删除该任务的本地索引库。 */
+  deleteIndex?: boolean
+  /** 同时删除目标目录中的备份文件。 */
+  deleteBackup?: boolean
+}
+
+export async function deleteTask(
+  id: string,
+  options: DeleteTaskOptions = {},
+): Promise<void> {
+  const params = new URLSearchParams()
+  if (options.deleteIndex === true) params.set('delete_index', '1')
+  if (options.deleteBackup === true) params.set('delete_backup', '1')
+  const suffix = params.toString()
+  await request<{ ok: true }>(
+    `/tasks/${encodeURIComponent(id)}${suffix === '' ? '' : `?${suffix}`}`,
+    { method: 'DELETE' },
+  )
 }
 
 export async function runTask(id: string): Promise<void> {
@@ -403,7 +425,12 @@ function normalizeRestoreJob(raw: unknown): RestoreJob {
 }
 
 function normalizeRepairMode(value: unknown, fallback: RepairMode = 'repair'): RepairMode {
-  return value === 'verify' || value === 'repair' ? value : fallback
+  return value === 'verify' ||
+    value === 'repair' ||
+    value === 'rebuild' ||
+    value === 'cleanup'
+    ? value
+    : fallback
 }
 
 function normalizeRepairBadVolume(raw: unknown): RepairBadVolume | null {
@@ -445,6 +472,29 @@ function normalizeRepairReport(raw: unknown, fallbackMode: RepairMode): RepairRe
   }
 }
 
+function normalizeRebuildReport(raw: unknown): RebuildReport {
+  const record = asRecord(raw)
+  return {
+    versions: numberField(record, 'versions'),
+    files: numberField(record, 'files'),
+    blocks: numberField(record, 'blocks'),
+    block_sets: numberField(record, 'block_sets'),
+    index_backup: textField(record, 'index_backup'),
+    warnings: stringArrayField(record, 'warnings'),
+  }
+}
+
+function normalizeCleanupReport(raw: unknown): CleanupReport {
+  const record = asRecord(raw)
+  return {
+    quarantine_dir: textField(record, 'quarantine_dir'),
+    quarantined: numberField(record, 'quarantined'),
+    deleted: numberField(record, 'deleted'),
+    skipped: stringArrayField(record, 'skipped'),
+    bytes: numberField(record, 'bytes'),
+  }
+}
+
 /** RepairJob 的字段缺失时按空值/0 处理，避免轮询期间页面崩溃。 */
 export function normalizeRepairJob(raw: unknown): RepairJob {
   const record = asRecord(raw)
@@ -476,6 +526,20 @@ export function normalizeRepairJob(raw: unknown): RepairJob {
     !Array.isArray(record.report)
   ) {
     job.report = normalizeRepairReport(record.report, mode)
+  }
+  if (
+    record.rebuild !== null &&
+    typeof record.rebuild === 'object' &&
+    !Array.isArray(record.rebuild)
+  ) {
+    job.rebuild = normalizeRebuildReport(record.rebuild)
+  }
+  if (
+    record.cleanup !== null &&
+    typeof record.cleanup === 'object' &&
+    !Array.isArray(record.cleanup)
+  ) {
+    job.cleanup = normalizeCleanupReport(record.cleanup)
   }
   return job
 }
@@ -600,6 +664,105 @@ export async function cancelRepair(jobId: string): Promise<RepairJob> {
     throw new ApiError('服务没有返回校验进度。', 0)
   }
   return normalizeRepairJob(data.job)
+}
+
+// ---- 未记录卷分析与索引重建/清理 ----
+
+function normalizeOrphanType(value: unknown): OrphanType {
+  return value === 'dlist' || value === 'dindex' ? value : 'dblock'
+}
+
+function normalizeOrphanItem(raw: unknown): OrphanItem | null {
+  const record = asRecord(raw)
+  const name = textField(record, 'name')
+  if (name === '') return null
+  return {
+    name,
+    type: normalizeOrphanType(record.type),
+    size: numberField(record, 'size'),
+  }
+}
+
+/** 未记录卷报告；字段缺失时回退到由 items 推算的统计值。 */
+export function normalizeOrphanReport(raw: unknown): OrphanReport {
+  const record = asRecord(raw)
+  const items = Array.isArray(record.items)
+    ? record.items
+        .map((item) => normalizeOrphanItem(item))
+        .filter((item): item is OrphanItem => item !== null)
+    : []
+
+  const byType: Record<string, number> = {}
+  const rawByType = asRecord(record.by_type)
+  for (const [key, value] of Object.entries(rawByType)) {
+    const count = Number(value)
+    if (Number.isFinite(count) && count >= 0) byType[key] = count
+  }
+  if (Object.keys(byType).length === 0) {
+    for (const item of items) byType[item.type] = (byType[item.type] ?? 0) + 1
+  }
+
+  const totalSize = Number(record.total_size)
+  const recoverable = Number(record.recoverable)
+  return {
+    items,
+    by_type: byType,
+    total_size:
+      Number.isFinite(totalSize) && totalSize >= 0
+        ? totalSize
+        : items.reduce((sum, item) => sum + item.size, 0),
+    recoverable:
+      Number.isFinite(recoverable) && recoverable >= 0
+        ? recoverable
+        : items.filter((item) => item.type === 'dlist').length,
+    blocked_reason: textField(record, 'blocked_reason'),
+  }
+}
+
+/** 分析目标目录中未被索引记录的卷；任务忙碌时服务端返回 409。 */
+export async function fetchOrphans(
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<OrphanReport> {
+  const data = await request<{ ok: true; report?: unknown }>(
+    `/tasks/${encodeURIComponent(taskId)}/orphans`,
+    { signal },
+  )
+  return normalizeOrphanReport(data.report)
+}
+
+/** 从目标目录中的卷重建任务索引；返回异步作业。 */
+export async function startRebuild(taskId: string): Promise<RepairJob> {
+  const data = await request<{ ok: true; job?: unknown }>(
+    `/tasks/${encodeURIComponent(taskId)}/rebuild`,
+    { method: 'POST' },
+  )
+  if (data.job === undefined || data.job === null) {
+    throw new ApiError('服务没有返回索引重建任务。', 0)
+  }
+  const job = normalizeRepairJob(data.job)
+  if (job.id === '') throw new ApiError('服务没有返回索引重建任务编号。', 0)
+  return job
+}
+
+export type CleanupMode = 'quarantine' | 'delete'
+
+/** 隔离或删除未记录卷；names 为本次清理的卷文件名。 */
+export async function startCleanup(
+  taskId: string,
+  mode: CleanupMode,
+  names: string[],
+): Promise<RepairJob> {
+  const data = await request<{ ok: true; job?: unknown }>(
+    `/tasks/${encodeURIComponent(taskId)}/orphans/cleanup`,
+    { method: 'POST', body: { mode, names } },
+  )
+  if (data.job === undefined || data.job === null) {
+    throw new ApiError('服务没有返回清理任务。', 0)
+  }
+  const job = normalizeRepairJob(data.job)
+  if (job.id === '') throw new ApiError('服务没有返回清理任务编号。', 0)
+  return job
 }
 
 export async function fetchVersion(): Promise<string> {

@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -106,6 +107,24 @@ func reconcileVolumeState(t *testing.T, db *index.DB, name string) string {
 	return v.State
 }
 
+// reconcileWriteJournal 写入一个 pending 清单并返回其路径。
+func reconcileWriteJournal(t *testing.T, target, taskID string, volumes []string) string {
+	t.Helper()
+	tmpDir := filepath.Join(target, ".tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		t.Fatalf("创建 .tmp 失败: %v", err)
+	}
+	data, err := json.Marshal(pendingJournalFile{TaskID: taskID, Volumes: volumes})
+	if err != nil {
+		t.Fatalf("编码 pending 清单失败: %v", err)
+	}
+	path := filepath.Join(tmpDir, taskID+".pending.json")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("写入 pending 清单失败: %v", err)
+	}
+	return path
+}
+
 // ------------------------------- tests -----------------------------------
 
 func TestRunKeepsConsistentVolume(t *testing.T) {
@@ -201,8 +220,14 @@ func TestRunReportsExtraVolumeAndKeepsFile(t *testing.T) {
 	if len(report.Missing) != 0 {
 		t.Errorf("Missing = %v，期望为空", report.Missing)
 	}
-	if !reconcileWarningContains(report.Warnings, name) {
-		t.Errorf("Warnings = %v，期望包含多余卷 %q 的说明", report.Warnings, name)
+	if !reconcileWarningContains(report.Warnings, "索引库未记录的卷") {
+		t.Errorf("Warnings = %v，期望包含多余卷的汇总说明", report.Warnings)
+	}
+	if len(report.Warnings) != 1 {
+		t.Errorf("Warnings = %v，多余卷应只产生一条汇总 warning", report.Warnings)
+	}
+	if !reconcileWarningContains(report.Warnings, "dlist 1 / dblock 0 / dindex 0") {
+		t.Errorf("Warnings = %v，期望包含卷类型分布", report.Warnings)
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Errorf("多余卷文件不应被删除: %v", err)
@@ -683,6 +708,187 @@ func TestRunRejectsInvalidOptions(t *testing.T) {
 	}
 }
 
+func TestRunCleansPendingJournalVolumes(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	// 已记账的卷：即使出现在清单里也必须保留文件。
+	recordedName := reconcileBlockVolumeName(task.ID, strings.Repeat("a", 32))
+	recordedPath := reconcileWriteFile(t, target, recordedName, []byte("recorded"))
+	recordedInfo, err := os.Stat(recordedPath)
+	if err != nil {
+		t.Fatalf("读取已记账卷大小失败: %v", err)
+	}
+	reconcileInsertVolume(t, db, recordedName, typeBlocks, stateUploaded, recordedInfo.Size())
+
+	// 未记账的卷：文件存在，应被删除。
+	pendingBlockName := reconcileBlockVolumeName(task.ID, strings.Repeat("b", 32))
+	pendingBlockPath := reconcileWriteFile(t, target, pendingBlockName, []byte("pending-block"))
+	pendingIndexName := reconcileIndexVolumeName(task.ID, strings.Repeat("c", 32))
+	pendingIndexPath := reconcileWriteFile(t, target, pendingIndexName, []byte("pending-index"))
+	// 清单列出但文件已不存在：跳过且不计数。
+	pendingMissingName := reconcileListVolumeName(task.ID)
+
+	invalidNames := []string{
+		"task01_not-a-volume.dblock.zip",
+		"task010_b" + strings.Repeat("d", 32) + ".dblock.zip",
+		"notes.txt",
+	}
+	for _, name := range invalidNames {
+		reconcileWriteFile(t, target, name, []byte("keep"))
+	}
+
+	journalPath := reconcileWriteJournal(t, target, task.ID, []string{
+		recordedName,
+		pendingBlockName,
+		pendingIndexName,
+		pendingMissingName,
+		"task01_b" + strings.Repeat("d", 32) + ".dblock.zip/evil",
+		invalidNames[0],
+		invalidNames[1],
+	})
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if report.PendingRemoved != 2 {
+		t.Errorf("PendingRemoved = %d，期望 2", report.PendingRemoved)
+	}
+	for _, path := range []string{pendingBlockPath, pendingIndexPath} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("pending 卷文件应删除 %s，stat 错误 = %v", path, err)
+		}
+	}
+	if _, err := os.Stat(recordedPath); err != nil {
+		t.Errorf("已记账卷文件不应删除: %v", err)
+	}
+	for _, name := range invalidNames {
+		if _, err := os.Stat(filepath.Join(target, name)); err != nil {
+			t.Errorf("非法卷名文件不应删除 %s: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(journalPath); !os.IsNotExist(err) {
+		t.Errorf("处理完成后 pending 清单应删除，stat 错误 = %v", err)
+	}
+	if len(report.Extra) != 0 {
+		t.Errorf("Extra = %v，已清理的 pending 卷不应计入汇总", report.Extra)
+	}
+	if len(report.Warnings) != 0 {
+		t.Errorf("Warnings = %v，期望为空", report.Warnings)
+	}
+}
+
+func TestRunSummarizesExtraVolumesInOneWarning(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	names := []string{
+		reconcileBlockVolumeName(task.ID, strings.Repeat("e", 32)),
+		reconcileIndexVolumeName(task.ID, strings.Repeat("f", 32)),
+		reconcileListVolumeName(task.ID),
+	}
+	reconcileWriteFile(t, target, names[0], []byte(strings.Repeat("x", 100)))
+	reconcileWriteFile(t, target, names[1], []byte(strings.Repeat("y", 2048)))
+	reconcileWriteFile(t, target, names[2], []byte(strings.Repeat("z", 500)))
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if len(report.Extra) != 3 {
+		t.Fatalf("Extra = %v，期望 3 个未记录卷", report.Extra)
+	}
+	if len(report.Warnings) != 1 {
+		t.Fatalf("Warnings = %v，期望只产生一条汇总 warning", report.Warnings)
+	}
+	for _, want := range []string{
+		"3 个索引库未记录的卷",
+		"dlist 1 / dblock 1 / dindex 1",
+		"共 2.6 KB",
+	} {
+		if !strings.Contains(report.Warnings[0], want) {
+			t.Errorf("汇总 warning 缺少 %q: %s", want, report.Warnings[0])
+		}
+	}
+}
+
+func TestRunIgnoresPendingJournalWithOtherTaskID(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	pendingName := reconcileBlockVolumeName("other", strings.Repeat("1", 32))
+	pendingPath := reconcileWriteFile(t, target, pendingName, []byte("other-task"))
+	journalPath := reconcileWriteJournal(t, target, task.ID, []string{pendingName})
+	// 覆写为其他任务的 task_id，模拟文件被错误复制。
+	data, err := json.Marshal(pendingJournalFile{TaskID: "other", Volumes: []string{pendingName}})
+	if err != nil {
+		t.Fatalf("编码 pending 清单失败: %v", err)
+	}
+	if err := os.WriteFile(journalPath, data, 0o644); err != nil {
+		t.Fatalf("写入 pending 清单失败: %v", err)
+	}
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if report.PendingRemoved != 0 {
+		t.Errorf("PendingRemoved = %d，任务 ID 不匹配时不应删除", report.PendingRemoved)
+	}
+	if _, err := os.Stat(pendingPath); err != nil {
+		t.Errorf("任务 ID 不匹配时文件应保留: %v", err)
+	}
+	if _, err := os.Stat(journalPath); err != nil {
+		t.Errorf("任务 ID 不匹配时清单应保留: %v", err)
+	}
+	if !reconcileWarningContains(report.Warnings, "不一致") {
+		t.Errorf("Warnings = %v，期望包含任务 ID 不一致说明", report.Warnings)
+	}
+}
+
+func TestRunKeepsPendingJournalWhenCanceled(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("2", 32))
+	reconcileWriteFile(t, target, name, []byte("pending"))
+	journalPath := reconcileWriteJournal(t, target, task.ID, []string{name})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Run(ctx, Options{Task: task, DB: db}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("错误 = %v，期望 context.Canceled", err)
+	}
+	if _, err := os.Stat(journalPath); err != nil {
+		t.Errorf("取消时 pending 清单应保留: %v", err)
+	}
+}
+
+func TestHumanSize(t *testing.T) {
+	cases := []struct {
+		size int64
+		want string
+	}{
+		{0, "0 B"},
+		{1023, "1023 B"},
+		{1024, "1.0 KB"},
+		{1536, "1.5 KB"},
+		{1200000, "1.1 MB"},
+		{1 << 20, "1.0 MB"},
+		{1 << 30, "1.0 GB"},
+		{3 << 30, "3.0 GB"},
+	}
+	for _, tc := range cases {
+		if got := humanSize(tc.size); got != tc.want {
+			t.Errorf("humanSize(%d) = %q，期望 %q", tc.size, got, tc.want)
+		}
+	}
+}
+
 func TestRunLogsMissingAsErrorAndExtraAsWarn(t *testing.T) {
 	target := t.TempDir()
 	db := reconcileNewDB(t)
@@ -731,7 +937,7 @@ func TestRunLogsMissingAsErrorAndExtraAsWarn(t *testing.T) {
 		t.Fatalf("读取日志文件失败: %v", err)
 	}
 	text := string(data)
-	for _, want := range []string{"[task01]", "ERROR", "WARN", missingName, extraName} {
+	for _, want := range []string{"[task01]", "ERROR", "WARN", missingName, "未记录的卷"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("日志缺少 %q:\n%s", want, text)
 		}

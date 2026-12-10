@@ -1,7 +1,21 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ApiError, cancelRepair, getRepairJob, startRepair } from '../api/client'
-import type { RepairJob, RepairMode, RepairReport } from '../api/types'
+import {
+  ApiError,
+  cancelRepair,
+  fetchOrphans,
+  getRepairJob,
+  startCleanup,
+  startRebuild,
+  startRepair,
+} from '../api/client'
+import type { CleanupMode } from '../api/client'
+import type {
+  OrphanReport,
+  RepairJob,
+  RepairMode,
+  RepairReport,
+} from '../api/types'
 import { messageOf } from '../stores/app'
 import { phaseLabel, progressPercent, statusInfo } from '../utils/format'
 import AppIcon from './AppIcon.vue'
@@ -17,10 +31,13 @@ const emit = defineEmits<{
 
 const POLL_INTERVAL_MS = 500
 const RETRY_INTERVAL_MS = 1000
+const DELETE_CONFIRM_MS = 2000
 const MAX_AFFECTED_FILES = 200
 const MAX_UNRECOVERABLE_FILES = 10
 const MAX_BAD_VOLUMES = 20
 const MAX_REPORT_ITEMS = 50
+
+type VerifyMode = 'verify' | 'repair'
 
 const job = ref<RepairJob | null>(null)
 const jobId = ref('')
@@ -29,8 +46,16 @@ const canceling = ref(false)
 const lost = ref(false)
 const error = ref('')
 const expandedDirs = ref<Set<string>>(new Set())
+const orphans = ref<OrphanReport | null>(null)
+const orphansLoading = ref(false)
+const orphansError = ref('')
+const deleteConfirm = ref(false)
+const lastCleanupMode = ref<CleanupMode | null>(null)
 
 let pollTimer: number | undefined
+let deleteConfirmTimer: number | undefined
+/** 每个作业只触发一次终态后的未记录卷刷新。 */
+let orphansRefreshedJobId = ''
 /** 每次打开/切换任务都递增，用来丢弃已过期的异步响应。 */
 let session = 0
 
@@ -40,9 +65,47 @@ const isActive = computed(() => {
   return job.value.status === 'queued' || job.value.status === 'running'
 })
 const report = computed<RepairReport | null>(() => job.value?.report ?? null)
-const modeLabel = computed(() => {
-  const mode = report.value?.mode ?? job.value?.mode
-  return mode === 'verify' ? '仅校验' : '校验并修复'
+const MODE_LABELS: Record<RepairMode, string> = {
+  verify: '仅校验',
+  repair: '校验并修复',
+  rebuild: '重建索引',
+  cleanup: '清理未记录卷',
+}
+const currentMode = computed<RepairMode>(
+  () => report.value?.mode ?? job.value?.mode ?? 'repair',
+)
+const modeLabel = computed(() => MODE_LABELS[currentMode.value])
+const isOrphanJob = computed(
+  () => job.value?.mode === 'rebuild' || job.value?.mode === 'cleanup',
+)
+const jobPhaseText = computed(() => {
+  if (job.value?.mode === 'rebuild') return '重建索引'
+  if (job.value?.mode === 'cleanup') return '清理未记录卷'
+  return phaseLabel(job.value?.phase)
+})
+const rebuildReport = computed(() => job.value?.rebuild ?? null)
+const cleanupReport = computed(() => job.value?.cleanup ?? null)
+const cleanupTotal = computed(() => {
+  const details = cleanupReport.value
+  if (details === null) return 0
+  return details.quarantined + details.deleted + details.skipped.length
+})
+const cleanupIsDelete = computed(() => {
+  const details = cleanupReport.value
+  if (details === null) return lastCleanupMode.value === 'delete'
+  return (
+    details.deleted > 0 ||
+    (lastCleanupMode.value === 'delete' && details.quarantined === 0)
+  )
+})
+const orphanJobWarnings = computed(() => {
+  const current = job.value
+  if (current === null) return []
+  const out = [...current.warnings]
+  for (const warning of current.rebuild?.warnings ?? []) {
+    if (!out.includes(warning)) out.push(warning)
+  }
+  return out
 })
 
 const percent = computed<number | null>(() => {
@@ -211,6 +274,15 @@ function formatCount(value: number): string {
   return n.toLocaleString('zh-CN')
 }
 
+/** 未记录卷大小：B/KB/MB，固定保留 1 位小数。 */
+function formatVolumeSize(value: number): string {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return '0.0 B'
+  if (n < 1024) return `${n.toFixed(1)} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
 /** 把 RFC3339 的 T/Z 去掉，只保留日期和时间；不改变 UTC 时刻。 */
 function formatAffectedVersion(value: string): string {
   return value.replace('T', ' ').replace(/Z$/, '')
@@ -227,9 +299,18 @@ function stopPolling(): void {
   }
 }
 
+function stopDeleteConfirm(): void {
+  if (deleteConfirmTimer !== undefined) {
+    window.clearTimeout(deleteConfirmTimer)
+    deleteConfirmTimer = undefined
+  }
+  deleteConfirm.value = false
+}
+
 function resetState(): void {
   session += 1
   stopPolling()
+  stopDeleteConfirm()
   job.value = null
   jobId.value = ''
   starting.value = false
@@ -237,6 +318,51 @@ function resetState(): void {
   lost.value = false
   error.value = ''
   expandedDirs.value = new Set()
+  orphans.value = null
+  orphansLoading.value = false
+  orphansError.value = ''
+  orphansRefreshedJobId = ''
+  lastCleanupMode.value = null
+}
+
+/** 终端作业结束后刷新未记录卷分析，便于重新打开时展示最新状态。 */
+function refreshOrphansAfterJob(current: RepairJob): void {
+  if (current.mode !== 'rebuild' && current.mode !== 'cleanup') return
+  if (!isTerminalStatus(current.status)) return
+  if (orphansRefreshedJobId === current.id) return
+  orphansRefreshedJobId = current.id
+  void loadOrphans()
+}
+
+async function loadOrphans(): Promise<void> {
+  const taskId = props.taskId
+  if (taskId === '' || !props.open) return
+  const mySession = session
+  orphansLoading.value = true
+  orphansError.value = ''
+  try {
+    const result = await fetchOrphans(taskId)
+    if (mySession !== session || !props.open || props.taskId !== taskId) return
+    orphans.value = result
+  } catch (err) {
+    if (mySession !== session || !props.open || props.taskId !== taskId) return
+    orphans.value = null
+    orphansError.value = `未记录卷分析失败：${messageOf(err)}`
+  } finally {
+    if (mySession === session) orphansLoading.value = false
+  }
+}
+
+function applyStartedJob(started: RepairJob): void {
+  job.value = started
+  jobId.value = started.id
+  orphansRefreshedJobId = ''
+  if (isTerminalStatus(started.status)) {
+    stopPolling()
+    refreshOrphansAfterJob(started)
+  } else {
+    schedulePoll(0)
+  }
 }
 
 function schedulePoll(delay: number): void {
@@ -260,6 +386,7 @@ async function pollJob(): Promise<void> {
     error.value = ''
     if (isTerminalStatus(current.status)) {
       stopPolling()
+      refreshOrphansAfterJob(current)
     } else {
       schedulePoll(POLL_INTERVAL_MS)
     }
@@ -276,8 +403,9 @@ async function pollJob(): Promise<void> {
   }
 }
 
-async function begin(mode: RepairMode): Promise<void> {
+async function begin(mode: VerifyMode): Promise<void> {
   if (starting.value || job.value !== null || jobId.value !== '') return
+  stopDeleteConfirm()
   const mySession = session
   const taskId = props.taskId
   starting.value = true
@@ -285,16 +413,66 @@ async function begin(mode: RepairMode): Promise<void> {
   try {
     const started = await startRepair(taskId, mode)
     if (mySession !== session || !props.open) return
-    job.value = started
-    jobId.value = started.id
-    if (isTerminalStatus(started.status)) {
-      stopPolling()
-    } else {
-      schedulePoll(0)
-    }
+    applyStartedJob(started)
   } catch (err) {
     if (mySession !== session || !props.open) return
     error.value = `启动校验失败：${messageOf(err)}`
+  } finally {
+    if (mySession === session) starting.value = false
+  }
+}
+
+async function beginRebuild(): Promise<void> {
+  if (starting.value || job.value !== null || jobId.value !== '') return
+  stopDeleteConfirm()
+  const mySession = session
+  const taskId = props.taskId
+  starting.value = true
+  error.value = ''
+  try {
+    const started = await startRebuild(taskId)
+    if (mySession !== session || !props.open) return
+    applyStartedJob(started)
+  } catch (err) {
+    if (mySession !== session || !props.open) return
+    error.value = `启动索引重建失败：${messageOf(err)}`
+  } finally {
+    if (mySession === session) starting.value = false
+  }
+}
+
+function requestDeleteAll(): void {
+  if (starting.value || orphans.value === null) return
+  if (deleteConfirm.value) {
+    void beginCleanup('delete')
+    return
+  }
+  stopDeleteConfirm()
+  deleteConfirm.value = true
+  deleteConfirmTimer = window.setTimeout(() => {
+    deleteConfirmTimer = undefined
+    deleteConfirm.value = false
+  }, DELETE_CONFIRM_MS)
+}
+
+async function beginCleanup(mode: CleanupMode): Promise<void> {
+  if (starting.value || job.value !== null || jobId.value !== '') return
+  const names = orphans.value?.items.map((item) => item.name) ?? []
+  if (names.length === 0) return
+  stopDeleteConfirm()
+  lastCleanupMode.value = mode
+  const mySession = session
+  const taskId = props.taskId
+  starting.value = true
+  error.value = ''
+  try {
+    const started = await startCleanup(taskId, mode, names)
+    if (mySession !== session || !props.open) return
+    applyStartedJob(started)
+  } catch (err) {
+    if (mySession !== session || !props.open) return
+    lastCleanupMode.value = null
+    error.value = `启动清理失败：${messageOf(err)}`
   } finally {
     if (mySession === session) starting.value = false
   }
@@ -346,25 +524,32 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 watch(
-  () => props.open,
-  (open) => {
-    if (open) resetState()
-    else stopPolling()
+  [() => props.open, () => props.taskId],
+  ([open, taskId], [wasOpen, previousTaskId]) => {
+    if (!open) {
+      stopPolling()
+      stopDeleteConfirm()
+      return
+    }
+    if (!wasOpen || taskId !== previousTaskId) {
+      resetState()
+      void loadOrphans()
+    }
   },
 )
 
-watch(
-  () => props.taskId,
-  () => {
-    if (props.open) resetState()
-  },
-)
-
-onMounted(() => window.addEventListener('keydown', onKeydown))
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+  if (props.open) {
+    resetState()
+    void loadOrphans()
+  }
+})
 onBeforeUnmount(() => {
   // 让仍在途的启动/轮询请求返回后直接丢弃，避免卸载后继续轮询。
   session += 1
   stopPolling()
+  stopDeleteConfirm()
   window.removeEventListener('keydown', onKeydown)
 })
 </script>
@@ -397,6 +582,20 @@ onBeforeUnmount(() => {
           <div v-if="error" class="inline-banner" role="alert">{{ error }}</div>
 
           <template v-if="job === null">
+            <div v-if="orphansError" class="inline-banner" role="alert">
+              {{ orphansError }}
+            </div>
+            <div v-if="orphansError" class="repair-orphan-actions">
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                :disabled="starting"
+                @click="beginRebuild"
+              >
+                重建索引
+              </button>
+            </div>
+
             <div class="repair-options">
               <button
                 type="button"
@@ -435,6 +634,71 @@ onBeforeUnmount(() => {
               正在启动校验作业…
             </p>
 
+            <p v-if="orphansLoading" class="hint repair-orphans-loading">
+              正在分析未记录卷…
+            </p>
+
+            <section
+              v-if="orphans !== null && orphans.items.length > 0"
+              class="repair-orphans"
+            >
+              <h4 class="repair-orphans-title">
+                未记录的卷（{{ formatCount(orphans.items.length) }}）
+              </h4>
+              <ul class="repair-orphan-list">
+                <li
+                  v-for="(item, index) in orphans.items"
+                  :key="`${item.name}:${index}`"
+                  class="repair-orphan-item"
+                >
+                  <span
+                    class="tag repair-orphan-type"
+                    :class="`repair-orphan-type-${item.type}`"
+                  >
+                    {{ item.type }}
+                  </span>
+                  <span class="repair-orphan-name" :title="item.name">{{ item.name }}</span>
+                  <span class="repair-orphan-size">{{ formatVolumeSize(item.size) }}</span>
+                </li>
+              </ul>
+
+              <p
+                v-if="orphans.recoverable > 0 && orphans.blocked_reason"
+                class="hint repair-orphans-hint"
+              >
+                {{ orphans.blocked_reason }}
+              </p>
+
+              <div class="repair-orphan-actions">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  :disabled="starting"
+                  @click="beginRebuild"
+                >
+                  重建索引
+                </button>
+                <template v-if="orphans.recoverable === 0">
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    :disabled="starting"
+                    @click="beginCleanup('quarantine')"
+                  >
+                    移入隔离目录
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-danger btn-sm"
+                    :disabled="starting"
+                    @click="requestDeleteAll"
+                  >
+                    {{ deleteConfirm ? '确认删除？' : '彻底删除' }}
+                  </button>
+                </template>
+              </div>
+            </section>
+
             <div class="modal-actions">
               <button type="button" class="btn btn-ghost" :disabled="starting" @click="close">
                 取消
@@ -447,13 +711,13 @@ onBeforeUnmount(() => {
               <div class="repair-running-head">
                 <span class="repair-phase">
                   <AppIcon name="loader" :size="14" />
-                  {{ phaseLabel(job.phase) }}
+                  {{ jobPhaseText }}
                 </span>
-                <span class="hint">{{ modeLabel }}</span>
+                <span v-if="!isOrphanJob" class="hint">{{ modeLabel }}</span>
               </div>
 
               <div
-                v-if="percent !== null"
+                v-if="!isOrphanJob && percent !== null"
                 class="progress-track"
                 role="progressbar"
                 aria-valuemin="0"
@@ -466,12 +730,12 @@ onBeforeUnmount(() => {
                 v-else
                 class="progress-track repair-progress-indeterminate"
                 role="progressbar"
-                aria-valuetext="校验进行中"
+                :aria-valuetext="isOrphanJob ? '作业进行中' : '校验进行中'"
               >
                 <div class="progress-fill"></div>
               </div>
 
-              <div class="repair-running-stats">
+              <div v-if="!isOrphanJob" class="repair-running-stats">
                 <span>
                   卷 {{ formatCount(job.volumes_checked) }} /
                   {{ job.volumes_total > 0 ? formatCount(job.volumes_total) : '—' }}
@@ -486,25 +750,116 @@ onBeforeUnmount(() => {
                 </span>
               </div>
 
-              <div v-if="job.bad_volumes > 0" class="repair-bad-hint">
+              <div v-if="!isOrphanJob && job.bad_volumes > 0" class="repair-bad-hint">
                 <AppIcon name="alert" :size="13" />
                 已发现 {{ formatCount(job.bad_volumes) }} 个坏卷
               </div>
 
-              <div class="repair-current">
+              <div v-if="!isOrphanJob" class="repair-current">
                 当前卷：
                 <span class="repair-mono">{{ job.current_volume || '—' }}</span>
               </div>
             </div>
 
             <div v-else class="repair-result">
-              <p
-                v-if="job.status === 'done' && summary.badVolumes === 0"
-                class="repair-message repair-message-ok"
-              >
-                <AppIcon name="check-circle" :size="16" />
-                校验完成，未发现损坏的卷。
-              </p>
+              <template v-if="isOrphanJob">
+                <p v-if="job.status === 'error'" class="repair-message repair-message-err">
+                  <AppIcon name="x-circle" :size="16" />
+                  {{ job.error || '作业失败。' }}
+                </p>
+                <p v-else-if="job.status === 'cancelled'" class="repair-message">
+                  作业已取消。
+                </p>
+                <template v-else-if="job.status === 'done'">
+                  <template v-if="job.mode === 'rebuild'">
+                    <p v-if="rebuildReport" class="repair-message repair-message-ok">
+                      <AppIcon name="check-circle" :size="16" />
+                      索引重建完成 — 恢复
+                      {{ formatCount(rebuildReport.versions) }} 个版本、{{
+                        formatCount(rebuildReport.files)
+                      }}
+                      个文件
+                    </p>
+                    <p v-else class="repair-message repair-message-ok">
+                      <AppIcon name="check-circle" :size="16" />
+                      索引重建完成。
+                    </p>
+                    <p v-if="rebuildReport?.index_backup" class="hint repair-backup-path">
+                      旧索引已备份：
+                      <span class="repair-mono">{{ rebuildReport.index_backup }}</span>
+                    </p>
+                  </template>
+                  <template v-else>
+                    <p v-if="cleanupReport === null" class="repair-message repair-message-ok">
+                      <AppIcon name="check-circle" :size="16" />
+                      清理完成。
+                    </p>
+                    <p
+                      v-else-if="cleanupIsDelete"
+                      class="repair-message repair-message-ok"
+                    >
+                      <AppIcon name="check-circle" :size="16" />
+                      已删除 {{ formatCount(cleanupReport.deleted) }} 个卷（共
+                      {{ formatCount(cleanupTotal) }}）
+                    </p>
+                    <p v-else class="repair-message repair-message-ok">
+                      <AppIcon name="check-circle" :size="16" />
+                      已隔离 {{ formatCount(cleanupReport.quarantined) }} 个卷（共
+                      {{ formatCount(cleanupTotal) }}）到
+                      <span class="repair-mono">
+                        {{ cleanupReport.quarantine_dir || '—' }}
+                      </span>
+                    </p>
+
+                    <section
+                      v-if="cleanupReport !== null && cleanupReport.skipped.length > 0"
+                      class="repair-section"
+                    >
+                      <h4 class="repair-section-title">
+                        跳过（{{ formatCount(cleanupReport.skipped.length) }}）
+                      </h4>
+                      <ul class="repair-file-list">
+                        <li
+                          v-for="(name, index) in cleanupReport.skipped"
+                          :key="index"
+                          class="repair-mono"
+                        >
+                          {{ name }}
+                        </li>
+                      </ul>
+                    </section>
+                  </template>
+
+                  <section v-if="orphanJobWarnings.length > 0" class="repair-section">
+                    <h4 class="repair-section-title repair-section-title-warn">
+                      警告（{{ formatCount(orphanJobWarnings.length) }}）
+                    </h4>
+                    <ul class="warning-list">
+                      <li
+                        v-for="(warning, index) in orphanJobWarnings.slice(
+                          0,
+                          MAX_REPORT_ITEMS,
+                        )"
+                        :key="index"
+                      >
+                        {{ warning }}
+                      </li>
+                    </ul>
+                    <p v-if="orphanJobWarnings.length > MAX_REPORT_ITEMS" class="hint">
+                      仅显示前 {{ MAX_REPORT_ITEMS }} 条警告。
+                    </p>
+                  </section>
+                </template>
+              </template>
+
+              <template v-else>
+                <p
+                  v-if="job.status === 'done' && summary.badVolumes === 0"
+                  class="repair-message repair-message-ok"
+                >
+                  <AppIcon name="check-circle" :size="16" />
+                  校验完成，未发现损坏的卷。
+                </p>
               <p
                 v-else-if="job.status === 'done'"
                 class="repair-message repair-message-warn"
@@ -709,6 +1064,7 @@ onBeforeUnmount(() => {
                   服务端未返回详细报告。
                 </p>
               </template>
+              </template>
             </div>
 
             <div class="modal-actions">
@@ -859,6 +1215,98 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   margin-top: 12px;
+}
+
+.repair-orphans-loading {
+  margin-top: 12px;
+}
+
+.repair-orphans {
+  margin-top: 16px;
+  padding-top: 13px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.repair-orphans-title {
+  margin: 0 0 8px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.repair-orphan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 180px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.repair-orphan-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 5px 9px;
+  border: 1px solid var(--border-soft);
+  border-left: 3px solid var(--warn);
+  border-radius: 0 4px 4px 0;
+  background: var(--panel-2);
+  font-size: 11.5px;
+}
+
+.repair-orphan-type {
+  flex-shrink: 0;
+  margin-top: 0;
+  font-family: var(--mono);
+}
+
+.repair-orphan-type-dlist {
+  border-color: rgba(226, 106, 106, 0.45);
+  color: var(--err);
+}
+
+.repair-orphan-type-dblock {
+  border-color: rgba(74, 158, 255, 0.45);
+  color: var(--accent-2);
+}
+
+.repair-orphan-type-dindex {
+  background: var(--panel);
+  color: var(--muted);
+}
+
+.repair-orphan-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repair-orphan-size {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.repair-orphans-hint {
+  margin: 8px 0 0;
+}
+
+.repair-orphan-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 9px;
+}
+
+.repair-backup-path {
+  margin: 0 0 8px;
 }
 
 .repair-running {

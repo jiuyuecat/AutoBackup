@@ -183,11 +183,26 @@ func (s *Server) handleTaskPath(w http.ResponseWriter, r *http.Request) {
 			s.taskRestore(w, r, id)
 		case "repair":
 			s.taskRepair(w, r, id)
+		case "rebuild":
+			s.taskRebuild(w, r, id)
+		case "orphans":
+			s.taskOrphans(w, r, id)
 		case "export":
 			s.taskExport(w, r, id)
 		default:
 			writeError(w, r, http.StatusNotFound, "接口不存在")
 		}
+	case 3:
+		id, collection, action := parts[0], parts[1], parts[2]
+		if id == "" || collection == "" || action == "" {
+			writeError(w, r, http.StatusNotFound, "接口不存在")
+			return
+		}
+		if collection == "orphans" && action == "cleanup" {
+			s.taskOrphanCleanup(w, r, id)
+			return
+		}
+		writeError(w, r, http.StatusNotFound, "接口不存在")
 	case 4:
 		id, collection, vid, action := parts[0], parts[1], parts[2], parts[3]
 		if id == "" || vid == "" || collection != "versions" || action != "delete" {
@@ -388,12 +403,25 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request, id string) {
 		writeError(w, r, http.StatusConflict, "任务正在运行或排队中，无法删除")
 		return
 	}
+	task, err := s.store.GetTask(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		return
+	}
+	removeIndex := queryBool(r, "delete_index")
+	removeBackup := queryBool(r, "delete_backup")
 	if err := s.store.DeleteTask(r.Context(), id); err != nil {
 		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
 	s.refreshScheduler(r.Context())
-	writeJSON(w, r, http.StatusOK, okBody{OK: true})
+	result := removeTaskArtifacts(task, s.dataDir, removeIndex, removeBackup)
+	writeJSON(w, r, http.StatusOK, deleteTaskBody{
+		OK:            true,
+		IndexRemoved:  result.indexRemoved,
+		BackupRemoved: result.backupRemoved,
+		Warnings:      result.warnings,
+	})
 }
 
 // taskRun 手动把任务加入队列；已在运行/排队时返回 409。

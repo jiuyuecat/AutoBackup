@@ -704,7 +704,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | POST | `/api/tasks` | 新建任务 |
 | GET | `/api/tasks/{id}` | 任务详情 |
 | PUT | `/api/tasks/{id}` | 更新任务 |
-| DELETE | `/api/tasks/{id}` | 删除任务（可选删除索引库，不删备份文件） |
+| DELETE | `/api/tasks/{id}` | 删除任务（可选 `delete_index`/`delete_backup`） |
 | POST | `/api/tasks/{id}/run` | 立即运行 |
 | POST | `/api/tasks/{id}/cancel` | 取消运行/排队 |
 | POST | `/api/tasks/run` | 批量运行 |
@@ -717,6 +717,9 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | POST | `/api/repair/{jobid}/cancel` | 取消校验/修复作业 |
 | GET | `/api/repair/{jobid}` | 校验/修复作业进度与报告 |
 | POST | `/api/tasks/{id}/repair` | 启动增量任务校验/修复（`mode=verify|repair`） |
+| GET | `/api/tasks/{id}/orphans` | 分析目标目录中索引库未记录的卷 |
+| POST | `/api/tasks/{id}/rebuild` | 从目标目录的 dlist/dindex/dblock 重建索引库 |
+| POST | `/api/tasks/{id}/orphans/cleanup` | 隔离或删除未记录的卷（`mode=quarantine|delete`） |
 | POST | `/api/tasks/{id}/versions/{vid}/delete` | 删除版本（P4） |
 | GET | `/api/logs` | 历史日志（task/level/limit/offset，返回 date/total/has_more） |
 | GET | `/api/settings` | 全局设置 |
@@ -739,9 +742,19 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 - `mode=verify`：只读校验，不改任何卷或索引库。
 - `mode=repair`：先校验，再重建缺失/损坏的 dindex 与 dlist；对坏 dblock，保留仍可读的块，并从源目录重新切块补回哈希匹配的块，写入新 dblock/dindex，更新索引库映射。
 - 报告列出坏卷、受影响文件/版本、已恢复块、未恢复块和不可恢复文件；无法从源目录找回的历史块不会被伪造为成功。
-- 本版本不自动重建损坏的整个索引库；索引库不可用时直接返回错误，需用重建工具处理。
 
 作业状态与报告通过 `/api/repair/{jobid}` 轮询；取消只终止后续处理，已提交的卷和索引事务保持原子一致。
+
+#### 未记录的卷、索引重建与清理
+
+写卷顺序是“卷文件原子改名 → 索引库事务提交”，进程被强杀、索引库被重建或旧任务残留都可能在目标目录留下索引库没有记录的卷。处理规则：
+
+- 启动对账不再逐文件刷 WARN，改为每个任务一条汇总（数量、dlist/dblock/dindex 分布、总大小）。
+- 写卷前把“已落盘、尚未记账”的卷名写入 `{target}/.tmp/{taskid}.pending.json`；正常提交后移除。启动对账读取该清单，删除仍未被索引库记录的残留（已记账或文件名不合法的条目跳过），并删除清单。该清单是唯一会被自动删除的未记录卷来源。
+- `GET /api/tasks/{id}/orphans` 只读分析，返回 `items`、`by_type`、`total_size`、`recoverable`（未记录 dlist 数量）与 `blocked_reason`。
+- `POST /api/tasks/{id}/rebuild` 调用 `rebuild` 引擎：在 `index/.{taskid}.rebuild-{jobid}.db` 生成新库，成功后旧库（含 `-wal/-shm/-journal`）改名为 `{taskid}.db.bak-YYYYMMDD_HHMMSS`，再原子启用新库；失败或取消不动旧库。目标目录中的所有 dlist 版本都会被恢复。
+- `POST /api/tasks/{id}/orphans/cleanup`：`mode=quarantine` 默认把未记录卷移入 `{target}/.orphan-YYYYMMDD_HHMMSS/`（可手动还原），`mode=delete` 彻底删除。只要存在未记录的 dlist（可能是可恢复版本），清理直接返回 409；必须先重建索引。
+- 三个接口都要求 incremental 任务空闲：任务运行/排队时分别返回 409；重建与清理作业与校验/修复共用串行队列、调度器暂停和任务锁。
 
 `/api/state` 载荷：
 

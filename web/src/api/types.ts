@@ -282,9 +282,30 @@ export interface RestoreJob {
   finished_at: string
 }
 
+// ---- 未记录卷分析、索引重建与清理（GET /api/tasks/{id}/orphans 等） ----
+
+export type OrphanType = 'dlist' | 'dblock' | 'dindex'
+
+/** 目标目录中存在、但索引未记录的卷文件。 */
+export interface OrphanItem {
+  name: string
+  type: OrphanType
+  size: number
+}
+
+/** GET /api/tasks/{id}/orphans 的报告；recoverable 是未记录 dlist 的数量。 */
+export interface OrphanReport {
+  items: OrphanItem[]
+  by_type: Record<string, number>
+  total_size: number
+  recoverable: number
+  /** 存在未记录 dlist 时的中文说明；否则为空串。 */
+  blocked_reason: string
+}
+
 // ---- 校验与坏卷修复（POST /api/tasks/{id}/repair、GET /api/repair/{jobid}） ----
 
-export type RepairMode = 'verify' | 'repair'
+export type RepairMode = 'verify' | 'repair' | 'rebuild' | 'cleanup'
 export type RepairJobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled'
 
 /** 报告中一个损坏卷的详情；blocks/affected_files 为数量。 */
@@ -313,6 +334,25 @@ export interface RepairReport {
   errors: string[]
 }
 
+/** 索引重建结束后的摘要；index_backup 为旧索引备份路径。 */
+export interface RebuildReport {
+  versions: number
+  files: number
+  blocks: number
+  block_sets: number
+  index_backup: string
+  warnings: string[]
+}
+
+/** 清理未记录卷结束后的摘要；skipped 是不兼容或失败的卷名。 */
+export interface CleanupReport {
+  quarantine_dir: string
+  quarantined: number
+  deleted: number
+  skipped: string[]
+  bytes: number
+}
+
 /** 校验/修复异步作业；report 只在进入终态后返回。 */
 export interface RepairJob {
   id: string
@@ -334,6 +374,8 @@ export interface RepairJob {
   started_at: string
   finished_at: string
   report?: RepairReport
+  rebuild?: RebuildReport
+  cleanup?: CleanupReport
 }
 
 // ---- 设置、YAML 导入导出与目录浏览（docs/DEVELOPMENT.md 第 14.3 节） ----

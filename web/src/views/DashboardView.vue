@@ -24,6 +24,8 @@ const router = useRouter()
 
 const busy = ref(false)
 const pendingDelete = ref<TaskRow | null>(null)
+const deleteIndex = ref(false)
+const deleteBackup = ref(false)
 const repairTask = ref<{ id: string; name: string } | null>(null)
 
 const rows = computed<TaskRow[]>(() => {
@@ -127,6 +129,8 @@ async function handleCancel(id: string): Promise<void> {
 }
 
 function requestDelete(row: TaskRow): void {
+  deleteIndex.value = false
+  deleteBackup.value = false
   pendingDelete.value = row
 }
 
@@ -135,7 +139,10 @@ async function confirmDelete(): Promise<void> {
   if (row === null) return
   await withBusy(async () => {
     try {
-      await apiDeleteTask(row.id)
+      await apiDeleteTask(row.id, {
+        deleteIndex: deleteIndex.value,
+        deleteBackup: deleteBackup.value,
+      })
       pendingDelete.value = null
       setBanner('success', `任务「${row.name}」已删除`)
     } catch (err) {
@@ -231,13 +238,24 @@ async function confirmDelete(): Promise<void> {
     <ConfirmDialog
       :open="pendingDelete !== null"
       title="删除任务"
-      :message="`确定删除任务「${pendingDelete?.name ?? ''}」吗？任务配置会从数据库中移除，已生成的备份文件不会被删除。`"
+      :message="`确定删除任务「${pendingDelete?.name ?? ''}」吗？任务配置会从数据库中移除。`"
       confirm-text="删除"
       danger
       :busy="busy"
       @cancel="pendingDelete = null"
       @confirm="confirmDelete"
-    />
+    >
+      <div class="delete-options">
+        <label class="check-row">
+          <input v-model="deleteIndex" type="checkbox" />
+          <span>同时删除索引库</span>
+        </label>
+        <label class="check-row">
+          <input v-model="deleteBackup" type="checkbox" />
+          <span>同时删除备份文件</span>
+        </label>
+      </div>
+    </ConfirmDialog>
 
     <RepairDialog
       :open="repairTask !== null"
@@ -459,6 +477,17 @@ async function confirmDelete(): Promise<void> {
 
 .icon-busy {
   animation: dash-spin 1.1s linear infinite;
+}
+
+.delete-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  background: var(--panel-2);
 }
 
 @keyframes dash-spin {

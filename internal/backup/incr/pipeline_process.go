@@ -224,6 +224,8 @@ func (r *run) sealCurrent(ctx context.Context) error {
 		}
 		return fmt.Errorf("封存数据卷失败: %w", err)
 	}
+	// dblock 已原子改名到正式路径，但尚未记账；先写入 pending 清单。
+	r.journal.add(sealed.Name)
 
 	blocks := writer.Blocks()
 	if err := ctx.Err(); err != nil {
@@ -248,6 +250,7 @@ func (r *run) sealCurrent(ctx context.Context) error {
 		r.removeVolumeFile(sealed.Path)
 		return fmt.Errorf("写索引卷失败: %w", err)
 	}
+	r.journal.add(indexVol.Name)
 
 	if err := ctx.Err(); err != nil {
 		r.removeVolumeFile(indexVol.Path)
@@ -264,6 +267,8 @@ func (r *run) sealCurrent(ctx context.Context) error {
 		}
 		return err
 	}
+	// 索引库已提交：两个卷的 pending 记录可以移除。
+	r.journal.remove(sealed.Name, indexVol.Name)
 
 	for i, ref := range blocks {
 		block, ok := r.blocks[blockKey{hash: ref.Hash, size: ref.Size}]

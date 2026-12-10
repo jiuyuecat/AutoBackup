@@ -115,7 +115,7 @@ func TestSubmitValidatesTaskAndRejectsDuplicate(t *testing.T) {
 	})
 	startRepairjobManager(t, m)
 
-	if _, err := m.Submit("full-task", repair.ModeRepair); !errors.Is(err, ErrUnsupportedTask) {
+	if _, err := m.Submit("full-task", ModeRepair); !errors.Is(err, ErrUnsupportedTask) {
 		t.Fatalf("全量任务提交错误 = %v，期望 ErrUnsupportedTask", err)
 	}
 
@@ -123,7 +123,7 @@ func TestSubmitValidatesTaskAndRejectsDuplicate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("提交增量任务失败: %v", err)
 	}
-	if job.Mode != repair.ModeRepair {
+	if job.Mode != ModeRepair {
 		t.Errorf("空模式未按 repair 处理，实际 %q", job.Mode)
 	}
 
@@ -133,7 +133,7 @@ func TestSubmitValidatesTaskAndRejectsDuplicate(t *testing.T) {
 		t.Fatal("等待修复引擎启动超时")
 	}
 
-	if _, err := m.Submit("inc-task", repair.ModeVerify); !errors.Is(err, ErrDuplicateJob) {
+	if _, err := m.Submit("inc-task", ModeVerify); !errors.Is(err, ErrDuplicateJob) {
 		t.Fatalf("重复提交错误 = %v，期望 ErrDuplicateJob", err)
 	}
 
@@ -154,7 +154,7 @@ func TestSubmitValidatesTaskAndRejectsDuplicate(t *testing.T) {
 	if err := m2.Start(ctx); err != nil {
 		t.Fatalf("启动第二个管理器失败: %v", err)
 	}
-	job2, err := m2.Submit("inc-task", repair.ModeVerify)
+	job2, err := m2.Submit("inc-task", ModeVerify)
 	if err != nil {
 		t.Fatalf("终态后重新提交失败: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestJobSuccessCopiesProgressAndReport(t *testing.T) {
 	})
 	startRepairjobManager(t, m)
 
-	job, err := m.Submit("inc-task", repair.ModeRepair)
+	job, err := m.Submit("inc-task", ModeRepair)
 	if err != nil {
 		t.Fatalf("提交失败: %v", err)
 	}
@@ -246,7 +246,7 @@ func TestJobReportErrorsBecomeErrorStatus(t *testing.T) {
 	})
 	startRepairjobManager(t, m)
 
-	job, err := m.Submit("inc-task", repair.ModeRepair)
+	job, err := m.Submit("inc-task", ModeRepair)
 	if err != nil {
 		t.Fatalf("提交失败: %v", err)
 	}
@@ -279,7 +279,7 @@ func TestCancelQueuedAndRunningJobs(t *testing.T) {
 	})
 	startRepairjobManager(t, m)
 
-	first, err := m.Submit("task-a", repair.ModeVerify)
+	first, err := m.Submit("task-a", ModeVerify)
 	if err != nil {
 		t.Fatalf("提交第一个作业失败: %v", err)
 	}
@@ -292,7 +292,7 @@ func TestCancelQueuedAndRunningJobs(t *testing.T) {
 		t.Fatal("等待第一个作业启动超时")
 	}
 
-	second, err := m.Submit("task-b", repair.ModeRepair)
+	second, err := m.Submit("task-b", ModeRepair)
 	if err != nil {
 		t.Fatalf("提交第二个作业失败: %v", err)
 	}

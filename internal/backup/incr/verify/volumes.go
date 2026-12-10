@@ -478,7 +478,7 @@ func (v *verifier) readDIndex(vol *index.RemoteVolume) *verifyDIndexResult {
 }
 
 // checkDiskExtras 报告目标目录中匹配本任务卷名但不在 remotevolume 的文件。
-// 只报告，不删除。
+// 只报告，不删除；同一任务的多余卷合并为一条汇总 warning。
 func (v *verifier) checkDiskExtras() error {
 	taskID := strings.TrimSpace(v.opts.Task.ID)
 	if taskID == "" {
@@ -488,6 +488,9 @@ func (v *verifier) checkDiskExtras() error {
 	if err != nil {
 		return fmt.Errorf("读取目标目录 %s 失败: %w", v.target, err)
 	}
+
+	var dblock, dindex, dlist int
+	var totalSize int64
 	for _, entry := range entries {
 		if err := v.checkCtx(); err != nil {
 			return err
@@ -502,9 +505,48 @@ func (v *verifier) checkDiskExtras() error {
 		if _, ok := v.volumeByName[name]; ok {
 			continue
 		}
-		v.warnf("目标目录存在索引库未记录的卷文件 %s（不自动删除）", name)
+		info, err := entry.Info()
+		if err != nil {
+			v.warnf("读取目标目录多余卷文件信息失败 %s: %v", name, err)
+			continue
+		}
+		totalSize += info.Size()
+		switch {
+		case strings.HasSuffix(name, ".dblock.zip"):
+			dblock++
+		case strings.HasSuffix(name, ".dindex.zip"):
+			dindex++
+		case strings.HasSuffix(name, ".dlist.zip"):
+			dlist++
+		}
+	}
+
+	count := dblock + dindex + dlist
+	if count > 0 {
+		v.warnf("目标目录存在 %d 个索引库未记录的卷（dlist %d / dblock %d / dindex %d，共 %s）（不自动删除）",
+			count, dlist, dblock, dindex, verifyHumanSize(totalSize))
 	}
 	return nil
+}
+
+// verifyHumanSize 把字节数格式化为 B/KB/MB/GB，保留 1 位小数（B 不带小数）。
+// 与 reconcile 的汇总 warning 使用同一套单位风格。
+func verifyHumanSize(size int64) string {
+	if size < 0 {
+		size = 0
+	}
+	if size < 1024 {
+		return fmt.Sprintf("%d B", size)
+	}
+	units := []string{"KB", "MB", "GB"}
+	value := float64(size)
+	for i, unit := range units {
+		value /= 1024
+		if value < 1024 || i == len(units)-1 {
+			return fmt.Sprintf("%.1f %s", value, unit)
+		}
+	}
+	return fmt.Sprintf("%d B", size)
 }
 
 // verifyVolumeFileName 判断文件名是否为本任务的增量卷。

@@ -150,7 +150,7 @@ func TestTaskRepairAPI(t *testing.T) {
 		t.Fatalf("启动修复 = %d %s，期望 200", rec.Code, rec.Body.String())
 	}
 	job := decodeRepairJob(t, rec)
-	if job.ID == "" || job.TaskID != "inc" || job.Mode != repair.ModeRepair || job.Status != repairjob.StatusQueued {
+	if job.ID == "" || job.TaskID != "inc" || job.Mode != repairjob.ModeRepair || job.Status != repairjob.StatusQueued {
 		t.Errorf("作业快照不匹配: %+v", job)
 	}
 	if job.Warnings == nil {
@@ -183,7 +183,7 @@ func TestTaskRepairAPI(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("verify 提交 = %d %s，期望 200", rec.Code, rec.Body.String())
 	}
-	if got := decodeRepairJob(t, rec); got.Mode != repair.ModeVerify {
+	if got := decodeRepairJob(t, rec); got.Mode != repairjob.ModeVerify {
 		t.Errorf("verify 作业模式 = %q，期望 verify", got.Mode)
 	}
 

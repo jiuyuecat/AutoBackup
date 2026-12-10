@@ -191,6 +191,9 @@ type run struct {
 	fileIDs   map[string]int64
 	dlistPath string
 
+	// pendingJournal 记录已落盘、尚未记账的卷名，崩溃后由启动对账清理。
+	journal *pendingJournal
+
 	// 进度与结果
 	fileCount     int64
 	totalSize     int64
@@ -220,6 +223,9 @@ func (r *run) run(ctx context.Context) (Result, error) {
 			r.warn("%s", warning)
 		}
 	}
+
+	// cleanTmp 之后再创建 pending 清单，确保 .tmp 目录存在且不清理本次清单。
+	r.journal = newPendingJournal(r.target, r.task.ID, r.warn)
 
 	if err := r.loadPrevious(ctx); err != nil {
 		return result, err
@@ -256,6 +262,7 @@ func (r *run) run(ctx context.Context) (Result, error) {
 
 	if len(r.changes.Added) == 0 && len(r.changes.Changed) == 0 && len(r.changes.Deleted) == 0 {
 		r.info("[%s] 无变化，跳过新版本", r.task.ID)
+		r.journal.clear()
 		r.removeEmptyTmpDir()
 		return result, nil
 	}
@@ -292,6 +299,9 @@ func (r *run) run(ctx context.Context) (Result, error) {
 	r.committed = true
 	result.NewVersion = true
 	result.Timestamp = r.startedAt.UTC().Format(time.RFC3339)
+
+	// 版本提交成功：pending 清单里不应再有本任务的卷，删除清单文件。
+	r.journal.clear()
 
 	elapsed := r.p.now().Sub(r.startedAt)
 	if elapsed < 0 {

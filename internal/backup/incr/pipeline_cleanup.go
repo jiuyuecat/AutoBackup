@@ -70,7 +70,13 @@ func (r *run) cleanupFailure() {
 		}
 	}
 
-	// 4. 清理 .tmp 下本任务残留。当前 writer 已 Abort，这里覆盖此前封卷失败等
+	// 4. 先删除 pending 清单，避免清单文件阻止下面的 .tmp 目录清理；失败路径
+	// 已在本函数中显式删除卷文件，不依赖清单。
+	if r.journal != nil {
+		r.journal.clear()
+	}
+
+	// 5. 清理 .tmp 下本任务残留。当前 writer 已 Abort，这里覆盖此前封卷失败等
 	// 情况留下的临时文件。
 	if warnings, err := r.cleanTmp(); err != nil {
 		r.warn("清理临时目录失败: %v", err)

@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"strings"
 
-	"autobackup/internal/backup/incr/repair"
+	"autobackup/internal/backup/incr/orphan"
 	"autobackup/internal/config"
 	"autobackup/internal/repairjob"
 )
@@ -57,11 +57,11 @@ func (s *Server) taskRepair(w http.ResponseWriter, r *http.Request, id string) {
 	if !decodeOptionalJSONBody(w, r, &body) {
 		return
 	}
-	mode := repair.Mode(strings.ToLower(strings.TrimSpace(body.Mode)))
+	mode := repairjob.Mode(strings.ToLower(strings.TrimSpace(body.Mode)))
 	if mode == "" {
-		mode = repair.ModeRepair
+		mode = repairjob.ModeRepair
 	}
-	if mode != repair.ModeVerify && mode != repair.ModeRepair {
+	if mode != repairjob.ModeVerify && mode != repairjob.ModeRepair {
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("模式 %q 无效：只支持 verify、repair", body.Mode))
 		return
 	}
@@ -84,6 +84,8 @@ func writeRepairSubmitError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, repairjob.ErrDuplicateJob):
 		writeError(w, r, http.StatusConflict, err.Error())
 	case errors.Is(err, repairjob.ErrTaskBusy):
+		writeError(w, r, http.StatusConflict, err.Error())
+	case errors.Is(err, orphan.ErrProtected), errors.Is(err, orphan.ErrNothingToClean):
 		writeError(w, r, http.StatusConflict, err.Error())
 	case errors.Is(err, repairjob.ErrManagerStopped):
 		writeError(w, r, http.StatusServiceUnavailable, err.Error())

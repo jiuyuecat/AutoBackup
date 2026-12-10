@@ -147,7 +147,13 @@ func reconcileIncrementalTasks(ctx context.Context, store *config.Store, dataDir
 		indexPath := filepath.Join(dataDir, "index", task.ID+".db")
 		if _, err := os.Stat(indexPath); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				continue // 从未运行过，没有可对账的卷
+				// 从未运行过，没有可对账的卷；若目标目录已有清单卷，提示可以
+				// 从卷重建索引（常见于索引库被删除或换 data-dir）。
+				if count := countDListVolumes(task.TargetPath, task.ID); count > 0 {
+					log.Warn("[%s] 索引库不存在，目标目录发现 %d 个版本清单；可在“校验与修复”中重建索引",
+						task.ID, count)
+				}
+				continue
 			}
 			log.Warn("[%s] 检查索引库失败，跳过启动对账: %v", task.ID, err)
 			continue
@@ -162,9 +168,9 @@ func reconcileIncrementalTasks(ctx context.Context, store *config.Store, dataDir
 		if runErr != nil {
 			log.Warn("[%s] 启动对账未完成: %v", task.ID, runErr)
 		}
-		if report.TemporaryRemoved > 0 || len(report.Missing) > 0 || len(report.Extra) > 0 || report.OrphanBlocks > 0 {
-			log.Info("[%s] 启动对账: temporary=%d, missing=%d, extra=%d, orphan_blocks=%d",
-				task.ID, report.TemporaryRemoved, len(report.Missing), len(report.Extra), report.OrphanBlocks)
+		if report.TemporaryRemoved > 0 || report.PendingRemoved > 0 || len(report.Missing) > 0 || len(report.Extra) > 0 || report.OrphanBlocks > 0 {
+			log.Info("[%s] 启动对账: temporary=%d, pending=%d, missing=%d, extra=%d, orphan_blocks=%d",
+				task.ID, report.TemporaryRemoved, report.PendingRemoved, len(report.Missing), len(report.Extra), report.OrphanBlocks)
 		}
 		if closeErr != nil {
 			log.Warn("[%s] 关闭索引库失败: %v", task.ID, closeErr)
@@ -210,6 +216,30 @@ func (r *backupRunner) applyIncrementalMaintenance(ctx context.Context, task con
 	if report.DeletedVolumes > 0 {
 		r.log.Info("[%s] compact 回收 %d 个卷，释放 %d 字节", task.ID, report.DeletedVolumes, report.ReclaimedBytes)
 	}
+}
+
+// countDListVolumes 统计目标目录顶层本任务的 dlist 清单卷数量；用于索引库
+// 缺失时提示可以重建索引。读取失败返回 0。
+func countDListVolumes(target, taskID string) int {
+	if strings.TrimSpace(target) == "" || taskID == "" {
+		return 0
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return 0
+	}
+	prefix := taskID + "_"
+	count := 0
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".dlist.zip") {
+			count++
+		}
+	}
+	return count
 }
 
 // newRunID 生成运行历史 ID：8 字节随机数的十六进制。
