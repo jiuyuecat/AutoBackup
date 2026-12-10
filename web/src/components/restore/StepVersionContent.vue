@@ -3,18 +3,25 @@ import type { IncrementalVersion, RestoreVersion } from '../../api/types'
 import StepContent from './StepContent.vue'
 import StepVersion from './StepVersion.vue'
 
-defineProps<{
-  versions: RestoreVersion[]
-  selectedKey: string
-  loading: boolean
-  error: string
-  actionError: string
-  deletingId: number | null
-  taskId: string
-  selectedVersion: RestoreVersion | null
-  scope: 'all' | 'selected'
-  paths: string[]
-}>()
+withDefaults(
+  defineProps<{
+    versions: RestoreVersion[]
+    selectedKey: string
+    loading: boolean
+    error: string
+    actionError: string
+    deletingId: number | null
+    taskId: string
+    selectedVersion: RestoreVersion | null
+    scope: 'all' | 'selected'
+    paths: string[]
+    /** 自定义扫描来源是只读的，隐藏删除版本入口。 */
+    deletable?: boolean
+  }>(),
+  {
+    deletable: true,
+  },
+)
 
 const emit = defineEmits<{
   (event: 'update:selectedKey', value: string): void
@@ -34,6 +41,7 @@ const emit = defineEmits<{
       :error="error"
       :action-error="actionError"
       :deleting-id="deletingId"
+      :deletable="deletable"
       @update:selected-key="emit('update:selectedKey', $event)"
       @retry="emit('retry')"
       @delete="emit('delete', $event)"

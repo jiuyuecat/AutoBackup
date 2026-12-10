@@ -201,6 +201,18 @@ export interface TaskRow {
 
 // ---- 恢复相关（docs/DEVELOPMENT.md 第 15 节、P3-3 API 契约） ----
 
+/**
+ * POST /api/restore/scan 扫描未注册备份目录的结果。
+ * id 是服务端一次性 token；后续以 `custom:<id>` 复用任务版本/恢复接口。
+ */
+export interface CustomSourceInfo {
+  id: string
+  path: string
+  kind: TaskType
+  /** 从卷文件名推断出的任务前缀，仅用于展示。 */
+  task_id: string
+}
+
 /** 全量任务的版本就是目标目录中的 zip 文件。 */
 export interface FullVersion {
   kind: 'full'

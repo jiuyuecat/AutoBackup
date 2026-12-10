@@ -10,6 +10,7 @@ import type { Plugin } from 'vite'
 import type {
   ActiveProgress,
   BatchResult,
+  CustomSourceInfo,
   LogEntry,
   OrphanItem,
   OrphanReport,
@@ -245,6 +246,18 @@ const restoreIntervals = new Map<string, ReturnType<typeof setInterval>>()
 const restoreTimeouts = new Map<string, ReturnType<typeof setTimeout>>()
 let restoreCounter = 0
 
+// 自定义恢复目录 mock：扫描固定返回一个增量来源，复用任务 123 的版本数据。
+const CUSTOM_SOURCE_ID = 'mock-source'
+const CUSTOM_TASK_ID = '123'
+const CUSTOM_TASK_KEY = `custom:${CUSTOM_SOURCE_ID}`
+const customMockTask = createTaskDTO({
+  id: CUSTOM_TASK_ID,
+  name: '自定义恢复目录',
+  type: 'incremental',
+  source_path: '',
+  target_path: 'D:\\backup',
+})
+
 function fileEntry(
   path: string,
   type: RestoreEntryType,
@@ -375,6 +388,7 @@ function seedRestoreData(): void {
     })
   }
   versionsByTask.set('photos', incrementalVersions)
+  versionsByTask.set(CUSTOM_TASK_ID, incrementalVersions)
 }
 
 seedRestoreData()
@@ -767,6 +781,37 @@ function isAbsolutePath(value: string): boolean {
   return /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+|\/)/.test(value.trim())
 }
 
+/** 目录浏览 mock：固定 D:\ 与 D:\backup，便于验收 FsPicker 选中后自动扫描。 */
+function mockFsListing(rawPath: string): {
+  roots: string[]
+  path: string
+  parent: string
+  entries: Array<{ name: string; path: string; is_dir: boolean }>
+} {
+  const roots = ['D:\\']
+  const normalized = rawPath.replace(/\//g, '\\').replace(/\\+$/, '')
+  if (normalized === '') {
+    return {
+      roots,
+      path: '',
+      parent: '',
+      entries: [{ name: 'backup', path: 'D:\\backup', is_dir: true }],
+    }
+  }
+  if (normalized.toLowerCase() === 'd:') {
+    return {
+      roots,
+      path: 'D:\\',
+      parent: '',
+      entries: [{ name: 'backup', path: 'D:\\backup', is_dir: true }],
+    }
+  }
+  if (normalized.toLowerCase() === 'd:\\backup') {
+    return { roots, path: 'D:\\backup', parent: 'D:\\', entries: [] }
+  }
+  throw new BadRequest('目录不存在')
+}
+
 function parseFilters(value: unknown): TaskFilter[] {
   if (!Array.isArray(value)) return []
   const result: TaskFilter[] = []
@@ -1023,6 +1068,16 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
+  if (path === '/api/fs/list') {
+    if (method !== 'GET') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const target = (url.searchParams.get('path') ?? '').trim()
+    sendJSON(res, 200, { ok: true, ...mockFsListing(target) })
+    return
+  }
+
   if (path === '/api/system') {
     const snapshot = stateSnapshot()
     const now = Date.now()
@@ -1073,6 +1128,33 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       errors: snapshot.error_count,
       history,
     })
+    return
+  }
+
+  if (path === '/api/restore/scan') {
+    if (method !== 'POST') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const body = await readJSON(req)
+    const target = str(body.path).trim()
+    if (target === '') {
+      sendError(res, 400, '请输入备份目录路径')
+      return
+    }
+    if (!isAbsolutePath(target)) {
+      sendError(res, 400, '备份目录必须是绝对路径')
+      return
+    }
+    // 模拟增量目录重建临时索引的耗时，便于验收加载状态。
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const source: CustomSourceInfo = {
+      id: CUSTOM_SOURCE_ID,
+      path: target,
+      kind: 'incremental',
+      task_id: CUSTOM_TASK_ID,
+    }
+    sendJSON(res, 200, { ok: true, source })
     return
   }
 
@@ -1218,7 +1300,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
-  const match = /^\/api\/tasks\/([^/]+)(?:\/(run|cancel|runs|versions|files|restore))?$/.exec(path)
+  const match = /^\/api\/tasks\/([^/]+)(?:\/(run|cancel|runs|versions|files|restore|export))?$/.exec(path)
   if (match === null) {
     sendError(res, 404, 'not found')
     return
@@ -1226,17 +1308,21 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
   const id = decodeID(match[1])
   const action = match[2] ?? ''
   const task = tasks.get(id)
+  // custom:<id> 来源复用固定任务 123 的只读恢复数据。
+  const customAlias = id === CUSTOM_TASK_KEY
+  const sourceTask = customAlias ? customMockTask : task
+  const versionsKey = customAlias ? CUSTOM_TASK_ID : id
 
   if (action === 'versions') {
     if (method !== 'GET') {
       sendError(res, 405, 'method not allowed')
       return
     }
-    if (task === undefined) {
+    if (sourceTask === undefined) {
       sendError(res, 404, '任务不存在')
       return
     }
-    sendJSON(res, 200, { ok: true, versions: versionsByTask.get(id) ?? [] })
+    sendJSON(res, 200, { ok: true, versions: versionsByTask.get(versionsKey) ?? [] })
     return
   }
 
@@ -1245,7 +1331,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       sendError(res, 405, 'method not allowed')
       return
     }
-    if (task === undefined) {
+    if (sourceTask === undefined) {
       sendError(res, 404, '任务不存在')
       return
     }
@@ -1255,7 +1341,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       return
     }
     const key =
-      task.type === 'full'
+      sourceTask.type === 'full'
         ? `full:${versionParam}`
         : `incremental:${Math.trunc(Number(versionParam))}`
     const all = filesByTaskVersion.get(key)
@@ -1292,17 +1378,36 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       sendError(res, 405, 'method not allowed')
       return
     }
-    if (task === undefined) {
+    if (sourceTask === undefined) {
       sendError(res, 404, '任务不存在')
       return
     }
     const body = await readJSON(req)
-    const result = startMockRestore(task, body)
+    const result = startMockRestore(sourceTask, body)
     if (result.error !== undefined) {
       sendError(res, 400, result.error)
       return
     }
     sendJSON(res, 202, { ok: true, job_id: result.jobId ?? '' })
+    return
+  }
+
+  if (action === 'export') {
+    if (method !== 'GET') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    if (sourceTask === undefined) {
+      sendError(res, 404, '任务不存在')
+      return
+    }
+    // 空 zip（仅 EOCD），用于验证浏览器下载路径。
+    const zip = Buffer.from('504b0506' + '0'.repeat(36), 'hex')
+    res.statusCode = 200
+    res.setHeader('Content-Type', 'application/zip')
+    res.setHeader('Content-Disposition', 'attachment; filename="mock-export.zip"')
+    res.setHeader('Content-Length', String(zip.length))
+    res.end(zip)
     return
   }
 

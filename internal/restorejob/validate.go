@@ -25,15 +25,27 @@ func (m *Manager) buildEntry(req SubmitRequest) (*jobEntry, error) {
 	}
 
 	taskID := strings.TrimSpace(req.TaskID)
-	if taskID == "" {
-		return nil, errors.New("任务 ID 不能为空")
-	}
-	task, err := m.store.GetTask(context.Background(), taskID)
-	if err != nil {
-		if errors.Is(err, config.ErrNotFound) {
-			return nil, fmt.Errorf("任务 %q 不存在", taskID)
+	var task config.Task
+	indexDir := filepath.Join(m.dataDir, "index")
+	if strings.TrimSpace(req.SourceID) != "" {
+		source, ok := m.GetCustomSource(req.SourceID)
+		if !ok {
+			return nil, errors.New("自定义恢复源不存在或已过期，请重新扫描目录")
 		}
-		return nil, fmt.Errorf("读取任务 %q 失败: %w", taskID, err)
+		task = source.Task()
+		indexDir = source.IndexDir
+	} else {
+		if taskID == "" {
+			return nil, errors.New("任务 ID 不能为空")
+		}
+		var err error
+		task, err = m.store.GetTask(context.Background(), taskID)
+		if err != nil {
+			if errors.Is(err, config.ErrNotFound) {
+				return nil, fmt.Errorf("任务 %q 不存在", taskID)
+			}
+			return nil, fmt.Errorf("读取任务 %q 失败: %w", taskID, err)
+		}
 	}
 	if task.Type != config.TaskTypeFull && task.Type != config.TaskTypeIncremental {
 		return nil, fmt.Errorf("任务 %s 的类型 %q 不受支持", task.ID, task.Type)
@@ -56,9 +68,10 @@ func (m *Manager) buildEntry(req SubmitRequest) (*jobEntry, error) {
 	}
 
 	entry := &jobEntry{
-		task:  task,
-		paths: append([]string(nil), req.Paths...),
-		done:  make(chan struct{}),
+		task:     task,
+		indexDir: indexDir,
+		paths:    append([]string(nil), req.Paths...),
+		done:     make(chan struct{}),
 		job: Job{
 			ID:        newJobID(),
 			TaskID:    task.ID,
@@ -83,7 +96,7 @@ func (m *Manager) buildEntry(req SubmitRequest) (*jobEntry, error) {
 		entry.job.Version = version
 	case config.TaskTypeIncremental:
 		entry.job.Kind = "incremental"
-		fileSet, err := m.resolveIncrementalVersion(task, req.VersionID)
+		fileSet, err := m.resolveIncrementalVersion(task, indexDir, req.VersionID)
 		if err != nil {
 			return nil, err
 		}
@@ -201,6 +214,12 @@ func ListFullVersions(targetDir, taskID string) ([]FullVersion, error) {
 		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".zip") {
 			continue
 		}
+		// 目标目录可能混有增量卷，全量版本只认 {taskid}_时间戳.zip。
+		if strings.HasSuffix(name, ".dblock.zip") ||
+			strings.HasSuffix(name, ".dindex.zip") ||
+			strings.HasSuffix(name, ".dlist.zip") {
+			continue
+		}
 		fileInfo, err := entry.Info()
 		if err != nil || !fileInfo.Mode().IsRegular() {
 			continue
@@ -235,12 +254,15 @@ func ValidFullVersionName(name, taskID string) bool {
 }
 
 // resolveIncrementalVersion 打开索引库并解析版本；0 表示最新版本。
-func (m *Manager) resolveIncrementalVersion(task config.Task, versionID int64) (*index.FileSet, error) {
+func (m *Manager) resolveIncrementalVersion(task config.Task, indexDir string, versionID int64) (*index.FileSet, error) {
 	if versionID < 0 {
 		return nil, fmt.Errorf("增量版本 ID %d 无效：不能为负数", versionID)
 	}
+	if strings.TrimSpace(indexDir) == "" {
+		indexDir = filepath.Join(m.dataDir, "index")
+	}
 
-	dbPath := filepath.Join(m.dataDir, "index", task.ID+".db")
+	dbPath := filepath.Join(indexDir, task.ID+".db")
 	if _, err := os.Stat(dbPath); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("任务 %s 的索引库不存在，无法恢复", task.ID)

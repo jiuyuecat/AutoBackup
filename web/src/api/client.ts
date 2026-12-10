@@ -4,6 +4,7 @@ import type {
   ConfigImportAction,
   ConfigImportItem,
   ConfigImportResult,
+  CustomSourceInfo,
   FsEntry,
   FsListing,
   LogEntry,
@@ -191,24 +192,30 @@ export async function updateTask(id: string, payload: TaskPayload): Promise<Task
 }
 
 export interface DeleteTaskOptions {
-  /** 同时删除该任务的本地索引库。 */
-  deleteIndex?: boolean
-  /** 同时删除目标目录中的备份文件。 */
-  deleteBackup?: boolean
+  /** 同时删除整个备份文件夹与该任务的本地索引库。 */
+  deleteData?: boolean
+}
+
+export interface DeleteTaskResult {
+  data_removed: boolean
+  warnings: string[]
 }
 
 export async function deleteTask(
   id: string,
   options: DeleteTaskOptions = {},
-): Promise<void> {
+): Promise<DeleteTaskResult> {
   const params = new URLSearchParams()
-  if (options.deleteIndex === true) params.set('delete_index', '1')
-  if (options.deleteBackup === true) params.set('delete_backup', '1')
+  if (options.deleteData === true) params.set('delete_data', '1')
   const suffix = params.toString()
-  await request<{ ok: true }>(
+  const data = await request<{ ok: true; data_removed?: boolean; warnings?: string[] }>(
     `/tasks/${encodeURIComponent(id)}${suffix === '' ? '' : `?${suffix}`}`,
     { method: 'DELETE' },
   )
+  return {
+    data_removed: data.data_removed === true,
+    warnings: Array.isArray(data.warnings) ? data.warnings : [],
+  }
 }
 
 export async function runTask(id: string): Promise<void> {
@@ -542,6 +549,30 @@ export function normalizeRepairJob(raw: unknown): RepairJob {
     job.cleanup = normalizeCleanupReport(record.cleanup)
   }
   return job
+}
+
+/**
+ * 扫描未注册为任务的备份目录。返回的 token 以 `custom:<id>` 作为后续
+ * versions/files/restore/export 的 taskId 使用。
+ */
+export async function scanRestoreSource(
+  path: string,
+  signal?: AbortSignal,
+): Promise<CustomSourceInfo> {
+  const data = await request<{ ok: true; source?: unknown }>('/restore/scan', {
+    method: 'POST',
+    body: { path },
+    signal,
+  })
+  const source = asRecord(data.source)
+  const id = textField(source, 'id')
+  if (id === '') throw new ApiError('服务没有返回恢复来源编号。', 0)
+  return {
+    id,
+    path: textField(source, 'path'),
+    kind: source.kind === 'full' ? 'full' : 'incremental',
+    task_id: textField(source, 'task_id'),
+  }
 }
 
 export async function listVersions(

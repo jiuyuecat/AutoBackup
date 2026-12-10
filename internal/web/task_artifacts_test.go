@@ -20,80 +20,52 @@ func writeTestFile(t *testing.T, path string) {
 	}
 }
 
-func TestRemoveTaskArtifacts(t *testing.T) {
+func TestValidateTaskDataRemoval(t *testing.T) {
 	dataDir := t.TempDir()
-	target := t.TempDir()
-	task := config.Task{ID: "alpha", Type: config.TaskTypeIncremental, TargetPath: target}
+	root := t.TempDir()
+	target := filepath.Join(root, "backup")
+	writeTestFile(t, filepath.Join(target, "keep.txt"))
 
-	indexDir := filepath.Join(dataDir, "index")
-	keptIndex := []string{
-		filepath.Join(indexDir, "other.db"),
-	}
-	removedIndex := []string{
-		filepath.Join(indexDir, "alpha.db"),
-		filepath.Join(indexDir, "alpha.db-wal"),
-		filepath.Join(indexDir, "alpha.db.bak-20260101_010203"),
-		filepath.Join(indexDir, ".alpha.rebuild-job1.db"),
-	}
-	for _, path := range append(removedIndex, keptIndex...) {
-		writeTestFile(t, path)
+	base := config.Task{ID: "alpha", TargetPath: target}
+	if err := validateTaskDataRemoval(base, dataDir, []config.Task{base}); err != nil {
+		t.Fatalf("普通目标目录应允许删除: %v", err)
 	}
 
-	keptTarget := []string{
-		filepath.Join(target, "alpha_notes.zip"),
-		filepath.Join(target, "alphabet_20260101_010203.zip"),
-		filepath.Join(target, "other_abc.dblock.zip"),
-		filepath.Join(target, ".tmp", "other_abc.tmp"),
-	}
-	removedTarget := []string{
-		filepath.Join(target, "alpha_20260101_010203.zip"),
-		filepath.Join(target, "alpha_abc.dblock.zip"),
-		filepath.Join(target, "alpha_def.dindex.zip"),
-		filepath.Join(target, "alpha_ghi.dlist.zip"),
-		filepath.Join(target, ".tmp", "alpha_volume.tmp"),
-		filepath.Join(target, ".tmp", "alpha.pending.json"),
-	}
-	for _, path := range append(removedTarget, keptTarget...) {
-		writeTestFile(t, path)
+	shared := base
+	shared.ID = "beta"
+	if err := validateTaskDataRemoval(base, dataDir, []config.Task{base, shared}); err == nil {
+		t.Error("共用目标目录应拒绝删除")
 	}
 
-	result := removeTaskArtifacts(task, dataDir, true, true)
-	if result.indexRemoved != len(removedIndex) {
-		t.Errorf("indexRemoved = %d，期望 %d", result.indexRemoved, len(removedIndex))
+	withSource := base
+	withSource.SourcePath = filepath.Join(target, "source")
+	if err := validateTaskDataRemoval(withSource, dataDir, []config.Task{withSource}); err == nil {
+		t.Error("目标目录包含源目录时应拒绝删除")
 	}
-	if result.backupRemoved != 4 {
-		t.Errorf("backupRemoved = %d，期望 4（全量 + 3 类卷）", result.backupRemoved)
+
+	insideData := base
+	insideData.TargetPath = filepath.Join(dataDir, "backup")
+	if err := validateTaskDataRemoval(insideData, dataDir, []config.Task{insideData}); err == nil {
+		t.Error("目标目录位于数据目录内时应拒绝删除")
 	}
-	if len(result.warnings) != 0 {
-		t.Errorf("warnings = %v，期望为空", result.warnings)
-	}
-	for _, path := range removedIndex {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Errorf("索引文件未删除: %s", path)
-		}
-	}
-	for _, path := range keptIndex {
-		if _, err := os.Stat(path); err != nil {
-			t.Errorf("不应删除索引文件 %s: %v", path, err)
-		}
-	}
-	for _, path := range removedTarget {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Errorf("备份文件未删除: %s", path)
-		}
-	}
-	for _, path := range keptTarget {
-		if _, err := os.Stat(path); err != nil {
-			t.Errorf("不应删除文件 %s: %v", path, err)
-		}
+
+	volumeRoot := filepath.VolumeName(target) + string(filepath.Separator)
+	rootTask := base
+	rootTask.TargetPath = volumeRoot
+	if err := validateTaskDataRemoval(rootTask, dataDir, []config.Task{rootTask}); err == nil {
+		t.Error("文件系统根目录应拒绝删除")
 	}
 }
 
-func TestDeleteTaskWithArtifacts(t *testing.T) {
+func TestDeleteTaskWithData(t *testing.T) {
 	env := newTaskEnv(t)
 	env.server.dataDir = t.TempDir()
 	source := t.TempDir()
-	target := t.TempDir()
+	target := filepath.Join(t.TempDir(), "backup")
+	writeTestFile(t, filepath.Join(target, "alpha_20260101_010203.zip"))
+	writeTestFile(t, filepath.Join(target, ".tmp", "alpha_volume.tmp"))
+	writeTestFile(t, filepath.Join(env.server.dataDir, "index", "alpha.db"))
+	writeTestFile(t, filepath.Join(env.server.dataDir, "index", "alpha.db-wal"))
 
 	rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks",
 		sampleTask("alpha", source, target))
@@ -101,13 +73,7 @@ func TestDeleteTaskWithArtifacts(t *testing.T) {
 		t.Fatalf("创建任务状态码 = %d，响应 %s", rec.Code, rec.Body.String())
 	}
 
-	writeTestFile(t, filepath.Join(env.server.dataDir, "index", "alpha.db"))
-	writeTestFile(t, filepath.Join(target, "alpha_20260101_010203.zip"))
-	writeTestFile(t, filepath.Join(target, "alpha_abc.dblock.zip"))
-	writeTestFile(t, filepath.Join(target, "alpha_notes.zip"))
-
-	rec = doJSONRequest(t, env.server, http.MethodDelete,
-		"/api/tasks/alpha?delete_index=1&delete_backup=1", nil)
+	rec = doJSONRequest(t, env.server, http.MethodDelete, "/api/tasks/alpha?delete_data=1", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("DELETE 状态码 = %d，响应 %s", rec.Code, rec.Body.String())
 	}
@@ -115,16 +81,38 @@ func TestDeleteTaskWithArtifacts(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("解析删除响应失败: %v，响应 %s", err, rec.Body.String())
 	}
-	if !body.OK || body.IndexRemoved != 1 || body.BackupRemoved != 2 {
-		t.Errorf("删除结果 = %+v，期望索引 1、备份 2", body)
+	if !body.OK || !body.DataRemoved {
+		t.Errorf("删除结果 = %+v，期望 data_removed=true", body)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Error("备份目录未整体删除")
 	}
 	if _, err := os.Stat(filepath.Join(env.server.dataDir, "index", "alpha.db")); !os.IsNotExist(err) {
 		t.Error("索引库未删除")
 	}
-	if _, err := os.Stat(filepath.Join(target, "alpha_abc.dblock.zip")); !os.IsNotExist(err) {
-		t.Error("备份卷未删除")
+}
+
+func TestDeleteTaskKeepsDataByDefault(t *testing.T) {
+	env := newTaskEnv(t)
+	env.server.dataDir = t.TempDir()
+	source := t.TempDir()
+	target := t.TempDir()
+	writeTestFile(t, filepath.Join(target, "alpha_20260101_010203.zip"))
+	writeTestFile(t, filepath.Join(env.server.dataDir, "index", "alpha.db"))
+
+	rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks",
+		sampleTask("alpha", source, target))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("创建任务状态码 = %d，响应 %s", rec.Code, rec.Body.String())
 	}
-	if _, err := os.Stat(filepath.Join(target, "alpha_notes.zip")); err != nil {
-		t.Errorf("不应删除非任务产物: %v", err)
+	rec = doJSONRequest(t, env.server, http.MethodDelete, "/api/tasks/alpha", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE 状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(target, "alpha_20260101_010203.zip")); err != nil {
+		t.Errorf("未勾选删除数据时备份文件应保留: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(env.server.dataDir, "index", "alpha.db")); err != nil {
+		t.Errorf("未勾选删除数据时索引库应保留: %v", err)
 	}
 }

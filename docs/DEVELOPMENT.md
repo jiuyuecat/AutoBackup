@@ -704,7 +704,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | POST | `/api/tasks` | 新建任务 |
 | GET | `/api/tasks/{id}` | 任务详情 |
 | PUT | `/api/tasks/{id}` | 更新任务 |
-| DELETE | `/api/tasks/{id}` | 删除任务（可选 `delete_index`/`delete_backup`） |
+| DELETE | `/api/tasks/{id}` | 删除任务；`delete_data=1` 时同时删除整个备份文件夹与索引库，否则两者都保留 |
 | POST | `/api/tasks/{id}/run` | 立即运行 |
 | POST | `/api/tasks/{id}/cancel` | 取消运行/排队 |
 | POST | `/api/tasks/run` | 批量运行 |
@@ -713,6 +713,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | GET | `/api/tasks/{id}/files` | 版本文件树（`version`、`path`） |
 | GET | `/api/tasks/{id}/export` | 导出单个版本为 zip（全量 `version` / 增量 `version_id`） |
 | POST | `/api/tasks/{id}/restore` | 启动恢复任务 |
+| POST | `/api/restore/scan` | 扫描自定义备份目录，返回可继续使用的恢复源 |
 | GET | `/api/restore/{jobid}` | 恢复进度 |
 | POST | `/api/repair/{jobid}/cancel` | 取消校验/修复作业 |
 | GET | `/api/repair/{jobid}` | 校验/修复作业进度与报告 |
@@ -729,6 +730,8 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | GET/POST | `/api/fs/list` | 目录浏览（Windows 盘符 / Linux 根目录，由 `fsutil` 提供） |
 
 `POST /api/tasks/{id}/restore` 的 `export_zip=true` 表示不展开恢复文件，而是把整个版本打包成 zip 写入 `target_dir`；作业响应中的 `export_zip`、`exported`、`output_path` 描述导出结果。浏览器下载仍使用 `GET /api/tasks/{id}/export`。有备份正在运行或排队时，恢复提交返回 409。
+
+自定义恢复源使用 `custom:<token>` 作为任务 ID，复用 `/api/tasks/custom:<token>/{versions,files,export,restore}`；token 由 `POST /api/restore/scan` 返回，只保存在服务端内存中，重启后需重新扫描。
 
 `/api/system` 的采样由服务端从进程启动起独立执行，每秒一次，内存中保留最近 5 分钟（约 300 个点）。
 响应中的 `history` 数组按时间正序返回这些点（`time` 为毫秒时间戳，含 CPU/进程 CPU/进程内存/Go 堆/网络收发/源读取），
@@ -819,7 +822,19 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 - 导出只读；不写入索引库，不影响增量去重存储。
 - 全量下载沿用原 zip 文件名；增量使用 `{taskid}_{YYYYMMDD_HHMMSS}.zip`。
 
-索引库丢失时，v1 不提供恢复；P4 增加“从 dlist + dindex 重建索引”。
+### 15.5 自定义恢复目录
+
+未注册为任务的备份目录也可以直接恢复：
+
+- 恢复页第 1 步可在“已注册任务”和“自定义恢复目录”之间切换；选择或输入目录后扫描。
+- 扫描只读取目录顶层的卷文件，按文件名推断任务前缀：
+  - 存在 `{id}_{YYYYMMDD}_{HHMMSS}.dlist.zip` → 增量备份；同一目录只允许一个任务前缀，且不能同时存在全量 zip。
+  - 存在 `{id}_{YYYYMMDD}_{HHMMSS}.zip`（排除 dblock/dindex/dlist）→ 全量备份。
+- 增量目录使用 `rebuild` 引擎在 `{data-dir}/restore-cache/{token}/` 重建临时索引；同一目录再次扫描按 dlist 的名称/大小/mtime 签名复用缓存。服务启动时清空整个缓存目录。
+- 扫描返回 `{id, path, kind, task_id}`；后续版本列表、文件树、导出与恢复都使用 `custom:<id>` 作为任务 ID，恢复作业从缓存索引读取版本并只读访问该目录的卷。
+- 自定义恢复作业同样在备份运行时拒绝提交（409）、暂停调度器并使用推断任务 ID 的任务锁；版本删除对自定义来源不开放。
+- 恢复目标不能等于自定义备份目录；作业日志与普通恢复一致。
+- 索引库丢失时，优先用任务的“校验与修复 → 重建索引”恢复历史版本；自定义恢复目录用于任务配置已删除或备份目录来自其他机器的场景。
 
 ## 16. 阶段计划
 

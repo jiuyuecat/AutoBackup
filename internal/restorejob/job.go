@@ -56,7 +56,9 @@ type Job struct {
 
 // SubmitRequest 是启动一次恢复的请求。
 type SubmitRequest struct {
-	TaskID    string   `json:"task_id"` // 由 Web 路由覆盖为 URL 中的任务 ID
+	TaskID string `json:"task_id"` // 由 Web 路由覆盖为 URL 中的任务 ID
+	// SourceID 非空时从自定义恢复目录恢复；TaskID 被忽略。
+	SourceID  string   `json:"source_id"`
 	VersionID int64    `json:"version_id"`
 	Version   string   `json:"version"`
 	Paths     []string `json:"paths"`

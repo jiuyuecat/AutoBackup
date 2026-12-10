@@ -47,6 +47,7 @@ type Options struct {
 type jobEntry struct {
 	job              Job
 	task             config.Task
+	indexDir         string // 索引目录；自定义恢复源指向 restore-cache，空表示 data-dir/index
 	versionID        int64
 	versionTimestamp string
 	paths            []string
@@ -77,6 +78,13 @@ type Manager struct {
 	// 自己暂停的调度器。
 	pausedScheduler bool
 	notify          chan struct{}
+
+	// customMu 保护自定义恢复源注册表；扫描可能较慢，不能占用 m.mu。
+	customMu      sync.Mutex
+	customSources map[string]*CustomSource
+	customByPath  map[string]string
+	// customScanMu 串行化扫描，避免同一目录被并发重建到同一个缓存路径。
+	customScanMu sync.Mutex
 }
 
 // New 构造恢复作业管理器，不做 IO。
@@ -86,14 +94,16 @@ func New(opts Options) *Manager {
 		now = time.Now
 	}
 	return &Manager{
-		dataDir: opts.DataDir,
-		store:   opts.Store,
-		sched:   opts.Sched,
-		log:     opts.Log,
-		bus:     opts.Bus,
-		now:     now,
-		jobs:    make(map[string]*jobEntry),
-		notify:  make(chan struct{}, 1),
+		dataDir:       opts.DataDir,
+		store:         opts.Store,
+		sched:         opts.Sched,
+		log:           opts.Log,
+		bus:           opts.Bus,
+		now:           now,
+		jobs:          make(map[string]*jobEntry),
+		notify:        make(chan struct{}, 1),
+		customSources: make(map[string]*CustomSource),
+		customByPath:  make(map[string]string),
 	}
 }
 
@@ -114,6 +124,8 @@ func (m *Manager) Start(ctx context.Context) error {
 	if m.store == nil {
 		return errors.New("恢复管理器缺少任务存储")
 	}
+	// 上次进程的临时索引与内存注册表都已失效，启动时一并清理。
+	m.resetCustomSources()
 
 	m.mu.Lock()
 	if m.started {
@@ -342,7 +354,7 @@ func (m *Manager) execute(ctx context.Context, entry *jobEntry) (restoreResult, 
 		}, err
 	case config.TaskTypeIncremental:
 		engine := incrrestore.New(incrrestore.Options{
-			IndexDir:  filepath.Join(m.dataDir, "index"),
+			IndexDir:  entry.indexDirOr(m.dataDir),
 			TaskID:    task.ID,
 			TargetDir: entry.job.TargetDir,
 			Conflict:  entry.job.Conflict,
@@ -363,6 +375,14 @@ func (m *Manager) execute(ctx context.Context, entry *jobEntry) (restoreResult, 
 	default:
 		return restoreResult{}, fmt.Errorf("任务 %s 的类型 %q 不受支持", task.ID, task.Type)
 	}
+}
+
+// indexDirOr 返回作业使用的索引目录；自定义恢复源使用临时重建目录。
+func (e *jobEntry) indexDirOr(dataDir string) string {
+	if e.indexDir != "" {
+		return e.indexDir
+	}
+	return filepath.Join(dataDir, "index")
 }
 
 // restoreResult 是引擎报告在作业层的统一表示。

@@ -12,6 +12,7 @@ import {
   versionExportURL,
 } from '../api/client'
 import type {
+  CustomSourceInfo,
   IncrementalVersion,
   RestoreConflict,
   RestoreJob,
@@ -51,6 +52,7 @@ function queryTaskId(): string {
 const tasks = ref<TaskDTO[]>([])
 const tasksLoading = ref(false)
 const taskId = ref(queryTaskId())
+const customSource = ref<CustomSourceInfo | null>(null)
 
 const versions = ref<RestoreVersion[]>([])
 const versionsLoading = ref(false)
@@ -79,9 +81,47 @@ const canceling = ref(false)
 let pollTimer: number | undefined
 let versionRequest = 0
 
-const selectedTask = computed(
-  () => tasks.value.find((task) => task.id === taskId.value) ?? null,
-)
+const isCustomSource = computed(() => taskId.value.startsWith('custom:'))
+const taskReady = computed(() => {
+  if (taskId.value === '') return false
+  if (isCustomSource.value) return customSource.value !== null
+  return true
+})
+const selectedTask = computed<TaskDTO | null>(() => {
+  const id = taskId.value
+  if (id === '') return null
+  if (id.startsWith('custom:')) {
+    const source = customSource.value
+    if (source === null) return null
+    // 自定义来源没有任务配置，合成一个只读展示对象供确认页使用。
+    return {
+      id,
+      name: '自定义目录',
+      type: source.kind,
+      enabled: true,
+      source_path: '',
+      target_path: source.path,
+      depth: 0,
+      schedule: '',
+      schedule_days: 'all',
+      compression_level: 0,
+      auto_delete: false,
+      keep_count: 0,
+      keep_versions: 0,
+      keep_time: '',
+      blocksize: 0,
+      dblock_size: 0,
+      filters: [],
+      created_at: '',
+      updated_at: '',
+      status: 'idle',
+      next_run: '',
+      last_run: '',
+      last_elapsed: '',
+    }
+  }
+  return tasks.value.find((task) => task.id === id) ?? null
+})
 const selectedVersion = computed(
   () => versions.value.find((version) => versionKeyOf(version) === versionKey.value) ?? null,
 )
@@ -173,7 +213,7 @@ async function loadVersions(): Promise<void> {
 }
 
 function requestDelete(version: RestoreVersion): void {
-  if (deleting.value || version.kind !== 'incremental') return
+  if (isCustomSource.value || deleting.value || version.kind !== 'incremental') return
   deleteError.value = ''
   deleteTarget.value = version
 }
@@ -240,7 +280,7 @@ function validateAll(): boolean {
 
 function next(): void {
   if (navigationLocked.value) return
-  if (step.value === 0 && taskId.value === '') return
+  if (step.value === 0 && !taskReady.value) return
   const message = validateStep(step.value)
   if (message !== '') {
     stepError.value = message
@@ -263,7 +303,7 @@ function prev(): void {
 function goStep(index: number): void {
   if (navigationLocked.value) return
   if (index < 0 || index >= steps.length || index === step.value) return
-  if (index > 0 && taskId.value === '') return
+  if (index > 0 && !taskReady.value) return
   stepError.value = ''
   if (index < step.value) {
     step.value = index
@@ -294,6 +334,7 @@ watch(
 
 watch(taskId, (value, previous) => {
   if (value === previous) return
+  if (!value.startsWith('custom:')) customSource.value = null
   stepError.value = ''
   versions.value = []
   versionKey.value = ''
@@ -448,6 +489,7 @@ function resetWizard(): void {
   canceling.value = false
   stepError.value = ''
   taskId.value = ''
+  customSource.value = null
   versions.value = []
   versionKey.value = ''
   versionError.value = ''
@@ -493,6 +535,10 @@ onBeforeUnmount(() => {
         v-model="taskId"
         :tasks="tasks"
         :loading="tasksLoading"
+        :custom-source="customSource"
+        :version-count="versions.length"
+        :versions-loading="versionsLoading"
+        @custom-source="customSource = $event"
       />
       <StepVersionContent
         v-else-if="step === 1"
@@ -506,6 +552,7 @@ onBeforeUnmount(() => {
         :deleting-id="deletingVersionId"
         :task-id="taskId"
         :selected-version="selectedVersion"
+        :deletable="!isCustomSource"
         @retry="loadVersions"
         @delete="requestDelete"
       />
@@ -548,7 +595,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="btn btn-primary"
-            :disabled="navigationLocked || tasksLoading || (step === 0 && taskId === '')"
+            :disabled="navigationLocked || tasksLoading || (step === 0 && !taskReady)"
             @click="next"
           >
             下一步

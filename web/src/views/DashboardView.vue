@@ -24,8 +24,7 @@ const router = useRouter()
 
 const busy = ref(false)
 const pendingDelete = ref<TaskRow | null>(null)
-const deleteIndex = ref(false)
-const deleteBackup = ref(false)
+const deleteData = ref(false)
 const repairTask = ref<{ id: string; name: string } | null>(null)
 
 const rows = computed<TaskRow[]>(() => {
@@ -129,8 +128,7 @@ async function handleCancel(id: string): Promise<void> {
 }
 
 function requestDelete(row: TaskRow): void {
-  deleteIndex.value = false
-  deleteBackup.value = false
+  deleteData.value = false
   pendingDelete.value = row
 }
 
@@ -139,12 +137,15 @@ async function confirmDelete(): Promise<void> {
   if (row === null) return
   await withBusy(async () => {
     try {
-      await apiDeleteTask(row.id, {
-        deleteIndex: deleteIndex.value,
-        deleteBackup: deleteBackup.value,
+      const result = await apiDeleteTask(row.id, {
+        deleteData: deleteData.value,
       })
       pendingDelete.value = null
-      setBanner('success', `任务「${row.name}」已删除`)
+      if (result.warnings.length > 0) {
+        setBanner('warning', `任务「${row.name}」已删除，但部分数据处理失败：${result.warnings[0]}`)
+      } else {
+        setBanner('success', `任务「${row.name}」已删除`)
+      }
     } catch (err) {
       pendingDelete.value = null
       setBanner('error', `删除任务失败：${messageOf(err)}`)
@@ -238,7 +239,7 @@ async function confirmDelete(): Promise<void> {
     <ConfirmDialog
       :open="pendingDelete !== null"
       title="删除任务"
-      :message="`确定删除任务「${pendingDelete?.name ?? ''}」吗？任务配置会从数据库中移除。`"
+      :message="`确定删除任务「${pendingDelete?.name ?? ''}」吗？任务配置会从数据库中移除；不勾选删除数据时，备份文件夹与索引库都会保留，便于以后恢复。`"
       confirm-text="删除"
       danger
       :busy="busy"
@@ -247,12 +248,8 @@ async function confirmDelete(): Promise<void> {
     >
       <div class="delete-options">
         <label class="check-row">
-          <input v-model="deleteIndex" type="checkbox" />
-          <span>同时删除索引库</span>
-        </label>
-        <label class="check-row">
-          <input v-model="deleteBackup" type="checkbox" />
-          <span>同时删除备份文件</span>
+          <input v-model="deleteData" type="checkbox" />
+          <span>同时删除备份数据（整个备份文件夹）</span>
         </label>
       </div>
     </ConfirmDialog>

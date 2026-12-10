@@ -4,14 +4,21 @@ import type { IncrementalVersion, RestoreVersion } from '../../api/types'
 import { formatBytes } from '../../utils/format'
 import { versionKeyOf, versionTitle } from '../../utils/restore'
 
-const props = defineProps<{
-  versions: RestoreVersion[]
-  selectedKey: string
-  loading: boolean
-  error: string
-  actionError: string
-  deletingId: number | null
-}>()
+const props = withDefaults(
+  defineProps<{
+    versions: RestoreVersion[]
+    selectedKey: string
+    loading: boolean
+    error: string
+    actionError: string
+    deletingId: number | null
+    /** 自定义扫描来源是只读的，不显示删除入口。 */
+    deletable?: boolean
+  }>(),
+  {
+    deletable: true,
+  },
+)
 
 const emit = defineEmits<{
   (event: 'update:selectedKey', value: string): void
@@ -32,7 +39,7 @@ function onRadio(version: RestoreVersion): void {
 }
 
 function requestDelete(version: RestoreVersion): void {
-  if (version.kind !== 'incremental' || deleteBusy.value) return
+  if (!props.deletable || version.kind !== 'incremental' || deleteBusy.value) return
   emit('delete', version)
 }
 
@@ -69,7 +76,7 @@ function isDeleting(version: RestoreVersion): boolean {
             <th scope="col">文件数</th>
             <th scope="col">总大小</th>
             <th scope="col">来源系统</th>
-            <th class="col-action" scope="col">操作</th>
+            <th v-if="deletable" class="col-action" scope="col">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -105,7 +112,7 @@ function isDeleting(version: RestoreVersion): boolean {
               <td class="cell-nowrap">{{ version.file_count }} 个</td>
               <td class="cell-nowrap">{{ formatBytes(version.total_size) }}</td>
               <td class="cell-nowrap">{{ version.source_os || '—' }}</td>
-              <td class="col-action">
+              <td v-if="deletable" class="col-action">
                 <span v-if="index === 0" title="最新版本不能删除">
                   <button type="button" class="btn btn-ghost btn-sm" disabled>删除</button>
                 </span>

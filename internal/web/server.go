@@ -121,6 +121,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleTasks(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/tasks/"):
 		s.handleTaskPath(w, r)
+	case r.URL.Path == "/api/restore/scan":
+		s.restoreScan(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/restore/"):
 		s.handleRestorePath(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/repair/"):

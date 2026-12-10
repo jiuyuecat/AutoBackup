@@ -408,19 +408,34 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request, id string) {
 		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
-	removeIndex := queryBool(r, "delete_index")
-	removeBackup := queryBool(r, "delete_backup")
+	removeData := queryBool(r, "delete_data") || queryBool(r, "delete_backup")
+	if removeData {
+		tasks, err := s.store.ListTasks(r.Context())
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, "读取任务列表失败")
+			return
+		}
+		if err := validateTaskDataRemoval(task, s.dataDir, tasks); err != nil {
+			writeError(w, r, http.StatusConflict, err.Error())
+			return
+		}
+	}
 	if err := s.store.DeleteTask(r.Context(), id); err != nil {
 		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
 	s.refreshScheduler(r.Context())
-	result := removeTaskArtifacts(task, s.dataDir, removeIndex, removeBackup)
+	var warnings []string
+	if removeData {
+		if s.restore != nil {
+			s.restore.ForgetCustomSources(task.TargetPath)
+		}
+		warnings = removeTaskData(task, s.dataDir)
+	}
 	writeJSON(w, r, http.StatusOK, deleteTaskBody{
-		OK:            true,
-		IndexRemoved:  result.indexRemoved,
-		BackupRemoved: result.backupRemoved,
-		Warnings:      result.warnings,
+		OK:          true,
+		DataRemoved: removeData,
+		Warnings:    warnings,
 	})
 }
 

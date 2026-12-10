@@ -1,30 +1,193 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import type { TaskDTO } from '../../api/types'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { scanRestoreSource } from '../../api/client'
+import type { CustomSourceInfo, TaskDTO } from '../../api/types'
+import { messageOf } from '../../stores/app'
 import { statusInfo, typeLabel } from '../../utils/format'
+import FsPicker from '../FsPicker.vue'
 
-const props = defineProps<{
-  tasks: TaskDTO[]
-  modelValue: string
-  loading: boolean
-}>()
+type RestoreMode = 'registered' | 'custom'
+
+const props = withDefaults(
+  defineProps<{
+    tasks: TaskDTO[]
+    modelValue: string
+    loading: boolean
+    /** 父组件保存的扫描结果；从版本步返回时用于恢复自定义模式。 */
+    customSource?: CustomSourceInfo | null
+    /** 父组件已加载的版本数，用于扫描成功后的摘要。 */
+    versionCount?: number
+    versionsLoading?: boolean
+  }>(),
+  {
+    customSource: null,
+    versionCount: 0,
+    versionsLoading: false,
+  },
+)
 
 const emit = defineEmits<{
   (event: 'update:modelValue', value: string): void
+  (event: 'custom-source', source: CustomSourceInfo): void
 }>()
+
+const initialSource = props.customSource ?? null
+const restoredCustom =
+  initialSource !== null && props.modelValue === `custom:${initialSource.id}`
+const mode = ref<RestoreMode>(restoredCustom ? 'custom' : 'registered')
+const source = ref<CustomSourceInfo | null>(restoredCustom ? initialSource : null)
+const pathInput = ref(
+  restoredCustom && initialSource !== null ? initialSource.path : '',
+)
+const scanning = ref(false)
+const scanError = ref('')
+const pickerOpen = ref(false)
+
+let scanSeq = 0
+let scanController: AbortController | null = null
 
 const selected = computed(() => props.tasks.find((task) => task.id === props.modelValue) ?? null)
 const selectedStatus = computed(() => statusInfo(selected.value?.status))
+const sourceKindLabel = computed(() =>
+  source.value?.kind === 'incremental' ? '增量备份' : '全量备份',
+)
+const showVersionCount = computed(
+  () => !props.versionsLoading && props.versionCount > 0,
+)
 
 function onChange(event: Event): void {
   const target = event.target
   emit('update:modelValue', target instanceof HTMLSelectElement ? target.value : '')
 }
+
+function abortScan(): void {
+  scanSeq += 1
+  if (scanController !== null) {
+    scanController.abort()
+    scanController = null
+  }
+  scanning.value = false
+}
+
+function setMode(next: RestoreMode): void {
+  if (next === mode.value) return
+  abortScan()
+  pickerOpen.value = false
+  source.value = null
+  scanError.value = ''
+  if (next === 'registered') pathInput.value = ''
+  if (props.modelValue !== '') emit('update:modelValue', '')
+  mode.value = next
+}
+
+function onPathInput(event: Event): void {
+  const target = event.target
+  pathInput.value = target instanceof HTMLInputElement ? target.value : ''
+  abortScan()
+  scanError.value = ''
+  if (source.value !== null || props.modelValue !== '') {
+    source.value = null
+    if (props.modelValue !== '') emit('update:modelValue', '')
+  }
+}
+
+async function runScan(rawPath: string): Promise<void> {
+  const path = rawPath.trim()
+  if (path === '' || scanning.value) return
+
+  abortScan()
+  const seq = scanSeq
+  const controller = new AbortController()
+  scanController = controller
+  scanning.value = true
+  scanError.value = ''
+  source.value = null
+  if (props.modelValue !== '') {
+    emit('update:modelValue', '')
+    // 等父组件处理清空后再继续，避免极快的扫描把两次变更合并成同一值。
+    await nextTick()
+    if (seq !== scanSeq) return
+  }
+
+  try {
+    const info = await scanRestoreSource(path, controller.signal)
+    if (seq !== scanSeq) return
+    source.value = info
+    pathInput.value = info.path || path
+    emit('custom-source', info)
+    emit('update:modelValue', `custom:${info.id}`)
+  } catch (err) {
+    if (seq !== scanSeq) return
+    if (!(err instanceof DOMException && err.name === 'AbortError')) {
+      scanError.value = messageOf(err)
+    }
+  } finally {
+    if (seq === scanSeq) {
+      scanning.value = false
+      scanController = null
+    }
+  }
+}
+
+function onPick(path: string): void {
+  pickerOpen.value = false
+  pathInput.value = path
+  abortScan()
+  void runScan(path)
+}
+
+watch(
+  () => props.modelValue,
+  (value) => {
+    // 父组件切到已注册任务（如路由 ?task=）时退出自定义模式。
+    if (mode.value !== 'custom') return
+    if (value === '' || value.startsWith('custom:')) return
+    abortScan()
+    source.value = null
+    scanError.value = ''
+    pathInput.value = ''
+    mode.value = 'registered'
+  },
+)
+
+onBeforeUnmount(() => {
+  scanSeq += 1
+  scanController?.abort()
+})
 </script>
 
 <template>
   <div class="step-body">
-    <div class="field">
+    <div
+      class="radio-cards radio-cards-task-type"
+      :class="{ 'is-incremental': mode === 'custom' }"
+      role="radiogroup"
+      aria-label="恢复来源"
+    >
+      <span class="task-type-thumb" aria-hidden="true"></span>
+      <label class="radio-card" :class="{ active: mode === 'registered' }">
+        <input
+          type="radio"
+          name="restore-source-mode"
+          value="registered"
+          :checked="mode === 'registered'"
+          @change="setMode('registered')"
+        />
+        <span class="radio-title">已注册任务</span>
+      </label>
+      <label class="radio-card" :class="{ active: mode === 'custom' }">
+        <input
+          type="radio"
+          name="restore-source-mode"
+          value="custom"
+          :checked="mode === 'custom'"
+          @change="setMode('custom')"
+        />
+        <span class="radio-title">自定义恢复目录</span>
+      </label>
+    </div>
+
+    <div v-if="mode === 'registered'" class="field">
       <label class="field-label" for="field-restore-task">选择要恢复的任务</label>
       <select
         id="field-restore-task"
@@ -40,8 +203,38 @@ function onChange(event: Event): void {
       </select>
     </div>
 
+    <div v-else class="field">
+      <label class="field-label" for="field-restore-source">备份目录</label>
+      <div class="restore-source-row">
+        <input
+          id="field-restore-source"
+          type="text"
+          class="text-input"
+          :value="pathInput"
+          placeholder="例如：D:\backup 或 /srv/backup"
+          spellcheck="false"
+          @input="onPathInput"
+          @keydown.enter.prevent="runScan(pathInput)"
+        />
+        <button type="button" class="btn btn-ghost" @click="pickerOpen = true">
+          选择目录
+        </button>
+        <button
+          type="button"
+          class="btn btn-primary"
+          :disabled="scanning || pathInput.trim() === ''"
+          @click="runScan(pathInput)"
+        >
+          {{ scanning ? '扫描中…' : '扫描' }}
+        </button>
+      </div>
+      <div v-if="scanError" class="inline-banner restore-scan-error" role="alert">
+        {{ scanError }}
+      </div>
+    </div>
+
     <Transition name="task-summary" mode="out-in">
-      <div v-if="selected" :key="selected.id" class="panel-note">
+      <div v-if="mode === 'registered' && selected" :key="selected.id" class="panel-note">
         <strong>{{ selected.name }}</strong>
         <span class="type-pill" :class="`type-${selected.type}`">{{ typeLabel(selected.type) }}</span>
         <span class="status-pill" :class="`tone-${selectedStatus.tone}`">
@@ -50,11 +243,54 @@ function onChange(event: Event): void {
         <p>源目录：{{ selected.source_path || '—' }}</p>
         <p>备份目标：{{ selected.target_path || '—' }}</p>
       </div>
+      <div
+        v-else-if="mode === 'custom' && source !== null"
+        key="custom-source"
+        class="panel-note"
+      >
+        <strong>{{ sourceKindLabel }}</strong>
+        <span v-if="showVersionCount" class="restore-source-count">
+          · {{ versionCount }} 个版本
+        </span>
+      </div>
     </Transition>
+
+    <FsPicker
+      :open="pickerOpen"
+      title="选择备份目录"
+      :initial-path="pathInput"
+      @select="onPick"
+      @close="pickerOpen = false"
+    />
   </div>
 </template>
 
 <style scoped>
+.restore-source-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.restore-source-row .text-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.restore-scan-error {
+  margin: 10px 0 0;
+}
+
+.restore-source-count {
+  color: var(--muted);
+}
+
+@media (max-width: 640px) {
+  .restore-source-row {
+    flex-wrap: wrap;
+  }
+}
+
 .task-summary-enter-active,
 .task-summary-leave-active {
   transition:

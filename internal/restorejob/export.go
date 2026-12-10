@@ -52,7 +52,7 @@ func (m *Manager) exportVersion(ctx context.Context, entry *jobEntry) (restoreRe
 		}()
 
 		result, exportErr := incrrestore.ExportZip(ctx, incrrestore.ExportOptions{
-			IndexDir:  filepath.Join(m.dataDir, "index"),
+			IndexDir:  entry.indexDirOr(m.dataDir),
 			TaskID:    entry.task.ID,
 			TargetDir: entry.task.TargetPath,
 			VersionID: entry.versionID,
