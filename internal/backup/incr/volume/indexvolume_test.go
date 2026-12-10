@@ -2,6 +2,7 @@ package volume
 
 import (
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"testing"
@@ -26,7 +27,7 @@ func TestWriteReadIndexVolume(t *testing.T) {
 	}
 	blockVolume := SealedVolume{
 		Name: "task_b0123456789abcdef0123456789abcdef.dblock.zip",
-		Path: dir + "/task_b0123456789abcdef0123456789abcdef.dblock.zip",
+		Path: Path(dir, "task_b0123456789abcdef0123456789abcdef.dblock.zip"),
 		Size: 12345,
 		Hash: core.HashBase64([]byte("whole dblock bytes")),
 	}
@@ -51,6 +52,9 @@ func TestWriteReadIndexVolume(t *testing.T) {
 	}
 	if vol.Hash != fileHash(t, vol.Path) {
 		t.Fatal("索引卷整体哈希与文件不一致")
+	}
+	if got, want := filepath.Dir(vol.Path), filepath.Join(dir, DirIndexes); got != want {
+		t.Fatalf("dindex 目录 = %q, want %q", got, want)
 	}
 	assertTempClean(t, dir)
 

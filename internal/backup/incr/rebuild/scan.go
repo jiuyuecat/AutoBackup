@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -133,7 +132,7 @@ func (s *scanner) scan() (*scanResult, error) {
 			if err := s.ctx.Err(); err != nil {
 				return nil, cancelError(err)
 			}
-			size, digest, err := hashFileContext(s.ctx, filepath.Join(s.targetDir, name))
+			size, digest, err := hashFileContext(s.ctx, volume.Path(s.targetDir, name))
 			if err != nil {
 				if ctxErr := s.ctx.Err(); ctxErr != nil {
 					return nil, cancelError(ctxErr)
@@ -186,23 +185,21 @@ type volumeNames struct {
 	dlists  []string
 }
 
-// collectNames 严格按本任务的卷命名规则筛选普通文件；临时卷、其他任务卷与
-// 非法名字一律忽略。
+// collectNames 严格按本任务的卷命名规则筛选正式卷；临时卷、其他任务卷与
+// 非法名字一律忽略。卷分布在根目录（dlist）、dblock/ 与 dindex/，由
+// volume.ScanLayout 分类，缺失的子目录不会报错。
 func (s *scanner) collectNames() (volumeNames, error) {
 	var names volumeNames
 
-	entries, err := os.ReadDir(s.targetDir)
+	files, err := volume.ScanLayout(s.targetDir)
 	if err != nil {
 		return names, fmt.Errorf("读取备份目标目录 %s 失败: %w", s.targetDir, err)
 	}
-	for _, entry := range entries {
+	for _, file := range files {
 		if err := s.ctx.Err(); err != nil {
 			return names, cancelError(err)
 		}
-		if !entry.Type().IsRegular() {
-			continue
-		}
-		name := entry.Name()
+		name := file.Name
 		switch {
 		case s.blockRE.MatchString(name):
 			names.dblocks = append(names.dblocks, name)
@@ -260,7 +257,7 @@ func (s *scanner) readDListHeaders(names []string, result *scanResult, fileInfo 
 			return cancelError(err)
 		}
 
-		path := filepath.Join(s.targetDir, name)
+		path := volume.Path(s.targetDir, name)
 		manifest, fileset, err := readDListHeader(path)
 		if err != nil {
 			return fmt.Errorf("读取清单卷 %s 失败: %w", name, err)
@@ -349,7 +346,7 @@ func (s *scanner) readDIndexes(names []string, result *scanResult, fileInfo map[
 		info := fileInfo[name]
 		idx := &indexVolume{
 			name:   name,
-			path:   filepath.Join(s.targetDir, name),
+			path:   volume.Path(s.targetDir, name),
 			size:   info.size,
 			digest: info.digest,
 		}

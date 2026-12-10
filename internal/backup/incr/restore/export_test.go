@@ -14,6 +14,7 @@ import (
 
 	"autobackup/internal/backup/incr/core"
 	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/volume"
 )
 
 // exportReadZip 解析导出的 zip 字节。
@@ -252,7 +253,7 @@ func TestExportZipCorruptBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("查询测试卷失败: %v", err)
 	}
-	restoreRewriteZipEntry(t, filepath.Join(f.volumeDir, volumeRecord.Name), badHash, []byte("BAD CONTENT"))
+	restoreRewriteZipEntry(t, volume.Path(f.volumeDir, volumeRecord.Name), badHash, []byte("BAD CONTENT"))
 
 	var buf bytes.Buffer
 	_, err = ExportZip(ctx, ExportOptions{

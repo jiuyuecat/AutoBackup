@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
 )
 
@@ -36,7 +37,10 @@ func testTask(id, target string) config.Task {
 
 func writeTestFile(t *testing.T, dir, name string, data string) string {
 	t.Helper()
-	path := filepath.Join(dir, name)
+	path := volume.Path(dir, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("创建卷子目录失败: %v", err)
+	}
 	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
 		t.Fatalf("写入测试文件 %s 失败: %v", path, err)
 	}
@@ -258,6 +262,83 @@ func TestCleanupProtectedByUnrecordedList(t *testing.T) {
 	}
 }
 
+func TestCleanupAllowProtectedQuarantinesList(t *testing.T) {
+	target := t.TempDir()
+	db := testDB(t)
+	task := testTask("task01", target)
+	block := blockName(task.ID, 'a')
+	list := listName(task.ID, "20261210_030000")
+	blockPath := writeTestFile(t, target, block, "block")
+	listPath := writeTestFile(t, target, list, "list")
+
+	// 未显式允许时仍然整体拒绝。
+	if _, err := Cleanup(context.Background(), CleanupOptions{
+		Task: task, DB: db, Mode: ModeQuarantine,
+	}); !errors.Is(err, ErrProtected) {
+		t.Fatalf("默认应返回 ErrProtected，实际 %v", err)
+	}
+	mustExist(t, blockPath)
+	mustExist(t, listPath)
+
+	fixed := time.Date(2026, 12, 10, 15, 4, 5, 0, time.Local)
+	result, err := Cleanup(context.Background(), CleanupOptions{
+		Task:           task,
+		DB:             db,
+		Mode:           ModeQuarantine,
+		AllowProtected: true,
+		Now:            func() time.Time { return fixed },
+	})
+	if err != nil {
+		t.Fatalf("AllowProtected 清理失败: %v", err)
+	}
+	wantDir := filepath.Join(target, "orphan-20261210_150405")
+	if result.QuarantineDir != wantDir {
+		t.Errorf("QuarantineDir = %q，期望 %q", result.QuarantineDir, wantDir)
+	}
+	if result.Quarantined != 2 {
+		t.Errorf("Quarantined = %d，期望 2（dlist + dblock）", result.Quarantined)
+	}
+	mustNotExist(t, volume.Path(target, block))
+	mustNotExist(t, listPath)
+	mustExist(t, filepath.Join(wantDir, block))
+	mustExist(t, filepath.Join(wantDir, list))
+
+	// dlist 已隔离，再次分析时不再有可恢复版本。
+	report, err := Analyze(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("Analyze 失败: %v", err)
+	}
+	if report.Recoverable != 0 || report.BlockedReason != "" {
+		t.Errorf("隔离 dlist 后不应再受保护: %+v", report)
+	}
+}
+
+func TestCleanupAllowProtectedDeletesNamedList(t *testing.T) {
+	target := t.TempDir()
+	db := testDB(t)
+	task := testTask("task01", target)
+	block := blockName(task.ID, 'a')
+	list := listName(task.ID, "20261210_030000")
+	blockPath := writeTestFile(t, target, block, "block")
+	listPath := writeTestFile(t, target, list, "list")
+
+	result, err := Cleanup(context.Background(), CleanupOptions{
+		Task:           task,
+		DB:             db,
+		Mode:           ModeDelete,
+		Names:          []string{list},
+		AllowProtected: true,
+	})
+	if err != nil {
+		t.Fatalf("AllowProtected 删除失败: %v", err)
+	}
+	if result.Deleted != 1 || result.Quarantined != 0 {
+		t.Errorf("Result = %+v，期望只删除 dlist", result)
+	}
+	mustNotExist(t, listPath)
+	mustExist(t, blockPath)
+}
+
 func TestCleanupQuarantineAndRepeat(t *testing.T) {
 	target := t.TempDir()
 	db := testDB(t)
@@ -279,9 +360,12 @@ func TestCleanupQuarantineAndRepeat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Cleanup 失败: %v", err)
 	}
-	wantDir := filepath.Join(target, ".orphan-20261210_150405")
+	wantDir := filepath.Join(target, "orphan-20261210_150405")
 	if result.QuarantineDir != wantDir {
 		t.Errorf("QuarantineDir = %q，期望 %q", result.QuarantineDir, wantDir)
+	}
+	if strings.HasPrefix(filepath.Base(wantDir), ".") {
+		t.Errorf("隔离目录名不应带前导点: %q", filepath.Base(wantDir))
 	}
 	if result.Quarantined != 3 {
 		t.Errorf("Quarantined = %d，期望 3", result.Quarantined)
@@ -293,7 +377,7 @@ func TestCleanupQuarantineAndRepeat(t *testing.T) {
 		t.Errorf("Skipped = %v，期望为空", result.Skipped)
 	}
 	for _, name := range []string{blockA, blockB, idx} {
-		mustNotExist(t, filepath.Join(target, name))
+		mustNotExist(t, volume.Path(target, name))
 		mustExist(t, filepath.Join(wantDir, name))
 	}
 
@@ -322,7 +406,7 @@ func TestCleanupQuarantineDirCollision(t *testing.T) {
 	writeTestFile(t, target, block, "block")
 
 	fixed := time.Date(2026, 12, 10, 15, 4, 5, 0, time.Local)
-	base := filepath.Join(target, ".orphan-20261210_150405")
+	base := filepath.Join(target, "orphan-20261210_150405")
 	for _, dir := range []string{base, base + "_2"} {
 		if err := os.Mkdir(dir, 0o755); err != nil {
 			t.Fatalf("创建预置隔离目录失败: %v", err)
@@ -366,8 +450,8 @@ func TestCleanupDelete(t *testing.T) {
 	if result.QuarantineDir != "" {
 		t.Errorf("删除模式不应设置 QuarantineDir，实际 %q", result.QuarantineDir)
 	}
-	mustNotExist(t, filepath.Join(target, block))
-	mustNotExist(t, filepath.Join(target, idx))
+	mustNotExist(t, volume.Path(target, block))
+	mustNotExist(t, volume.Path(target, idx))
 
 	if _, err := Cleanup(context.Background(), CleanupOptions{Task: task, DB: db, Mode: ModeDelete}); !errors.Is(err, ErrNothingToClean) {
 		t.Fatalf("第二次 err = %v，期望 ErrNothingToClean", err)
@@ -412,17 +496,17 @@ func TestCleanupNamesSubsetAndSkipped(t *testing.T) {
 	if !reflect.DeepEqual(result.Skipped, wantSkipped) {
 		t.Errorf("Skipped = %v，期望 %v", result.Skipped, wantSkipped)
 	}
-	mustNotExist(t, filepath.Join(target, selectedIndex))
+	mustNotExist(t, volume.Path(target, selectedIndex))
 	if dirs := orphanDirs(t, target); len(dirs) != 1 {
 		t.Fatalf("隔离目录 = %v，期望 1 个", dirs)
 	}
 	mustExist(t, filepath.Join(target, filepath.Join(orphanDirs(t, target)[0]), selectedIndex))
 
 	// 未点名的未记录卷必须保留。
-	mustExist(t, filepath.Join(target, unrecordedBlock))
-	mustExist(t, filepath.Join(target, recordedBlock))
-	mustExist(t, filepath.Join(target, recordedList))
-	mustExist(t, filepath.Join(target, otherTask))
+	mustExist(t, volume.Path(target, unrecordedBlock))
+	mustExist(t, volume.Path(target, recordedBlock))
+	mustExist(t, volume.Path(target, recordedList))
+	mustExist(t, volume.Path(target, otherTask))
 }
 
 func TestCleanupUnknownMode(t *testing.T) {
@@ -460,7 +544,7 @@ func TestCleanupNilDBWithoutList(t *testing.T) {
 	if result.Deleted != 1 {
 		t.Errorf("Deleted = %d，期望 1", result.Deleted)
 	}
-	mustNotExist(t, filepath.Join(target, block))
+	mustNotExist(t, volume.Path(target, block))
 }
 
 func TestCleanupCancelledContext(t *testing.T) {

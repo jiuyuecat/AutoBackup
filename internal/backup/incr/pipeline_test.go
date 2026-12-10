@@ -156,8 +156,29 @@ func pipelineCheckDir(t *testing.T, path string) {
 	}
 }
 
-// pipelineVolumeFiles 返回目标目录中指定后缀的卷文件名（升序）。
+// pipelineVolumeFiles 返回目标目录布局中指定后缀的卷文件名（升序）。
+// dlist 在根目录，dblock/dindex 在各自子目录。
 func pipelineVolumeFiles(t *testing.T, dir, suffix string) []string {
+	t.Helper()
+	files, err := volume.ScanLayout(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		t.Fatalf("扫描目标目录布局失败: %v", err)
+	}
+	names := make([]string, 0, len(files))
+	for _, file := range files {
+		if strings.HasSuffix(file.Name, suffix) {
+			names = append(names, file.Name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// pipelineRootVolumeFiles 返回目标目录根目录（不含子目录）中指定后缀的文件名。
+func pipelineRootVolumeFiles(t *testing.T, dir, suffix string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -194,7 +215,7 @@ func pipelineFileSetAt(t *testing.T, db *index.DB, target string, position int) 
 	if err != nil {
 		t.Fatalf("读取版本卷失败: %v", err)
 	}
-	dlist, err := volume.ReadFileList(filepath.Join(target, vol.Name))
+	dlist, err := volume.ReadFileList(volume.Path(target, vol.Name))
 	if err != nil {
 		t.Fatalf("读取 dlist %s 失败: %v", vol.Name, err)
 	}
@@ -217,7 +238,7 @@ func pipelineReadBlockFromIndex(t *testing.T, db *index.DB, target string, block
 	if err != nil {
 		t.Fatalf("读取块 %s 的卷失败: %v", block.Hash, err)
 	}
-	data, err := volume.ReadBlock(filepath.Join(target, vol.Name), block.Hash)
+	data, err := volume.ReadBlock(volume.Path(target, vol.Name), block.Hash)
 	if err != nil {
 		t.Fatalf("读取块 %s 失败: %v", block.Hash, err)
 	}
@@ -418,6 +439,14 @@ func TestPipelineFirstRun(t *testing.T) {
 	if got := len(pipelineVolumeFiles(t, h.target, ".dlist.zip")); got != 1 {
 		t.Fatalf("dlist 数量 = %d, want 1", got)
 	}
+	// 分层布局：dblock/ 与 dindex/ 存在，根目录只有 dlist。
+	pipelineCheckDir(t, filepath.Join(h.target, volume.DirBlocks))
+	pipelineCheckDir(t, filepath.Join(h.target, volume.DirIndexes))
+	for _, suffix := range []string{".dblock.zip", ".dindex.zip"} {
+		if got := pipelineRootVolumeFiles(t, h.target, suffix); len(got) != 0 {
+			t.Fatalf("根目录不应有 %s 卷，实际 %v", suffix, got)
+		}
+	}
 	if _, err := os.Stat(filepath.Join(h.target, ".tmp")); err == nil {
 		t.Fatal("成功运行后空的 .tmp 目录应被删除")
 	}
@@ -514,6 +543,9 @@ func TestPipelineSecondRunNoChanges(t *testing.T) {
 	}
 	if result.Timestamp != "" {
 		t.Fatalf("无变化时 Timestamp 应为空，实际 %q", result.Timestamp)
+	}
+	if result.UploadedBlocks != 0 || result.UploadedBytes != 0 {
+		t.Fatalf("无变化时不应上传块，实际 %d 块 / %d 字节", result.UploadedBlocks, result.UploadedBytes)
 	}
 	if got := pipelineVolumeFiles(t, h.target, ".dblock.zip"); len(got) != len(beforeBlocks) {
 		t.Fatalf("dblock 数量变化: %d -> %d", len(beforeBlocks), len(got))

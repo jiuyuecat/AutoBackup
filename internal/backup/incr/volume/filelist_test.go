@@ -3,6 +3,7 @@ package volume
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"testing"
@@ -89,6 +90,9 @@ func TestWriteReadFileList(t *testing.T) {
 	}
 	if vol.Hash != fileHash(t, vol.Path) {
 		t.Fatal("清单卷整体哈希与文件不一致")
+	}
+	if got := filepath.Dir(vol.Path); got != dir {
+		t.Fatalf("dlist 应位于目标目录根目录，实际 %q", got)
 	}
 	assertTempClean(t, dir)
 

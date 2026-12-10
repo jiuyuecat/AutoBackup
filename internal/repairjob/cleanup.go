@@ -101,12 +101,13 @@ func (m *Manager) executeCleanup(ctx context.Context, entry *jobEntry) jobOutcom
 	}
 
 	result, err := m.runCleanup(ctx, orphan.CleanupOptions{
-		Task:  entry.task,
-		DB:    db,
-		Mode:  entry.cleanupMode,
-		Names: entry.names,
-		Now:   m.now,
-		Log:   m.log,
+		Task:           entry.task,
+		DB:             db,
+		Mode:           entry.cleanupMode,
+		Names:          entry.names,
+		AllowProtected: entry.allowDList,
+		Now:            m.now,
+		Log:            m.log,
 	})
 	return jobOutcome{cleanup: &result, err: err}
 }

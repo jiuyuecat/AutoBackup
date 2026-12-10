@@ -69,6 +69,7 @@ type jobEntry struct {
 	task        config.Task
 	names       []string
 	cleanupMode orphan.CleanupMode
+	allowDList  bool
 	cancel      context.CancelFunc
 	done        chan struct{}
 }
@@ -179,6 +180,9 @@ type SubmitRequest struct {
 	Mode        Mode
 	Names       []string
 	CleanupMode orphan.CleanupMode
+	// AllowDList 表示用户已确认可以把未记录的 dlist 一起隔离或删除；
+	// 为 false 时存在未记录 dlist 直接拒绝清理。
+	AllowDList bool
 }
 
 // Submit 以任务 ID 与模式提交作业；等价于只填 TaskID/Mode 的 SubmitRequest，
@@ -211,15 +215,16 @@ func (m *Manager) SubmitRequest(req SubmitRequest) (*Job, error) {
 	if err != nil {
 		return nil, err
 	}
+	entry.allowDList = req.AllowDList
 
 	if mode == ModeCleanup {
 		report, err := m.AnalyzeOrphans(context.Background(), taskID)
 		if err != nil {
 			return nil, err
 		}
-		if report.Recoverable > 0 {
+		if report.Recoverable > 0 && !req.AllowDList {
 			// BlockedReason 与 ErrProtected 语义一致，避免把两句近似文案拼接
-			// 成重复的错误消息。
+			// 成重复的错误消息。用户显式允许后可以连同 dlist 一起处理。
 			return nil, fmt.Errorf("%w", orphan.ErrProtected)
 		}
 		if len(report.Items) == 0 {

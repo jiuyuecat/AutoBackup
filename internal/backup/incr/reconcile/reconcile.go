@@ -2,7 +2,8 @@
 //
 // 对账范围见 docs/DEVELOPMENT.md 第 12 节：
 //  1. 删除 <target>/.tmp 下本任务的残留临时文件；
-//  2. 扫描 <target> 中的正式卷文件，与索引库 remotevolume 对比；
+//  2. 扫描 <target> 布局中的正式卷文件（根目录 dlist、dblock/、dindex/），
+//     与索引库 remotevolume 对比；
 //  3. 清理 remotevolume.state=temporary 的卷记录与卷文件；
 //  4. 把既不被 blocksetentry 引用、也不匹配 blocklisthash.hash 的块
 //     移入 deletedblock。
@@ -25,6 +26,7 @@ import (
 	"strings"
 
 	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
 	"autobackup/internal/logfile"
 )
@@ -283,32 +285,26 @@ func (r *runner) isVolumeName(name string) bool {
 	return false
 }
 
-// scanVolumeFiles 非递归扫描目标目录，返回本任务正式卷的文件名与大小。
+// scanVolumeFiles 扫描目标目录布局，返回本任务正式卷的文件名与大小。
+//
+// 卷位于三个位置：根目录的 dlist、dblock/ 下的 dblock、dindex/ 下的 dindex；
+// 其余普通文件（含其他任务的卷、非法命名）一律忽略。
 func (r *runner) scanVolumeFiles(ctx context.Context) (map[string]diskVolume, error) {
-	entries, err := os.ReadDir(r.target)
+	files, err := volume.ScanLayout(r.target)
 	if err != nil {
-		return nil, fmt.Errorf("[%s] 读取目标目录失败 %s: %w", r.taskID, r.target, err)
+		return nil, fmt.Errorf("[%s] 读取目标目录布局失败 %s: %w", r.taskID, r.target, err)
 	}
 
 	volumes := make(map[string]diskVolume)
-	for _, entry := range entries {
+	for _, file := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		name := entry.Name()
-		if !r.isVolumeName(name) {
+		// 只保留本任务的严格卷名；ScanLayout 已保证是普通文件。
+		if !r.isVolumeName(file.Name) {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil {
-			r.warn("读取卷文件信息失败 %s: %v", name, err)
-			continue
-		}
-		if !info.Mode().IsRegular() {
-			r.warn("忽略非普通文件形态的卷文件 %s", name)
-			continue
-		}
-		volumes[name] = diskVolume{size: info.Size()}
+		volumes[file.Name] = diskVolume{size: file.Size}
 	}
 	return volumes, nil
 }
@@ -375,7 +371,8 @@ func (r *runner) cleanPendingVolumes(ctx context.Context, volumes []index.Remote
 			// 已记账（崩溃发生在提交之后、移除清单之前），保留文件。
 			continue
 		}
-		volumePath := filepath.Join(r.target, name)
+		// 卷名只用于定位布局中的路径（dblock/dindex 子目录或根目录 dlist）。
+		volumePath := volume.Path(r.target, name)
 		info, err := os.Lstat(volumePath)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -597,9 +594,8 @@ func (r *runner) removeTemporaryVolume(ctx context.Context, v index.RemoteVolume
 	return true, nil
 }
 
-// removeTemporaryVolumeFile 按卷名删除目标目录下的卷文件。文件不存在
-// 不算错误；删除失败记 warning。卷名不是安全的本地文件名时跳过，避免
-// 路径穿越。
+// removeTemporaryVolumeFile 按卷名删除布局中的卷文件。文件不存在不算错误；
+// 删除失败记 warning。卷名不是安全的本地文件名时跳过，避免路径穿越。
 func (r *runner) removeTemporaryVolumeFile(name string) {
 	if !isLocalFileName(name) {
 		r.warn("temporary 卷 %q 的卷名不是安全的文件名，跳过磁盘文件删除", name)
@@ -609,7 +605,7 @@ func (r *runner) removeTemporaryVolumeFile(name string) {
 		r.warn("目标目录为空，无法删除 temporary 卷文件 %s", name)
 		return
 	}
-	path := filepath.Join(r.target, name)
+	path := volume.Path(r.target, name)
 	if err := os.Remove(path); err != nil {
 		if os.IsNotExist(err) {
 			return

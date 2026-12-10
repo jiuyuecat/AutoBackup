@@ -393,20 +393,38 @@ function seedRestoreData(): void {
 
 seedRestoreData()
 
-// ---- 未记录卷 mock：固定返回 1 个 dblock + 1 个 dindex，便于验证清理入口 ----
+// ---- 未记录卷 mock：默认 1 个 dblock + 1 个 dindex；可切换为额外含 dlist 的场景 ----
 
 const orphanVolumes: OrphanItem[] = [
   { name: 'dblock-orphan-0001.dblock.zip', type: 'dblock', size: 1_887_437 },
   { name: 'dindex-orphan-0001.dindex.zip', type: 'dindex', size: 28_672 },
 ]
 
+const orphanDlistVolume: OrphanItem = {
+  name: 'dlist-orphan-0001.dlist.zip',
+  type: 'dlist',
+  size: 4_096,
+}
+
+/** 本地验收开关：true 时 /orphans 额外返回未记录 dlist，recoverable=1。 */
+let orphanDlistScenario = false
+
+function orphanVolumeList(): OrphanItem[] {
+  return orphanDlistScenario ? [...orphanVolumes, orphanDlistVolume] : orphanVolumes
+}
+
 function mockOrphanReport(): OrphanReport {
+  const volumes = orphanVolumeList()
+  const byType: Record<string, number> = {}
+  for (const item of volumes) byType[item.type] = (byType[item.type] ?? 0) + 1
   return {
-    items: orphanVolumes.map((item) => ({ ...item })),
-    by_type: { dblock: 1, dindex: 1 },
-    total_size: orphanVolumes.reduce((sum, item) => sum + item.size, 0),
-    recoverable: 0,
-    blocked_reason: '',
+    items: volumes.map((item) => ({ ...item })),
+    by_type: byType,
+    total_size: volumes.reduce((sum, item) => sum + item.size, 0),
+    recoverable: orphanDlistScenario ? 1 : 0,
+    blocked_reason: orphanDlistScenario
+      ? '包含未记录的版本清单，删除后该版本将无法恢复'
+      : '',
   }
 }
 
@@ -455,12 +473,14 @@ function completedCleanupJob(
   names: string[],
 ): RepairJob {
   const job = repairJobBase(taskId, 'cleanup')
-  const bytes = orphanVolumes
+  const bytes = orphanVolumeList()
     .filter((item) => names.includes(item.name))
     .reduce((sum, item) => sum + item.size, 0)
   job.cleanup = {
     quarantine_dir:
-      mode === 'quarantine' ? 'D:\\AutoBackupData\\quarantine\\mock' : '',
+      mode === 'quarantine'
+        ? 'D:\\AutoBackupData\\quarantine\\orphan-20260101_010101'
+        : '',
     quarantined: mode === 'quarantine' ? names.length : 0,
     deleted: mode === 'delete' ? names.length : 0,
     skipped: [],
@@ -1068,6 +1088,24 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
+  // 本地验收开关：GET 查看当前场景；POST ?dlist=1/0 或 {"dlist":true} 切换。
+  if (path === '/api/mock/orphans') {
+    if (method === 'POST') {
+      const body = await readJSON(req)
+      const raw = url.searchParams.get('dlist') ?? body.dlist
+      if (raw === null || raw === undefined) {
+        orphanDlistScenario = !orphanDlistScenario
+      } else {
+        orphanDlistScenario = raw === true || raw === 1 || raw === '1' || raw === 'true'
+      }
+    } else if (method !== 'GET') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    sendJSON(res, 200, { ok: true, dlist: orphanDlistScenario, report: mockOrphanReport() })
+    return
+  }
+
   if (path === '/api/fs/list') {
     if (method !== 'GET') {
       sendError(res, 405, 'method not allowed')
@@ -1256,6 +1294,15 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     const names = Array.isArray(body.names)
       ? body.names.map((value) => str(value)).filter((value) => value !== '')
       : []
+    // 与真实后端一致：列表含未记录 dlist 时必须显式确认，否则 409。
+    if (
+      orphanDlistScenario &&
+      names.includes(orphanDlistVolume.name) &&
+      body.allow_dlist !== true
+    ) {
+      sendError(res, 409, '列表包含未记录的版本清单，需确认后才可清理')
+      return
+    }
     sendJSON(res, 202, { ok: true, job: completedCleanupJob(id, mode, names) })
     return
   }

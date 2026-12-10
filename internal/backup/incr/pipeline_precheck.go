@@ -15,6 +15,7 @@ import (
 	"autobackup/internal/backup/incr/core"
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/backup/incr/scan"
+	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
 )
 
@@ -90,6 +91,10 @@ func precheckPaths(task config.Task) (source, target string, err error) {
 	}
 	if err := checkWritable(target); err != nil {
 		return "", "", err
+	}
+	// 卷布局在预检阶段一次建好；失败说明目录不可用，直接终止，不进入扫描。
+	if err := volume.EnsureLayout(target); err != nil {
+		return "", "", fmt.Errorf("创建卷子目录失败 %s: %w", target, err)
 	}
 	return source, target, nil
 }

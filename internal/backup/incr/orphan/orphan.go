@@ -2,10 +2,12 @@
 //
 // 启动对账（reconcile）只对这类文件告警、不自动处理；本包提供可复用的
 // 分析与显式清理能力，供 Web API 与作业管理器调用。安全边界：
-//   - 只处理目标目录顶层的普通文件，且文件名必须是本任务的正式卷
+//   - 只处理目标目录布局中的普通文件（根目录 dlist、dblock/ 下的 dblock、
+//     dindex/ 下的 dindex），且文件名必须是本任务的正式卷
 //     （{taskID}_ 前缀 + .dblock.zip/.dindex.zip/.dlist.zip 后缀）；
-//   - 未记录的 dlist 可能承载索引库之外的旧版本，任何情况下都不删除、
-//     不隔离：只要目录中存在未记录 dlist，清理直接返回 ErrProtected。
+//   - 未记录的 dlist 可能承载索引库之外的旧版本，默认拒绝清理：只要目录中
+//     存在未记录 dlist，Cleanup 直接返回 ErrProtected；调用方确认风险后可用
+//     CleanupOptions.AllowProtected 显式允许把 dlist 一并隔离/删除。
 //
 // 本包不修改索引库，也不依赖 reconcile/repair，避免循环依赖。
 package orphan
@@ -21,6 +23,7 @@ import (
 	"time"
 
 	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
 	"autobackup/internal/logfile"
 )
@@ -40,7 +43,7 @@ const (
 	suffixIndex = ".dindex.zip"
 
 	// quarantinePrefix 是目标目录下隔离目录的前缀。
-	quarantinePrefix = ".orphan-"
+	quarantinePrefix = "orphan-"
 	// timeLayout 与全量任务命名一致：本地时间 YYYYMMDD_HHMMSS。
 	timeLayout = "20060102_150405"
 
@@ -94,8 +97,12 @@ type CleanupOptions struct {
 	Task config.Task
 	DB   *index.DB
 	Mode CleanupMode
-	// Names 为空表示全部未记录的非 dlist 卷；否则只处理列出的文件名。
+	// Names 为空表示全部未记录的卷；否则只处理列出的文件名。
+	// dlist 只有在 AllowProtected 为 true 时才会被处理。
 	Names []string
+	// AllowProtected 显式允许把未记录的 dlist 一并隔离/删除。默认 false 时
+	// 只要存在未记录 dlist 就返回 ErrProtected。
+	AllowProtected bool
 	// Now 可注入时钟，nil 表示 time.Now。
 	Now func() time.Time
 	// Log 可为 nil。
@@ -143,7 +150,7 @@ func Analyze(ctx context.Context, opts Options) (Report, error) {
 		return emptyReport(), fmt.Errorf("[%s] 分析未记录卷失败：%w", opts.Task.ID, err)
 	}
 
-	items, err := scanItems(ctx, target, opts.Task.ID, recorded, opts.Log)
+	items, err := scanItems(ctx, target, opts.Task.ID, recorded)
 	if err != nil {
 		return emptyReport(), fmt.Errorf("[%s] 分析未记录卷失败：%w", opts.Task.ID, err)
 	}
@@ -165,8 +172,9 @@ func Analyze(ctx context.Context, opts Options) (Report, error) {
 
 // Cleanup 重新分析目录并隔离或删除未记录的卷文件。
 //
-// 目录中存在未记录 dlist 时直接返回 ErrProtected，绝不处理任何文件；
-// 没有需要处理的文件（含目标目录缺失、Names 全部跳过）时返回
+// 目录中存在未记录 dlist 且未设置 AllowProtected 时直接返回 ErrProtected，
+// 绝不处理任何文件；AllowProtected 为 true 时 dlist 与 dblock/dindex 按同一
+// 模式处理。没有需要处理的文件（含目标目录缺失、Names 全部跳过）时返回
 // ErrNothingToClean。ctx 在处理中途取消时返回已完成部分的 Result 与
 // ctx.Err()。
 func Cleanup(ctx context.Context, opts CleanupOptions) (Result, error) {
@@ -182,11 +190,11 @@ func Cleanup(ctx context.Context, opts CleanupOptions) (Result, error) {
 	if err != nil {
 		return result, err
 	}
-	if report.Recoverable > 0 {
+	if report.Recoverable > 0 && !opts.AllowProtected {
 		return result, ErrProtected
 	}
 
-	targets := selectTargets(report.Items, opts.Names, &result)
+	targets := selectTargets(report.Items, opts.Names, opts.AllowProtected, &result)
 	if len(targets) == 0 {
 		return result, ErrNothingToClean
 	}
@@ -242,38 +250,29 @@ func recordedNames(ctx context.Context, db *index.DB) (map[string]struct{}, erro
 	return names, nil
 }
 
-// scanItems 非递归扫描目标目录顶层，收集未记录的本任务卷文件。
+// scanItems 扫描目标目录布局（根 dlist、dblock/、dindex/），收集未记录的
+// 本任务卷文件。
 //
-// 目录、符号链接等非普通文件一律跳过；文件名必须同时满足本任务前缀与
-// 三类卷后缀，并且是 filepath.Base（防御带路径分隔符的名字）。
-func scanItems(ctx context.Context, target, taskID string, recorded map[string]struct{}, log *logfile.Logger) ([]Item, error) {
-	entries, err := os.ReadDir(target)
+// ScanLayout 只返回普通文件；文件名必须同时满足本任务前缀与三类卷后缀。
+func scanItems(ctx context.Context, target, taskID string, recorded map[string]struct{}) ([]Item, error) {
+	files, err := volume.ScanLayout(target)
 	if err != nil {
-		return nil, fmt.Errorf("读取目标目录 %s 失败: %w", target, err)
+		return nil, fmt.Errorf("扫描目标目录布局 %s 失败: %w", target, err)
 	}
 
 	items := make([]Item, 0)
-	for _, entry := range entries {
+	for _, file := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		name := entry.Name()
-		typ, ok := classifyVolume(name, taskID)
+		typ, ok := classifyVolume(file.Name, taskID)
 		if !ok {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil {
-			warnf(log, "读取未记录卷候选文件信息失败 %s: %v", name, err)
+		if _, ok := recorded[file.Name]; ok {
 			continue
 		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
-		if _, ok := recorded[name]; ok {
-			continue
-		}
-		items = append(items, Item{Name: name, Type: typ, Size: info.Size()})
+		items = append(items, Item{Name: file.Name, Type: typ, Size: file.Size})
 	}
 
 	sort.Slice(items, func(i, j int) bool {
@@ -320,12 +319,13 @@ func typeOrder(t Type) int {
 }
 
 // selectTargets 根据 Names 从分析结果中挑选待处理项，并把被排除的名字
-// 放入 Skipped。Names 为空时选择全部未记录的非 dlist 卷。
-func selectTargets(items []Item, names []string, result *Result) []Item {
+// 放入 Skipped。Names 为空时选择全部未记录卷；dlist 只有在 allowProtected
+// 为 true 时才会被选中。
+func selectTargets(items []Item, names []string, allowProtected bool, result *Result) []Item {
 	if len(names) == 0 {
 		targets := make([]Item, 0, len(items))
 		for _, item := range items {
-			if item.Type == TypeList {
+			if item.Type == TypeList && !allowProtected {
 				continue
 			}
 			targets = append(targets, item)
@@ -340,7 +340,7 @@ func selectTargets(items []Item, names []string, result *Result) []Item {
 	targets := make([]Item, 0, len(names))
 	for _, name := range names {
 		item, ok := byName[name]
-		if !ok || item.Type == TypeList {
+		if !ok || (item.Type == TypeList && !allowProtected) {
 			result.Skipped = append(result.Skipped, name)
 			continue
 		}
@@ -364,7 +364,7 @@ func (c *cleaner) run(ctx context.Context, targets []Item) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		src := filepath.Join(c.target, item.Name)
+		src := volume.Path(c.target, item.Name)
 		switch c.mode {
 		case ModeQuarantine:
 			dst, err := c.ensureQuarantineDir()
@@ -416,12 +416,5 @@ func (c *cleaner) ensureQuarantineDir() (string, error) {
 		if !os.IsExist(err) {
 			return "", fmt.Errorf("创建隔离目录 %s 失败: %w", dir, err)
 		}
-	}
-}
-
-// warnf 在 Log 非 nil 时记录 warning，避免调用方反复判空。
-func warnf(log *logfile.Logger, format string, args ...any) {
-	if log != nil {
-		log.Warn(format, args...)
 	}
 }

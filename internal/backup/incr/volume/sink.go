@@ -124,7 +124,13 @@ func (s *zipSink) finalize(finalName string) (*SealedVolume, error) {
 	s.closed = true
 	s.size = info.Size()
 
-	finalPath := filepath.Join(s.targetDir, finalName)
+	// 正式路径由卷类型决定：dblock/dindex 落在子目录，dlist 落在根目录。
+	finalPath := Path(s.targetDir, finalName)
+	finalDir := filepath.Dir(finalPath)
+	if err := os.MkdirAll(finalDir, 0o755); err != nil {
+		_ = os.Remove(s.tmpPath)
+		return nil, fmt.Errorf("创建卷目录失败 %s: %w", finalDir, err)
+	}
 	absPath, err := filepath.Abs(finalPath)
 	if err != nil {
 		absPath = finalPath
@@ -140,8 +146,8 @@ func (s *zipSink) finalize(finalName string) (*SealedVolume, error) {
 		Size: s.size,
 		Hash: base64.RawURLEncoding.EncodeToString(s.hash.Sum(nil)),
 	}
-	if err := fsutil.SyncDir(s.targetDir); err != nil {
-		return vol, fmt.Errorf("同步卷目录失败 %s: %w", s.targetDir, err)
+	if err := fsutil.SyncDir(finalDir); err != nil {
+		return vol, fmt.Errorf("同步卷目录失败 %s: %w", finalDir, err)
 	}
 	return vol, nil
 }

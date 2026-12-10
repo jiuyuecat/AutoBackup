@@ -98,6 +98,8 @@ const cleanupIsDelete = computed(() => {
     (lastCleanupMode.value === 'delete' && details.quarantined === 0)
   )
 })
+/** 存在未记录 dlist 时服务端要求清理请求显式带上 allow_dlist。 */
+const orphanHasDlist = computed(() => (orphans.value?.recoverable ?? 0) > 0)
 const orphanJobWarnings = computed(() => {
   const current = job.value
   if (current === null) return []
@@ -466,7 +468,7 @@ async function beginCleanup(mode: CleanupMode): Promise<void> {
   starting.value = true
   error.value = ''
   try {
-    const started = await startCleanup(taskId, mode, names)
+    const started = await startCleanup(taskId, mode, names, orphanHasDlist.value)
     if (mySession !== session || !props.open) return
     applyStartedJob(started)
   } catch (err) {
@@ -662,40 +664,36 @@ onBeforeUnmount(() => {
                 </li>
               </ul>
 
-              <p
-                v-if="orphans.recoverable > 0 && orphans.blocked_reason"
-                class="hint repair-orphans-hint"
-              >
-                {{ orphans.blocked_reason }}
+              <p v-if="orphanHasDlist" class="hint repair-orphans-hint">
+                包含未记录的版本清单，删除后该版本将无法恢复
               </p>
 
               <div class="repair-orphan-actions">
                 <button
+                  v-if="orphanHasDlist"
                   type="button"
                   class="btn btn-primary btn-sm"
                   :disabled="starting"
                   @click="beginRebuild"
                 >
-                  重建索引
+                  尝试重建
                 </button>
-                <template v-if="orphans.recoverable === 0">
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    :disabled="starting"
-                    @click="beginCleanup('quarantine')"
-                  >
-                    移入隔离目录
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-danger btn-sm"
-                    :disabled="starting"
-                    @click="requestDeleteAll"
-                  >
-                    {{ deleteConfirm ? '确认删除？' : '彻底删除' }}
-                  </button>
-                </template>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  :disabled="starting"
+                  @click="beginCleanup('quarantine')"
+                >
+                  仅移动到隔离目录
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-danger btn-sm"
+                  :disabled="starting"
+                  @click="requestDeleteAll"
+                >
+                  {{ deleteConfirm ? '确认删除？' : '删除多余的' }}
+                </button>
               </div>
             </section>
 

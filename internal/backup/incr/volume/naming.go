@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"time"
 )
 
@@ -33,7 +32,7 @@ func randomHex() (string, error) {
 }
 
 // allocateRandomName 生成 {taskid}_{marker}{32位hex}{suffix} 形式的卷名，
-// 并确保目标目录下不存在同名正式文件。
+// 并确保布局中的正式路径不存在同名文件。dblock/dindex 的检查目标在子目录。
 func allocateRandomName(targetDir, taskID, marker, suffix string) (string, error) {
 	for i := 0; i < randomNameAttempts; i++ {
 		id, err := randomHex()
@@ -41,7 +40,7 @@ func allocateRandomName(targetDir, taskID, marker, suffix string) (string, error
 			return "", err
 		}
 		name := taskID + "_" + marker + id + suffix
-		exists, err := pathExists(filepath.Join(targetDir, name))
+		exists, err := pathExists(Path(targetDir, name))
 		if err != nil {
 			return "", err
 		}
@@ -53,7 +52,7 @@ func allocateRandomName(targetDir, taskID, marker, suffix string) (string, error
 }
 
 // allocateDListName 按本地时间生成 {taskid}_{YYYYMMDD_HHMMSS}.dlist.zip；
-// 同一秒已存在时依次追加 _2、_3。
+// 同一秒已存在时依次追加 _2、_3。dlist 始终存放在目标目录根目录。
 func allocateDListName(targetDir, taskID string, ts time.Time) (string, error) {
 	base := taskID + "_" + ts.Local().Format("20060102_150405")
 	for i := 1; i <= dlistNameAttempts; i++ {
@@ -63,7 +62,7 @@ func allocateDListName(targetDir, taskID string, ts time.Time) (string, error) {
 		}
 		name += dlistSuffix
 
-		exists, err := pathExists(filepath.Join(targetDir, name))
+		exists, err := pathExists(Path(targetDir, name))
 		if err != nil {
 			return "", err
 		}

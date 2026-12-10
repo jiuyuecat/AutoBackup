@@ -18,6 +18,8 @@ type orphanBody struct {
 type orphanCleanupBody struct {
 	Mode  string   `json:"mode"`
 	Names []string `json:"names"`
+	// AllowDList 表示用户已确认连同未记录的 dlist 一起处理。
+	AllowDList bool `json:"allow_dlist"`
 }
 
 // taskOrphans 处理 GET /api/tasks/{id}/orphans：列出目标目录中索引库未记录
@@ -62,7 +64,7 @@ func (s *Server) taskRebuild(w http.ResponseWriter, r *http.Request, id string) 
 }
 
 // taskOrphanCleanup 处理 POST /api/tasks/{id}/orphans/cleanup：把未记录的卷
-// 移入目标目录下的 .orphan-时间戳 目录，或彻底删除。
+// 移入目标目录下的 orphan-时间戳 目录，或彻底删除。
 func (s *Server) taskOrphanCleanup(w http.ResponseWriter, r *http.Request, id string) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w, r, "POST")
@@ -97,6 +99,7 @@ func (s *Server) taskOrphanCleanup(w http.ResponseWriter, r *http.Request, id st
 		Mode:        repairjob.ModeCleanup,
 		Names:       body.Names,
 		CleanupMode: mode,
+		AllowDList:  body.AllowDList,
 	})
 	if err != nil {
 		writeRepairSubmitError(w, r, err)

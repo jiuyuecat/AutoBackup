@@ -538,8 +538,8 @@ func restoreWebSeedIncrementalContent(t *testing.T, env *restoreWebEnv, taskID s
 	ctx := context.Background()
 	hash := core.HashBase64(payload)
 
-	blockName := taskID + "-dblock.zip"
-	restoreWebWriteZip(t, filepath.Join(env.backupDir, blockName), map[string][]byte{hash: payload})
+	blockName := taskID + "_b00000000000000000000000000000000.dblock.zip"
+	restoreWebWriteZip(t, filepath.Join(env.backupDir, "dblock", blockName), map[string][]byte{hash: payload})
 
 	db, err := index.Open(filepath.Join(env.dataDir, "index", taskID+".db"))
 	if err != nil {

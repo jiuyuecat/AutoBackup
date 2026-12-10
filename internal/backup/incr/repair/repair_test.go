@@ -13,6 +13,7 @@ import (
 	"autobackup/internal/backup/incr"
 	incrrestore "autobackup/internal/backup/incr/restore"
 	"autobackup/internal/backup/incr/verify"
+	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
 )
 
@@ -52,7 +53,7 @@ func repairTestRandom(t *testing.T, size int) []byte {
 
 func repairTestDBlocks(t *testing.T, target string) []string {
 	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(target, "*.dblock.zip"))
+	matches, err := filepath.Glob(filepath.Join(target, volume.DirBlocks, "*.dblock.zip"))
 	if err != nil {
 		t.Fatalf("查找 dblock 失败: %v", err)
 	}
@@ -160,7 +161,7 @@ func TestRepairMissingDBlockFromSource(t *testing.T) {
 
 func TestRepairMissingDIndex(t *testing.T) {
 	task, _, target, indexPath, _, _ := repairTestSetup(t)
-	dindexes, err := filepath.Glob(filepath.Join(target, "*.dindex.zip"))
+	dindexes, err := filepath.Glob(filepath.Join(target, volume.DirIndexes, "*.dindex.zip"))
 	if err != nil || len(dindexes) == 0 {
 		t.Fatalf("没有 dindex: %v", err)
 	}

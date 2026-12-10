@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
 	"autobackup/internal/logfile"
 )
@@ -399,7 +400,7 @@ func removeDListFile(targetDir, name string) error {
 		filepath.Base(name) != name {
 		return fmt.Errorf("卷名 %q 不是安全的文件名", name)
 	}
-	path := filepath.Join(targetDir, name)
+	path := volume.Path(targetDir, name)
 	if err := os.Remove(path); err != nil {
 		if os.IsNotExist(err) {
 			return nil

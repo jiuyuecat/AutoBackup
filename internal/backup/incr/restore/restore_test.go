@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"autobackup/internal/backup/incr/core"
+	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
 	"autobackup/internal/logfile"
 	"autobackup/internal/state"
@@ -119,6 +120,46 @@ func TestRestoreWholeVersion(t *testing.T) {
 		t.Errorf("日志缺少完成记录:\n%s", logText)
 	}
 	restoreAssertNoTmp(t, f.restoreDir)
+}
+
+// TestRestoreReadsBlocksFromSubdirs 确认 dblock/dindex 位于子目录时恢复仍能
+// 按索引记录定位并读取数据块。
+func TestRestoreReadsBlocksFromSubdirs(t *testing.T) {
+	std := restoreBuildStandard(t)
+	f := std.restoreFixture
+
+	files, err := volume.ScanLayout(f.volumeDir)
+	if err != nil {
+		t.Fatalf("扫描卷布局失败: %v", err)
+	}
+	var dblock, dindex int
+	for _, file := range files {
+		switch {
+		case strings.HasSuffix(file.Name, ".dblock.zip"):
+			if !strings.HasPrefix(file.Rel, volume.DirBlocks+"/") {
+				t.Fatalf("dblock 不在 %s/ 下: %s", volume.DirBlocks, file.Rel)
+			}
+			dblock++
+		case strings.HasSuffix(file.Name, ".dindex.zip"):
+			if !strings.HasPrefix(file.Rel, volume.DirIndexes+"/") {
+				t.Fatalf("dindex 不在 %s/ 下: %s", volume.DirIndexes, file.Rel)
+			}
+			dindex++
+		}
+	}
+	if dblock == 0 || dindex == 0 {
+		t.Fatalf("卷布局缺少 dblock(%d)/dindex(%d)", dblock, dindex)
+	}
+
+	engine := New(Options{IndexDir: f.indexDir, TaskID: f.task.ID, TargetDir: f.restoreDir})
+	report, err := engine.Restore(context.Background(), Request{}, f.task)
+	if err != nil {
+		t.Fatalf("从新布局恢复失败: %v", err)
+	}
+	if len(report.Errors) != 0 {
+		t.Fatalf("从新布局恢复出错: %v", report.Errors)
+	}
+	restoreCheckFile(t, f.restoreDir, "big.bin", std.big)
 }
 
 // TestRestoreRange 范围恢复：单个文件与目录前缀。
@@ -398,7 +439,7 @@ func TestRestoreCorruptBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("查询测试卷失败: %v", err)
 	}
-	volumePath := filepath.Join(f.volumeDir, volumeRecord.Name)
+	volumePath := volume.Path(f.volumeDir, volumeRecord.Name)
 	// 同长度替换，zip CRC 仍然有效，只有 SHA256 校验能发现损坏。
 	restoreRewriteZipEntry(t, volumePath, badHash, []byte("BAD CONTENT"))
 

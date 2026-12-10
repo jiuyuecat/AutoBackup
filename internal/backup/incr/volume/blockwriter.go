@@ -45,6 +45,11 @@ func NewBlockWriter(opts BlockWriterOptions) (*BlockWriter, error) {
 	if opts.DblockSize <= 0 {
 		return nil, fmt.Errorf("数据卷大小 %d 无效：必须大于 0", opts.DblockSize)
 	}
+	// 提前创建 dblock/ 与 dindex/，封卷改名时目标目录必然存在；失败直接报错，
+	// 不等到写了几十 MB 临时文件才在原子改名阶段发现。
+	if err := EnsureLayout(opts.TargetDir); err != nil {
+		return nil, fmt.Errorf("创建卷子目录失败 %s: %w", opts.TargetDir, err)
+	}
 
 	now := opts.Now
 	if now == nil {

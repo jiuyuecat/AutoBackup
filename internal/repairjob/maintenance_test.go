@@ -42,12 +42,21 @@ func newMaintenanceManager(t *testing.T, h *repairjobHarness, opts Options) *Man
 	return New(opts)
 }
 
+// writeTestVolume 按卷类型写入正确子目录：dlist 在根目录，dblock/dindex 在
+// 对应子目录。
 func writeTestVolume(t *testing.T, target, name, data string) {
 	t.Helper()
-	if err := os.MkdirAll(target, 0o755); err != nil {
+	dir := target
+	switch {
+	case strings.HasSuffix(name, ".dblock.zip"):
+		dir = filepath.Join(target, "dblock")
+	case strings.HasSuffix(name, ".dindex.zip"):
+		dir = filepath.Join(target, "dindex")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("创建目标目录失败: %v", err)
 	}
-	path := filepath.Join(target, name)
+	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
 		t.Fatalf("写入测试卷 %s 失败: %v", path, err)
 	}
@@ -143,6 +152,20 @@ func TestSubmitCleanupRejectedWhenDlistUnrecorded(t *testing.T) {
 		t.Fatalf("清理提交错误 = %v，期望 ErrProtected", err)
 	}
 	mustNotExist(t, filepath.Join(h.dataDir, "index", task.ID+".db"))
+
+	// 显式允许后可以连同 dlist 一起清理。
+	job, err := m.SubmitRequest(SubmitRequest{
+		TaskID:      task.ID,
+		Mode:        ModeCleanup,
+		CleanupMode: orphan.ModeQuarantine,
+		AllowDList:  true,
+	})
+	if err != nil {
+		t.Fatalf("允许 dlist 的清理提交失败: %v", err)
+	}
+	if job.Mode != ModeCleanup || job.Status != StatusQueued {
+		t.Fatalf("清理作业快照 = %+v", job)
+	}
 
 	empty := h.task("cleanup-empty", config.TaskTypeIncremental)
 	if err := os.MkdirAll(empty.TargetPath, 0o755); err != nil {
@@ -406,7 +429,7 @@ func TestCleanupJobMapsResult(t *testing.T) {
 		RunCleanup: func(_ context.Context, opts orphan.CleanupOptions) (orphan.Result, error) {
 			captured = opts
 			return orphan.Result{
-				QuarantineDir: filepath.Join(task.TargetPath, ".orphan-test"),
+				QuarantineDir: filepath.Join(task.TargetPath, "orphan-test"),
 				Quarantined:   2,
 				Deleted:       1,
 				Skipped:       []string{"skip-me"},

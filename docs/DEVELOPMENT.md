@@ -143,13 +143,17 @@ scripts/                   构建与交叉编译脚本
   locks/{taskid}.lock      任务运行锁
   logs/YYYY.M.D_HHMM.log   运行日志（进程启动时新建）
 
-{target}/                  全量：zip 文件；增量：三类卷
+{target}/                  全量：zip 文件；增量：分层卷
   {taskid}_{YYYYMMDD_HHMMSS}.zip           全量产物
-  {taskid}_b{32hex}.dblock.zip             增量数据卷
-  {taskid}_i{32hex}.dindex.zip             增量索引卷
-  {taskid}_{YYYYMMDD_HHMMSS}.dlist.zip     增量版本清单
+  {taskid}_{YYYYMMDD_HHMMSS}.dlist.zip     增量版本清单（根目录）
+  dblock/{taskid}_b{32hex}.dblock.zip      增量数据卷
+  dindex/{taskid}_i{32hex}.dindex.zip      增量索引卷
   .tmp/                                    增量临时卷（运行时）
+  orphan-YYYYMMDD_HHMMSS/                  用户显式隔离的未记录卷（运行时产生）
 ```
+
+- dblock/dindex 必须放在对应子目录；读取与写入统一通过 `internal/backup/incr/volume` 的 `Path`/`ScanLayout`，业务包不得直接拼路径。
+- 版本 0 的旧布局（三类卷都在根目录）不再支持，升级后需从卷重建索引或重新备份。
 
 约束：
 
@@ -364,13 +368,13 @@ CREATE TABLE indexblocklink (
 
 ### 7.2 增量任务卷
 
-| 类型 | 文件名 | 内容 |
-|---|---|---|
-| 数据卷 | `{taskid}_b{32位小写hex}.dblock.zip` | `manifest.json` + 块条目 |
-| 索引卷 | `{taskid}_i{32位小写hex}.dindex.zip` | `manifest.json` + `vol/<dblock名>.json` + `list/<hash>` |
-| 清单卷 | `{taskid}_{YYYYMMDD_HHMMSS}.dlist.zip` | `manifest.json` + `fileset.json` + `filelist.json` |
+| 类型 | 文件名 | 位置 | 内容 |
+|---|---|---|---|
+| 数据卷 | `{taskid}_b{32位小写hex}.dblock.zip` | `{target}/dblock/` | `manifest.json` + 块条目 |
+| 索引卷 | `{taskid}_i{32位小写hex}.dindex.zip` | `{target}/dindex/` | `manifest.json` + `vol/<dblock名>.json` + `list/<hash>` |
+| 清单卷 | `{taskid}_{YYYYMMDD_HHMMSS}.dlist.zip` | `{target}/` | `manifest.json` + `fileset.json` + `filelist.json` |
 
-临时目录：`{target}/.tmp/`；卷写入顺序为“临时文件 → fsync → 原子改名 → 索引库提交”。成功运行结束后删除空 `.tmp/`。
+临时目录：`{target}/.tmp/`；卷写入顺序为“临时文件 → fsync → 原子改名到类型子目录 → 索引库提交”。成功运行结束后删除空 `.tmp/`。
 
 #### manifest.json
 
@@ -756,7 +760,8 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 - 写卷前把“已落盘、尚未记账”的卷名写入 `{target}/.tmp/{taskid}.pending.json`；正常提交后移除。启动对账读取该清单，删除仍未被索引库记录的残留（已记账或文件名不合法的条目跳过），并删除清单。该清单是唯一会被自动删除的未记录卷来源。
 - `GET /api/tasks/{id}/orphans` 只读分析，返回 `items`、`by_type`、`total_size`、`recoverable`（未记录 dlist 数量）与 `blocked_reason`。
 - `POST /api/tasks/{id}/rebuild` 调用 `rebuild` 引擎：在 `index/.{taskid}.rebuild-{jobid}.db` 生成新库，成功后旧库（含 `-wal/-shm/-journal`）改名为 `{taskid}.db.bak-YYYYMMDD_HHMMSS`，再原子启用新库；失败或取消不动旧库。目标目录中的所有 dlist 版本都会被恢复。
-- `POST /api/tasks/{id}/orphans/cleanup`：`mode=quarantine` 默认把未记录卷移入 `{target}/.orphan-YYYYMMDD_HHMMSS/`（可手动还原），`mode=delete` 彻底删除。只要存在未记录的 dlist（可能是可恢复版本），清理直接返回 409；必须先重建索引。
+- `POST /api/tasks/{id}/orphans/cleanup`：`mode=quarantine` 把未记录卷移入 `{target}/orphan-YYYYMMDD_HHMMSS/`（可手动还原），`mode=delete` 彻底删除。请求体可带 `allow_dlist=true` 表示用户已确认连同未记录 dlist 一起处理；不带该字段且存在未记录 dlist 时返回 409。
+- 只存在未记录 dblock/dindex（没有 dlist）时无法重建索引，界面只提供隔离/删除；存在 dlist 时同时提供“尝试重建 / 仅移动到隔离目录 / 删除多余的”三个选项。
 - 三个接口都要求 incremental 任务空闲：任务运行/排队时分别返回 409；重建与清理作业与校验/修复共用串行队列、调度器暂停和任务锁。
 
 `/api/state` 载荷：

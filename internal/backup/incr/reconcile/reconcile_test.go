@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
 	"autobackup/internal/logfile"
 )
@@ -36,7 +37,10 @@ func reconcileTask(id, target string) config.Task {
 
 func reconcileWriteFile(t *testing.T, dir, name string, data []byte) string {
 	t.Helper()
-	path := filepath.Join(dir, name)
+	path := volume.Path(dir, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("创建卷子目录失败: %v", err)
+	}
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		t.Fatalf("写入测试文件 %s 失败: %v", path, err)
 	}
@@ -134,6 +138,9 @@ func TestRunKeepsConsistentVolume(t *testing.T) {
 
 	name := reconcileBlockVolumeName(task.ID, strings.Repeat("a", 32))
 	path := reconcileWriteFile(t, target, name, []byte("consistent-volume"))
+	if want := filepath.Join(target, volume.DirBlocks, name); path != want {
+		t.Fatalf("dblock 应写入 %s，实际 %s", want, path)
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatalf("读取测试卷大小失败: %v", err)
@@ -708,6 +715,33 @@ func TestRunRejectsInvalidOptions(t *testing.T) {
 	}
 }
 
+func TestRunIgnoresLegacyRootVolumes(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	// 旧布局把 dblock/dindex 直接放在根目录；新布局不再识别。
+	for _, name := range []string{
+		reconcileBlockVolumeName(task.ID, strings.Repeat("a", 32)),
+		reconcileIndexVolumeName(task.ID, strings.Repeat("b", 32)),
+	} {
+		if err := os.WriteFile(filepath.Join(target, name), []byte("legacy"), 0o644); err != nil {
+			t.Fatalf("写入旧布局卷失败: %v", err)
+		}
+	}
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if len(report.Extra) != 0 {
+		t.Errorf("Extra = %v，根目录下的旧布局卷不应被识别", report.Extra)
+	}
+	if len(report.Warnings) != 0 {
+		t.Errorf("Warnings = %v，期望为空", report.Warnings)
+	}
+}
+
 func TestRunCleansPendingJournalVolumes(t *testing.T) {
 	target := t.TempDir()
 	db := reconcileNewDB(t)
@@ -727,6 +761,12 @@ func TestRunCleansPendingJournalVolumes(t *testing.T) {
 	pendingBlockPath := reconcileWriteFile(t, target, pendingBlockName, []byte("pending-block"))
 	pendingIndexName := reconcileIndexVolumeName(task.ID, strings.Repeat("c", 32))
 	pendingIndexPath := reconcileWriteFile(t, target, pendingIndexName, []byte("pending-index"))
+	if want := filepath.Join(target, volume.DirBlocks, pendingBlockName); pendingBlockPath != want {
+		t.Fatalf("pending dblock 应位于 %s，实际 %s", want, pendingBlockPath)
+	}
+	if want := filepath.Join(target, volume.DirIndexes, pendingIndexName); pendingIndexPath != want {
+		t.Fatalf("pending dindex 应位于 %s，实际 %s", want, pendingIndexPath)
+	}
 	// 清单列出但文件已不存在：跳过且不计数。
 	pendingMissingName := reconcileListVolumeName(task.ID)
 
@@ -765,7 +805,7 @@ func TestRunCleansPendingJournalVolumes(t *testing.T) {
 		t.Errorf("已记账卷文件不应删除: %v", err)
 	}
 	for _, name := range invalidNames {
-		if _, err := os.Stat(filepath.Join(target, name)); err != nil {
+		if _, err := os.Stat(volume.Path(target, name)); err != nil {
 			t.Errorf("非法卷名文件不应删除 %s: %v", name, err)
 		}
 	}

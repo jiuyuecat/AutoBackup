@@ -13,6 +13,7 @@ import (
 	"autobackup/internal/backup/incr/core"
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/backup/incr/restore"
+	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
 )
@@ -89,7 +90,7 @@ func (e *testEnv) newVersion(t *testing.T, at time.Time, name string) *index.Fil
 	t.Helper()
 	ctx := context.Background()
 	vol := e.insertVolume(t, name, "files")
-	if err := os.WriteFile(filepath.Join(e.targetDir, name), []byte("dlist"), 0o644); err != nil {
+	if err := os.WriteFile(volume.Path(e.targetDir, name), []byte("dlist"), 0o644); err != nil {
 		t.Fatalf("写测试 dlist 失败: %v", err)
 	}
 	fs := &index.FileSet{
@@ -346,10 +347,10 @@ func TestApplyDeletesVersionsAndUnreferencedData(t *testing.T) {
 	if _, err := env.db.GetVolume(ctx, oldSet.VolumeID); !errors.Is(err, index.ErrNotFound) {
 		t.Fatalf("旧 dlist 卷记录仍存在，err = %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(env.targetDir, "task_20261029_120000.dlist.zip")); !os.IsNotExist(err) {
+	if _, err := os.Stat(volume.Path(env.targetDir, "task_20261029_120000.dlist.zip")); !os.IsNotExist(err) {
 		t.Fatalf("旧 dlist 文件仍存在，err = %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(env.targetDir, "task_20261208_110000.dlist.zip")); err != nil {
+	if _, err := os.Stat(volume.Path(env.targetDir, "task_20261208_110000.dlist.zip")); err != nil {
 		t.Fatalf("保留版本的 dlist 文件不应删除: %v", err)
 	}
 
@@ -415,7 +416,7 @@ func TestApplyKeepsLatestVersionWhenExpired(t *testing.T) {
 	if _, err := env.db.GetFileSet(context.Background(), set.ID); err != nil {
 		t.Fatalf("最新版本应保留: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(env.targetDir, "task_20251208_120000.dlist.zip")); err != nil {
+	if _, err := os.Stat(volume.Path(env.targetDir, "task_20251208_120000.dlist.zip")); err != nil {
 		t.Fatalf("最新版本 dlist 应保留: %v", err)
 	}
 }
@@ -514,10 +515,14 @@ func (e *testEnv) newContentFile(t *testing.T, set *index.FileSet, path string, 
 	return lookup, block
 }
 
-// writeDBlock 在备份目标目录写出一个 dblock zip，条目名是块哈希。
+// writeDBlock 在备份目标目录的 dblock/ 写出一个 dblock zip，条目名是块哈希。
 func (e *testEnv) writeDBlock(t *testing.T, entries map[string][]byte) {
 	t.Helper()
-	out, err := os.Create(filepath.Join(e.targetDir, e.blockVol.Name))
+	path := volume.Path(e.targetDir, e.blockVol.Name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("创建 dblock 目录失败: %v", err)
+	}
+	out, err := os.Create(path)
 	if err != nil {
 		t.Fatalf("创建 dblock 失败: %v", err)
 	}
@@ -589,7 +594,7 @@ func TestDeleteVersionKeepsOtherVersionsRestorable(t *testing.T) {
 	if _, err := env.db.GetVolume(ctx, oldSet.VolumeID); !errors.Is(err, index.ErrNotFound) {
 		t.Fatalf("被删除版本的 dlist 卷记录仍存在，err = %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(env.targetDir, "task_20261208_100000.dlist.zip")); !os.IsNotExist(err) {
+	if _, err := os.Stat(volume.Path(env.targetDir, "task_20261208_100000.dlist.zip")); !os.IsNotExist(err) {
 		t.Fatalf("被删除版本的 dlist 文件仍存在，err = %v", err)
 	}
 
@@ -597,7 +602,7 @@ func TestDeleteVersionKeepsOtherVersionsRestorable(t *testing.T) {
 	if _, err := env.db.GetFileSet(ctx, newSet.ID); err != nil {
 		t.Fatalf("保留版本应存在: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(env.targetDir, "task_20261208_110000.dlist.zip")); err != nil {
+	if _, err := os.Stat(volume.Path(env.targetDir, "task_20261208_110000.dlist.zip")); err != nil {
 		t.Fatalf("保留版本的 dlist 文件不应删除: %v", err)
 	}
 	lookups, err := env.db.ListFileLookupsByFileSet(ctx, newSet.ID)
@@ -706,7 +711,7 @@ func TestDeleteVersionKeepsSharedDListVolume(t *testing.T) {
 
 	env.newVersion(t, now.Add(-1*time.Hour), "task_20261208_110000.dlist.zip")
 	sharedVol := env.insertVolume(t, "task_shared.dlist.zip", "files")
-	if err := os.WriteFile(filepath.Join(env.targetDir, sharedVol.Name), []byte("dlist"), 0o644); err != nil {
+	if err := os.WriteFile(volume.Path(env.targetDir, sharedVol.Name), []byte("dlist"), 0o644); err != nil {
 		t.Fatalf("写共享 dlist 文件失败: %v", err)
 	}
 	middleSet := &index.FileSet{
@@ -743,7 +748,7 @@ func TestDeleteVersionKeepsSharedDListVolume(t *testing.T) {
 	if _, err := env.db.GetVolume(ctx, sharedVol.ID); err != nil {
 		t.Fatalf("共享 dlist 卷记录不应删除: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(env.targetDir, sharedVol.Name)); err != nil {
+	if _, err := os.Stat(volume.Path(env.targetDir, sharedVol.Name)); err != nil {
 		t.Fatalf("共享 dlist 文件不应删除: %v", err)
 	}
 	if _, err := env.db.GetFileSet(ctx, oldSet.ID); err != nil {

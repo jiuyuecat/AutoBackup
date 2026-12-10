@@ -12,6 +12,7 @@ import (
 
 	"autobackup/internal/backup/incr/core"
 	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/volume"
 )
 
 const (
@@ -149,7 +150,7 @@ func (s *blockStore) openVolume(name string) (*openVolume, error) {
 		s.evictOldest()
 	}
 
-	path := filepath.Join(s.dir, name)
+	path := volume.Path(s.dir, name)
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("打开数据卷失败 %s: %w", path, err)

@@ -531,7 +531,11 @@ func TestRunRejectsInvalidOptions(t *testing.T) {
 func TestRunRequiresDList(t *testing.T) {
 	h := rebuildNewHarness(t)
 	// 目标目录里只有本任务的一个 dblock，没有 dlist。
-	if err := os.WriteFile(filepath.Join(h.target, h.task.ID+"_b0123456789abcdef0123456789abcdef.dblock.zip"), []byte("x"), 0o644); err != nil {
+	dblockPath := volume.Path(h.target, h.task.ID+"_b0123456789abcdef0123456789abcdef.dblock.zip")
+	if err := os.MkdirAll(filepath.Dir(dblockPath), 0o755); err != nil {
+		t.Fatalf("创建 dblock 子目录失败: %v", err)
+	}
+	if err := os.WriteFile(dblockPath, []byte("x"), 0o644); err != nil {
 		t.Fatalf("写入测试卷失败: %v", err)
 	}
 	indexPath := filepath.Join(h.root, "no-dlist.db")
@@ -573,7 +577,7 @@ func TestRunFailsWhenDBlockMissing(t *testing.T) {
 	h.run()
 
 	for _, name := range rebuildFindVolumes(t, h.target, ".dblock.zip") {
-		if err := os.Remove(filepath.Join(h.target, name)); err != nil {
+		if err := os.Remove(volume.Path(h.target, name)); err != nil {
 			t.Fatalf("删除数据卷失败: %v", err)
 		}
 	}
@@ -651,18 +655,18 @@ func TestRunDuplicateBlockVolume(t *testing.T) {
 
 	dblockName := rebuildFindVolumes(t, h.target, ".dblock.zip")[0]
 	dindexName := rebuildFindVolumes(t, h.target, ".dindex.zip")[0]
-	originalDIndex, err := volume.ReadIndexVolume(filepath.Join(h.target, dindexName))
+	originalDIndex, err := volume.ReadIndexVolume(volume.Path(h.target, dindexName))
 	if err != nil {
 		t.Fatalf("读取索引卷失败: %v", err)
 	}
-	blockPath := filepath.Join(h.target, dblockName)
+	blockPath := volume.Path(h.target, dblockName)
 	size, digest, err := rebuildHashFile(blockPath)
 	if err != nil {
 		t.Fatalf("计算数据卷哈希失败: %v", err)
 	}
 
 	duplicateName := h.task.ID + "_b" + strings.Repeat("a", 32) + ".dblock.zip"
-	if err := os.WriteFile(filepath.Join(h.target, duplicateName), rebuildReadFile(t, blockPath), 0o644); err != nil {
+	if err := os.WriteFile(volume.Path(h.target, duplicateName), rebuildReadFile(t, blockPath), 0o644); err != nil {
 		t.Fatalf("复制数据卷失败: %v", err)
 	}
 	_, err = volume.WriteIndexVolume(volume.WriteIndexOptions{
@@ -702,16 +706,16 @@ func TestRunDuplicateBlockVolume(t *testing.T) {
 
 func rebuildFindVolumes(t *testing.T, dir, suffix string) []string {
 	t.Helper()
-	entries, err := os.ReadDir(dir)
+	files, err := volume.ScanLayout(dir)
 	if err != nil {
-		t.Fatalf("读取目录失败: %v", err)
+		t.Fatalf("扫描目标目录失败: %v", err)
 	}
 	names := make([]string, 0)
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), suffix) {
+	for _, file := range files {
+		if !strings.HasSuffix(file.Name, suffix) {
 			continue
 		}
-		names = append(names, entry.Name())
+		names = append(names, file.Name)
 	}
 	sort.Strings(names)
 	if len(names) == 0 {
@@ -722,7 +726,7 @@ func rebuildFindVolumes(t *testing.T, dir, suffix string) []string {
 
 func rebuildFindVolume(t *testing.T, dir, suffix string) string {
 	t.Helper()
-	return filepath.Join(dir, rebuildFindVolumes(t, dir, suffix)[0])
+	return volume.Path(dir, rebuildFindVolumes(t, dir, suffix)[0])
 }
 
 func rebuildReadFile(t *testing.T, path string) []byte {
@@ -774,7 +778,11 @@ func TestRunIgnoresNonFormalVolumeNames(t *testing.T) {
 		"other_b0123456789abcdef0123456789abcdef.dblock.zip",
 	}
 	for _, name := range ignored {
-		if err := os.WriteFile(filepath.Join(h.target, name), []byte("x"), 0o644); err != nil {
+		path := volume.Path(h.target, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("创建测试卷目录失败: %v", err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
 			t.Fatalf("写入测试文件失败: %v", err)
 		}
 	}
@@ -830,7 +838,7 @@ func TestRunFallsBackToDBlockForMissingListEntry(t *testing.T) {
 	h.run()
 
 	dindexName := rebuildFindVolumes(t, h.target, ".dindex.zip")[0]
-	dindexPath := filepath.Join(h.target, dindexName)
+	dindexPath := volume.Path(h.target, dindexName)
 	dindex, err := volume.ReadIndexVolume(dindexPath)
 	if err != nil {
 		t.Fatalf("读取索引卷失败: %v", err)

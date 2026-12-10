@@ -778,15 +778,23 @@ export async function startRebuild(taskId: string): Promise<RepairJob> {
 
 export type CleanupMode = 'quarantine' | 'delete'
 
-/** 隔离或删除未记录卷；names 为本次清理的卷文件名。 */
+/**
+ * 隔离或删除未记录卷；names 为本次清理的卷文件名。
+ * allowDlist 仅在列表包含未记录 dlist 时必须显式传 true，服务端据此放行；
+ * 不传由服务端返回 409 拒绝。
+ */
 export async function startCleanup(
   taskId: string,
   mode: CleanupMode,
   names: string[],
+  allowDlist = false,
 ): Promise<RepairJob> {
   const data = await request<{ ok: true; job?: unknown }>(
     `/tasks/${encodeURIComponent(taskId)}/orphans/cleanup`,
-    { method: 'POST', body: { mode, names } },
+    {
+      method: 'POST',
+      body: allowDlist ? { mode, names, allow_dlist: true } : { mode, names },
+    },
   )
   if (data.job === undefined || data.job === null) {
     throw new ApiError('服务没有返回清理任务。', 0)

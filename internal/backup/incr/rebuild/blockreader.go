@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 
 	"autobackup/internal/backup/incr/core"
+	"autobackup/internal/backup/incr/volume"
 )
 
 // blockReaderMaxOpen 限制同时打开的 dblock 数，避免大量版本/卷时耗尽句柄。
@@ -106,7 +106,7 @@ func (b *blockReader) volume(name string) (*zip.ReadCloser, error) {
 		}
 	}
 
-	reader, err := zip.OpenReader(filepath.Join(b.dir, name))
+	reader, err := zip.OpenReader(volume.Path(b.dir, name))
 	if err != nil {
 		return nil, fmt.Errorf("打开数据卷 %s 失败: %w", name, err)
 	}

@@ -104,6 +104,14 @@ func (e *testEnv) writeDBlock(t *testing.T, contents map[string][]byte, listItem
 	if err != nil {
 		t.Fatalf("写测试索引卷失败: %v", err)
 	}
+	for _, item := range []struct{ name, path string }{
+		{sealed.Name, sealed.Path},
+		{indexVol.Name, indexVol.Path},
+	} {
+		if want := volume.Path(e.dir, item.name); item.path != want {
+			t.Fatalf("卷 %s 写在 %s，期望新布局路径 %s", item.name, item.path, want)
+		}
+	}
 
 	blockVol := &index.RemoteVolume{
 		Name:      sealed.Name,
@@ -289,7 +297,7 @@ func TestRunRewritesWastedVolumesAndKeepsBlockIDs(t *testing.T) {
 		if _, err := env.db.GetVolume(ctx, old.ID); !errors.Is(err, index.ErrNotFound) {
 			t.Fatalf("旧卷记录 %s 仍存在，err = %v", old.Name, err)
 		}
-		if _, err := os.Stat(filepath.Join(env.dir, old.Name)); !os.IsNotExist(err) {
+		if _, err := os.Stat(volume.Path(env.dir, old.Name)); !os.IsNotExist(err) {
 			t.Fatalf("旧卷文件 %s 仍存在，err = %v", old.Name, err)
 		}
 	}
@@ -316,7 +324,7 @@ func TestRunRewritesWastedVolumesAndKeepsBlockIDs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("读取块 %s 的新卷失败: %v", hash, err)
 		}
-		data, err := volume.ReadBlock(filepath.Join(env.dir, newVol.Name), hash)
+		data, err := volume.ReadBlock(volume.Path(env.dir, newVol.Name), hash)
 		if err != nil {
 			t.Fatalf("从新卷读取块 %s 失败: %v", hash, err)
 		}
@@ -334,7 +342,7 @@ func TestRunRewritesWastedVolumesAndKeepsBlockIDs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("读取新索引卷失败: %v", err)
 		}
-		dindex, err := volume.ReadIndexVolume(filepath.Join(env.dir, indexVol.Name))
+		dindex, err := volume.ReadIndexVolume(volume.Path(env.dir, indexVol.Name))
 		if err != nil {
 			t.Fatalf("读取新索引卷失败: %v", err)
 		}
@@ -408,7 +416,7 @@ func TestRunDeletesEmptyVolume(t *testing.T) {
 		t.Fatalf("deletedblock 记录仍存在: %+v", history)
 	}
 	for _, name := range []string{empty.blockVol.Name, empty.indexVol.Name} {
-		if _, err := os.Stat(filepath.Join(env.dir, name)); !os.IsNotExist(err) {
+		if _, err := os.Stat(volume.Path(env.dir, name)); !os.IsNotExist(err) {
 			t.Fatalf("空卷文件 %s 仍存在，err = %v", name, err)
 		}
 	}
@@ -463,7 +471,7 @@ func TestRunPreservesBlockListEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取 blocklist 块的新卷失败: %v", err)
 	}
-	data, err := volume.ReadBlock(filepath.Join(env.dir, newVol.Name), listHash)
+	data, err := volume.ReadBlock(volume.Path(env.dir, newVol.Name), listHash)
 	if err != nil {
 		t.Fatalf("从新卷读取 blocklist 块失败: %v", err)
 	}
@@ -479,7 +487,7 @@ func TestRunPreservesBlockListEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取新索引卷失败: %v", err)
 	}
-	dindex, err := volume.ReadIndexVolume(filepath.Join(env.dir, indexVol.Name))
+	dindex, err := volume.ReadIndexVolume(volume.Path(env.dir, indexVol.Name))
 	if err != nil {
 		t.Fatalf("读取新索引卷失败: %v", err)
 	}
@@ -561,7 +569,7 @@ func TestRunCorruptDBlockReturnsErrorAndKeepsIndex(t *testing.T) {
 	env.addBlockSet(t, "full", 4, nil, v1.blocks[core.HashBase64(blockA)])
 
 	// 破坏旧 dblock，模拟磁盘损坏。
-	if err := os.WriteFile(filepath.Join(env.dir, v1.blockVol.Name), []byte("not a zip"), 0o644); err != nil {
+	if err := os.WriteFile(volume.Path(env.dir, v1.blockVol.Name), []byte("not a zip"), 0o644); err != nil {
 		t.Fatalf("破坏测试卷失败: %v", err)
 	}
 

@@ -433,7 +433,7 @@ func TestPipelineCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetVolume: %v", err)
 	}
-	oldDList, err := volume.ReadFileList(filepath.Join(h.target, oldDListPath.Name))
+	oldDList, err := volume.ReadFileList(volume.Path(h.target, oldDListPath.Name))
 	if err != nil {
 		t.Fatalf("读取旧 dlist 失败: %v", err)
 	}

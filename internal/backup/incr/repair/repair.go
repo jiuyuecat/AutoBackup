@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
 	"autobackup/internal/logfile"
 )
@@ -343,7 +344,7 @@ func volumePath(target, name string) (string, error) {
 	if name == "" || filepath.Base(name) != name || !filepath.IsLocal(name) {
 		return "", fmt.Errorf("卷名 %q 不是安全的文件名", name)
 	}
-	return filepath.Join(target, name), nil
+	return volume.Path(target, name), nil
 }
 
 func fileExists(path string) (os.FileInfo, error) {

@@ -114,6 +114,10 @@ func WriteIndexVolume(opts WriteIndexOptions) (*SealedVolume, error) {
 	if now == nil {
 		now = time.Now
 	}
+	// dindex 落在 dindex/ 子目录，提前建好目录；失败时返回中文错误。
+	if err := EnsureLayout(opts.TargetDir); err != nil {
+		return nil, fmt.Errorf("创建卷子目录失败 %s: %w", opts.TargetDir, err)
+	}
 
 	name, err := allocateRandomName(opts.TargetDir, opts.TaskID, "i", dindexSuffix)
 	if err != nil {

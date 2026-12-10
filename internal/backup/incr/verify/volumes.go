@@ -484,33 +484,27 @@ func (v *verifier) checkDiskExtras() error {
 	if taskID == "" {
 		return nil
 	}
-	entries, err := os.ReadDir(v.target)
+	// 卷分布在根目录（dlist）、dblock/ 与 dindex/ 三个位置；ScanLayout 只返回
+	// 正式后缀的普通文件，并忽略不存在的子目录。
+	files, err := volume.ScanLayout(v.target)
 	if err != nil {
 		return fmt.Errorf("读取目标目录 %s 失败: %w", v.target, err)
 	}
 
 	var dblock, dindex, dlist int
 	var totalSize int64
-	for _, entry := range entries {
+	for _, file := range files {
 		if err := v.checkCtx(); err != nil {
 			return err
 		}
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
+		name := file.Name
 		if !verifyVolumeFileName(taskID, name) {
 			continue
 		}
 		if _, ok := v.volumeByName[name]; ok {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil {
-			v.warnf("读取目标目录多余卷文件信息失败 %s: %v", name, err)
-			continue
-		}
-		totalSize += info.Size()
+		totalSize += file.Size
 		switch {
 		case strings.HasSuffix(name, ".dblock.zip"):
 			dblock++
@@ -559,13 +553,13 @@ func verifyVolumeFileName(taskID, name string) bool {
 		strings.HasSuffix(name, ".dlist.zip")
 }
 
-// volumePath 把卷名转换为目标目录下的路径，并拒绝路径穿越。
+// volumePath 把卷名转换为新布局下的正式路径，并拒绝路径穿越。
 func (v *verifier) volumePath(name string) (string, bool) {
 	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, `/\`) {
 		v.errorf("卷记录的 name %q 不是合法文件名", name)
 		return "", false
 	}
-	return filepath.Join(v.target, name), true
+	return volume.Path(v.target, name), true
 }
 
 // verifyHashFile 流式计算文件大小与整体 SHA256（base64url 无填充）。

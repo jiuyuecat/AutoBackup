@@ -28,7 +28,11 @@ func TestBlockWriterSeal(t *testing.T) {
 		t.Fatalf("NewBlockWriter: %v", err)
 	}
 	defer func() { _ = w.Abort() }()
-
+	for _, sub := range []string{DirBlocks, DirIndexes} {
+		if info, err := os.Stat(filepath.Join(dir, sub)); err != nil || !info.IsDir() {
+			t.Fatalf("NewBlockWriter 应提前创建布局目录 %s: %v", sub, err)
+		}
+	}
 	blocks := [][]byte{[]byte("abcd"), []byte("efgh"), []byte("ij")}
 	for _, data := range blocks {
 		if err := w.Add(core.HashBase64(data), data); err != nil {
@@ -59,9 +63,12 @@ func TestBlockWriterSeal(t *testing.T) {
 	if !namePattern.MatchString(vol.Name) {
 		t.Fatalf("dblock 文件名 %q 不符合格式", vol.Name)
 	}
-	wantPath := filepath.Join(dir, vol.Name)
+	wantPath := Path(dir, vol.Name)
 	if vol.Path != wantPath {
 		t.Fatalf("Path = %q, want %q", vol.Path, wantPath)
+	}
+	if got, want := filepath.Dir(vol.Path), filepath.Join(dir, DirBlocks); got != want {
+		t.Fatalf("dblock 目录 = %q, want %q", got, want)
 	}
 	if !filepath.IsAbs(vol.Path) {
 		t.Fatalf("Path 不是绝对路径: %q", vol.Path)
@@ -173,13 +180,14 @@ func TestBlockWriterAbort(t *testing.T) {
 	}
 	assertTempClean(t, dir)
 
-	// 目标目录下除 .tmp 外不应有任何正式卷。
+	// 目标目录下除 .tmp 与布局子目录外不应有任何文件。
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("读取目录失败: %v", err)
 	}
+	allowed := map[string]bool{".tmp": true, DirBlocks: true, DirIndexes: true}
 	for _, entry := range entries {
-		if entry.Name() != ".tmp" {
+		if !allowed[entry.Name()] {
 			t.Fatalf("Abort 后残留文件 %s", entry.Name())
 		}
 	}

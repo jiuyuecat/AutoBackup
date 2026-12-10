@@ -165,7 +165,13 @@ func TestRunOrphanBlock(t *testing.T) {
 func TestRunExtraVolumeFile(t *testing.T) {
 	env := verifyBuildEnv(t, verifyTestOptions{})
 	extraName := env.task.ID + "_b" + strings.Repeat("0", 32) + ".dblock.zip"
-	extraPath := filepath.Join(env.target, extraName)
+	extraPath := volume.Path(env.target, extraName)
+	if got := filepath.Base(filepath.Dir(extraPath)); got != volume.DirBlocks {
+		t.Fatalf("额外 dblock 应位于 %s/，实际父目录 %q", volume.DirBlocks, got)
+	}
+	if err := os.MkdirAll(filepath.Dir(extraPath), 0o755); err != nil {
+		t.Fatalf("创建额外卷目录失败: %v", err)
+	}
 	data, err := os.ReadFile(env.dblock.Path)
 	if err != nil {
 		t.Fatalf("读取数据卷失败: %v", err)
@@ -198,7 +204,11 @@ func TestRunExtraVolumeFilesSummary(t *testing.T) {
 	}
 	sizes := []int{100, 2048, 500}
 	for i, name := range extras {
-		if err := os.WriteFile(filepath.Join(env.target, name), []byte(strings.Repeat("x", sizes[i])), 0o644); err != nil {
+		path := volume.Path(env.target, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("创建额外卷目录失败: %v", err)
+		}
+		if err := os.WriteFile(path, []byte(strings.Repeat("x", sizes[i])), 0o644); err != nil {
 			t.Fatalf("写入额外卷文件失败: %v", err)
 		}
 	}

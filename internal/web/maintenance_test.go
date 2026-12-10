@@ -66,13 +66,30 @@ func TestOrphanAnalyzeAndCleanupAPI(t *testing.T) {
 		t.Errorf("清理被拒后 dlist 不应被移动: %v", err)
 	}
 
+	// 用户显式确认后允许连同 dlist 一起隔离。
+	rec = repairRequest(s, http.MethodPost, "/api/tasks/inc/orphans/cleanup",
+		`{"mode":"quarantine","allow_dlist":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("允许 dlist 的清理 = %d %s，期望 200", rec.Code, rec.Body.String())
+	}
+	if job := decodeRepairJob(t, rec); job.Mode != repairjob.ModeCleanup {
+		t.Errorf("清理作业模式 = %q", job.Mode)
+	}
+
 	// 只有 dblock/dindex 时允许提交清理作业。
 	task2, err := store.GetTask(t.Context(), "inc2")
 	if err != nil {
 		t.Fatalf("读取任务失败: %v", err)
 	}
-	for _, name := range []string{"inc2_20260101_010101.dblock.zip", "inc2_20260101_010101.dindex.zip"} {
-		if err := os.WriteFile(filepath.Join(task2.TargetPath, name), []byte("x"), 0o644); err != nil {
+	for name, sub := range map[string]string{
+		"inc2_20260101_010101.dblock.zip": "dblock",
+		"inc2_20260101_010101.dindex.zip": "dindex",
+	} {
+		dir := filepath.Join(task2.TargetPath, sub)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("创建卷目录失败: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
 			t.Fatalf("写入卷失败: %v", err)
 		}
 	}

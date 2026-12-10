@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sort"
 
 	"autobackup/internal/backup/incr/core"
@@ -374,7 +373,11 @@ func (v *verifier) checkBlockListContents(infos map[int64]*verifyBlockSetInfo) e
 			if _, ok := v.actualVolume[block.VolumeID]; !ok {
 				continue
 			}
-			data, err := volume.ReadBlock(filepath.Join(v.target, vol.Name), h.Hash)
+			path, ok := v.volumePath(vol.Name)
+			if !ok {
+				continue
+			}
+			data, err := volume.ReadBlock(path, h.Hash)
 			if err != nil {
 				v.errorf("读取 blocklist 块 %s 失败: %v", h.Hash, err)
 				continue

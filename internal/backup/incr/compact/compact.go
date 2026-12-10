@@ -695,13 +695,13 @@ func (r *runner) removeVolumeFileLogged(path string) {
 	r.logInfo("compact: 删除旧卷文件 %s", path)
 }
 
-// volumePath 把卷名拼到目标目录，并拒绝路径穿越/非文件名。
+// volumePath 把卷名转换为新布局下的正式路径，并拒绝路径穿越/非文件名。
 func (r *runner) volumePath(name string) (string, error) {
 	if name == "" || name == "." || name == ".." || !filepath.IsLocal(name) ||
 		filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
 		return "", fmt.Errorf("卷名 %q 不是安全的文件名", name)
 	}
-	return filepath.Join(r.targetDir, name), nil
+	return volume.Path(r.targetDir, name), nil
 }
 
 // logInfo 写 Info 日志（含任务 ID）。
