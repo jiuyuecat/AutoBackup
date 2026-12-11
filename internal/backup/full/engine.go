@@ -1,5 +1,5 @@
-// Package full 实现全量备份引擎：两遍扫描（统计 + 压缩）、流式 zip 写入、
-// fsync 后原子改名、进度上报、保留清理与启动清理。
+// Package full 实现全量备份引擎：两遍扫描（统计 + 收集）、文件级并行压缩、
+// 单一写线程按遍历顺序组装 zip、fsync 后原子改名、进度上报、保留清理与启动清理。
 //
 // 行为与 reference/autobackup/core/engine.py 对齐；规格见
 // docs/DEVELOPMENT.md 第 7.1、8 节。运行历史、任务状态与锁由 app 层负责，
@@ -25,18 +25,22 @@ import (
 const maxOutputNameAttempts = 10000
 
 // Options 是 Engine 的配置。Log、Bus 可为 nil（测试或无人值守场景）；
-// Now 可注入时钟，nil 表示 time.Now。
+// Now 可注入时钟，nil 表示 time.Now。LockDir 非空时，Run/Cleanup 会获取
+// {LockDir}/{taskid}.lock，防止跨进程重复运行；为空表示不启用任务锁
+// （仅供直接调用引擎的测试/工具使用，应用必须传入）。
 type Options struct {
-	Log *logfile.Logger
-	Bus *state.Bus
-	Now func() time.Time
+	Log     *logfile.Logger
+	Bus     *state.Bus
+	Now     func() time.Time
+	LockDir string
 }
 
 // Engine 是全量备份引擎。不持有单次运行的业务状态，可被多个任务复用。
 type Engine struct {
-	log *logfile.Logger
-	bus *state.Bus
-	now func() time.Time
+	log     *logfile.Logger
+	bus     *state.Bus
+	now     func() time.Time
+	lockDir string
 }
 
 // New 创建全量备份引擎。
@@ -45,7 +49,7 @@ func New(opts Options) *Engine {
 	if now == nil {
 		now = time.Now
 	}
-	return &Engine{log: opts.Log, bus: opts.Bus, now: now}
+	return &Engine{log: opts.Log, bus: opts.Bus, now: now, lockDir: opts.LockDir}
 }
 
 // Result 是一次全量备份的结果。
@@ -69,6 +73,18 @@ func (e *Engine) Run(ctx context.Context, task config.Task) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+
+	lock, acquired, err := e.acquireTaskLock(task.ID)
+	if err != nil {
+		return result, err
+	}
+	if !acquired {
+		msg := fmt.Sprintf("[%s] 任务锁被其他实例占用，跳过本次备份", task.ID)
+		e.warn("%s", msg)
+		result.Warnings = append(result.Warnings, msg)
+		return result, nil
+	}
+	defer e.releaseTaskLock(lock)
 
 	source, target, err := e.precheck(task)
 	if err != nil {
@@ -155,6 +171,9 @@ type runState struct {
 
 	filesTotal int64
 	bytesTotal int64
+	// bytesWritten 是已写入 zip 的压缩后字节数，用于写速率；只由 assembler
+	// 更新，不参与结果统计。
+	bytesWritten int64
 
 	warnings []string
 	warned   map[string]struct{}
@@ -174,6 +193,8 @@ func (rs *runState) update(phase string, filesDone, bytesDone int64, current str
 		BytesDone:   bytesDone,
 		CurrentFile: current,
 		OutputPath:  rs.outputPath,
+
+		BytesWritten: rs.bytesWritten,
 	})
 }
 

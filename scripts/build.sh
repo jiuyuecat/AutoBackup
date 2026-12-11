@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 构建前端并交叉编译 Windows/Linux amd64 两个产物。
+# 构建前端并交叉编译 Windows/Linux x64 两个产物。
 # 用法: scripts/build.sh [--skip-web]
 set -euo pipefail
 
@@ -30,12 +30,12 @@ ldflags="-s -w \
 
 mkdir -p bin
 
-echo "==> Windows amd64"
+echo "==> Windows x64"
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$ldflags" \
-  -o bin/autobackup_windows_amd64.exe ./cmd/autobackup
+  -o bin/autobackup_win_x64.exe ./cmd/autobackup
 
-echo "==> Linux amd64"
+echo "==> Linux x64"
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$ldflags" \
-  -o bin/autobackup_linux_amd64 ./cmd/autobackup
+  -o bin/autobackup_linux_x64 ./cmd/autobackup
 
-echo "==> 完成: bin/autobackup_windows_amd64.exe, bin/autobackup_linux_amd64"
+echo "==> 完成: bin/autobackup_win_x64.exe, bin/autobackup_linux_x64"

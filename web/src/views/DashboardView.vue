@@ -212,6 +212,18 @@ async function confirmDelete(): Promise<void> {
       </button>
     </div>
 
+    <div v-if="store.tasksError" class="inline-banner" role="alert">
+      任务列表加载失败：{{ store.tasksError }}
+      <button
+        type="button"
+        class="link-btn"
+        :disabled="store.tasksLoading"
+        @click="refreshTasks"
+      >
+        {{ store.tasksLoading ? '重试中…' : '重试' }}
+      </button>
+    </div>
+
     <section class="backups-list" aria-labelledby="backups-title">
       <div v-if="rows.length === 0 && store.tasksLoading" class="card backups-empty">
         <div class="empty-state">

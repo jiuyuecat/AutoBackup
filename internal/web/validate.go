@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -14,10 +15,7 @@ import (
 	"autobackup/internal/scheduler"
 )
 
-var (
-	taskIDPattern   = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
-	keepTimePattern = regexp.MustCompile(`^([0-9]+)[mhd]$`)
-)
+var keepTimePattern = regexp.MustCompile(`^([0-9]+)[mhd]$`)
 
 // validationError 是任务字段校验失败，Field/Step 对应前端向导的字段与步骤。
 type validationError struct {
@@ -44,69 +42,52 @@ func writeValidationError(w http.ResponseWriter, r *http.Request, e *validationE
 	})
 }
 
-// validateTaskInput 在 config.ValidateTask 之上做向导级校验，返回第一个错误。
-// 步骤：1 General、2 Source Data、3 Destination、4 Schedule、5 Options。
+// validationStepForField 把 config.ValidateTask 的字段名映射到向导步骤：
+// 1 General、2 Source Data、3 Destination、4 Schedule、5 Options。
+func validationStepForField(field string) int {
+	switch field {
+	case "id", "name", "type":
+		return 1
+	case "source_path", "depth", "filters":
+		return 2
+	case "target_path", "compression_level", "blocksize", "dblock_size":
+		return 3
+	case "schedule", "schedule_days":
+		return 4
+	case "keep_count", "keep_versions", "keep_time":
+		return 5
+	default:
+		return 1
+	}
+}
+
+func validationErrorFromConfig(err error) *validationError {
+	var fieldErr *config.ValidationError
+	if errors.As(err, &fieldErr) {
+		return &validationError{
+			Field: fieldErr.Field,
+			Step:  validationStepForField(fieldErr.Field),
+			Msg:   fieldErr.Msg,
+		}
+	}
+	return &validationError{Step: 1, Msg: err.Error()}
+}
+
+// validateTaskInput 以 config.ValidateTask 为唯一字段规则来源，Web 层只补
+// 目标目录存在性/路径重叠、调度格式与 retain time 等向导级规则。
 func validateTaskInput(t config.Task) *validationError {
+	if err := config.ValidateTask(t); err != nil {
+		return validationErrorFromConfig(err)
+	}
+
 	fail := func(field string, step int, format string, args ...any) *validationError {
 		return &validationError{Field: field, Step: step, Msg: fmt.Sprintf(format, args...)}
 	}
 
-	// 1 General
-	if !taskIDPattern.MatchString(t.ID) {
-		return fail("id", 1, "任务 ID %q 无效：只能包含字母、数字、下划线、点和短横线，长度 1-64", t.ID)
-	}
-	if strings.TrimSpace(t.Name) == "" {
-		return fail("name", 1, "任务名称不能为空")
-	}
-	switch t.Type {
-	case config.TaskTypeFull, config.TaskTypeIncremental:
-	default:
-		return fail("type", 1, "任务类型 %q 无效：必须是 full 或 incremental", t.Type)
-	}
-
-	// 2 Source Data
-	if strings.TrimSpace(t.SourcePath) == "" {
-		return fail("source_path", 2, "源目录不能为空")
-	}
-	if !filepath.IsAbs(t.SourcePath) {
-		return fail("source_path", 2, "源目录 %q 必须是绝对路径", t.SourcePath)
-	}
-	if t.Depth < 0 {
-		return fail("depth", 2, "目录深度 %d 无效：不能为负数", t.Depth)
-	}
-	for i, f := range t.Filters {
-		switch f.Kind {
-		case config.FilterKindInclude, config.FilterKindExclude, config.FilterKindExcludeDir:
-		default:
-			return fail("filters", 2, "第 %d 个过滤器类型 %q 无效：必须是 include、exclude 或 exclude_dir", i+1, f.Kind)
-		}
-		if _, err := regexp.Compile(f.Pattern); err != nil {
-			return fail("filters", 2, "第 %d 个过滤器正则 %q 无效: %v", i+1, f.Pattern, err)
-		}
-	}
-
-	// 3 Destination
-	if strings.TrimSpace(t.TargetPath) == "" {
-		return fail("target_path", 3, "目标目录不能为空")
-	}
-	if !filepath.IsAbs(t.TargetPath) {
-		return fail("target_path", 3, "目标目录 %q 必须是绝对路径", t.TargetPath)
-	}
 	// 目标目录允许尚不存在（与参考实现一致，备份时自动创建）；已存在但不是
 	// 目录时提前报错，避免任务运行到一半才失败。
 	if info, err := os.Stat(t.TargetPath); err == nil && !info.IsDir() {
 		return fail("target_path", 3, "目标路径 %q 已存在但不是目录", t.TargetPath)
-	}
-	if t.CompressionLevel < 1 || t.CompressionLevel > 9 {
-		return fail("compression_level", 3, "压缩级别 %d 无效：必须在 1-9 之间", t.CompressionLevel)
-	}
-	if t.Type == config.TaskTypeIncremental {
-		if t.Blocksize <= 0 {
-			return fail("blocksize", 3, "块大小 %d 无效：必须大于 0", t.Blocksize)
-		}
-		if t.DblockSize <= 0 {
-			return fail("dblock_size", 3, "数据卷大小 %d 无效：必须大于 0", t.DblockSize)
-		}
 	}
 	if samePath(t.SourcePath, t.TargetPath) {
 		return fail("target_path", 3, "目标目录不能与源目录相同")
@@ -119,10 +100,6 @@ func validateTaskInput(t config.Task) *validationError {
 		return fail("source_path", 2, "源目录 %q 不能位于目标目录 %q 之内", t.SourcePath, t.TargetPath)
 	}
 
-	// 4 Schedule
-	if strings.TrimSpace(t.Schedule) == "" {
-		return fail("schedule", 4, "调度计划不能为空")
-	}
 	if _, err := scheduler.NextRun(t.Schedule, "all", time.Now(), time.Time{}); err != nil {
 		return fail("schedule", 4, "调度计划 %q 无效: %v", t.Schedule, err)
 	}
@@ -130,34 +107,10 @@ func validateTaskInput(t config.Task) *validationError {
 		return fail("schedule_days", 4, "%v", err)
 	}
 
-	// 5 Options
-	if t.KeepCount < 0 {
-		return fail("keep_count", 5, "保留份数 %d 无效：不能为负数", t.KeepCount)
-	}
 	if t.Type == config.TaskTypeIncremental {
-		if t.KeepVersions < 0 {
-			return fail("keep_versions", 5, "保留版本数 %d 无效：不能为负数", t.KeepVersions)
-		}
 		if err := validateKeepTime(t.KeepTime); err != nil {
 			return fail("keep_time", 5, "%v", err)
 		}
-	}
-
-	// 兜底：用基础校验确认没有遗漏；full 任务的增量专用字段不参与校验，
-	// 但保留调用方提交的原值。
-	base := t
-	if base.Type == config.TaskTypeFull {
-		if base.Blocksize <= 0 {
-			base.Blocksize = 1
-		}
-		if base.DblockSize <= 0 {
-			base.DblockSize = 1
-		}
-		base.KeepVersions = 0
-		base.KeepTime = ""
-	}
-	if err := config.ValidateTask(base); err != nil {
-		return &validationError{Step: 1, Msg: err.Error()}
 	}
 	return nil
 }

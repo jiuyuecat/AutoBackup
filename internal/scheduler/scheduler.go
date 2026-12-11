@@ -284,17 +284,6 @@ func (s *Scheduler) ReleasePause(owner string) {
 	s.checkDue()
 }
 
-// Pause 暂停调度器，等价于以 owner="manual" 调用 AcquirePause。
-func (s *Scheduler) Pause() {
-	s.AcquirePause("manual")
-}
-
-// Resume 释放 owner="manual" 的暂停引用，等价于 ReleasePause("manual")。
-// 其他 owner（如恢复/修复作业）仍持有时调度器不会恢复。
-func (s *Scheduler) Resume() {
-	s.ReleasePause("manual")
-}
-
 // Paused 返回调度器当前是否被任一 owner 暂停。
 func (s *Scheduler) Paused() bool {
 	s.mu.Lock()
@@ -332,7 +321,18 @@ func (s *Scheduler) Cancel(taskID string) bool {
 	case statusQueued:
 		s.removeQueuedLocked(taskID)
 		entry.status = statusIdle
+		// 入队时 next 已被清零；取消排队必须按当前计划重算，否则 checkDue
+		// 会永远跳过零值，任务直到重启/改计划都不会再自动运行。
+		next, nextErr := nextRunAfterCancel(entry.task, entry.lastRun, s.now())
+		if nextErr != nil {
+			entry.next = time.Time{}
+		} else {
+			entry.next = next
+		}
 		s.mu.Unlock()
+		if nextErr != nil {
+			s.logWarn("任务 %s 取消后重算下次运行时间失败: %v", taskID, nextErr)
+		}
 		s.logWarn("任务 %s 已从队列移除（取消）", taskID)
 		return true
 	case statusRunning:
@@ -654,17 +654,49 @@ func (s *Scheduler) run(job *runJob) {
 }
 
 // nextAfterRun 按规则计算运行结束后的下次运行时间。
-// 取消的任务不保留已经到点的时间，避免 Cancel 后立刻自动重跑。
+// 取消的任务不保留已经到点的时间，避免 Cancel 后立刻自动重跑；间隔任务
+// 已超时时从当前时间起算下一个间隔，而不是永久置零。
 func (s *Scheduler) nextAfterRun(task config.Task, startedAt, now time.Time, status string) time.Time {
+	if status == runStatusCancelled {
+		next, err := nextRunAfterCancel(task, startedAt, now)
+		if err != nil {
+			s.logWarn("任务 %s 取消后无法计算下次运行时间: %v", task.ID, err)
+			return time.Time{}
+		}
+		return next
+	}
 	next, err := NextRun(task.Schedule, task.ScheduleDays, now, startedAt)
 	if err != nil {
 		s.logWarn("任务 %s 的计划 %q 无效，无法计算下次运行时间: %v", task.ID, task.Schedule, err)
 		return time.Time{}
 	}
-	if status == runStatusCancelled && !next.After(now) {
-		return time.Time{}
-	}
 	return next
+}
+
+// nextRunAfterCancel 计算取消后的下次运行时间。固定时间任务取当前时间之后
+// 的下一个有效时刻；间隔任务若 lastRun+interval 已过，则从 now 起算一个
+// 完整间隔，避免取消后立即被 checkDue 重新入队，也不会永久停止调度。
+func nextRunAfterCancel(task config.Task, lastRun, now time.Time) (time.Time, error) {
+	spec, err := parseSchedule(task.Schedule)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if spec.kind == scheduleInterval {
+		if !lastRun.IsZero() {
+			if candidate := lastRun.Add(spec.interval); candidate.After(now) {
+				return candidate, nil
+			}
+		}
+		return now.Add(spec.interval), nil
+	}
+	next, err := NextRun(task.Schedule, task.ScheduleDays, now, lastRun)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !next.After(now) {
+		return time.Time{}, errors.New("无法计算取消后的下次固定时间")
+	}
+	return next, nil
 }
 
 // writeState 写入 task_state；失败只记日志。
@@ -784,10 +816,13 @@ func planInitial(task config.Task, state config.TaskState, now time.Time) (time.
 	}
 
 	// 固定时间：先校验 days，即使使用数据库中的 next_run 也不放过非法配置。
-	if _, err := parseDays(task.ScheduleDays); err != nil {
+	allowed, err := parseDays(task.ScheduleDays)
+	if err != nil {
 		return time.Time{}, false, err
 	}
-	if next, ok := parseStoredTimeOK(state.NextRun); ok {
+	// 只信任仍符合当前 schedule/days 的存储值；修改计划后重启时，旧
+	// next_run 不能让任务按旧时刻运行，也不能错误触发补跑。
+	if next, ok := parseStoredTimeOK(state.NextRun); ok && matchesFixedSchedule(spec, allowed, next) {
 		if next.After(now) {
 			return next, false, nil
 		}
@@ -801,6 +836,18 @@ func planInitial(task config.Task, state config.TaskState, now time.Time) (time.
 		return time.Time{}, false, err
 	}
 	return next, false, nil
+}
+
+// matchesFixedSchedule 判断已存储的 next_run 是否正好是当前固定计划允许的
+// 时刻（同一天、同 HH:MM、星期被 schedule_days 允许）。
+func matchesFixedSchedule(spec scheduleSpec, allowed [7]bool, next time.Time) bool {
+	if spec.kind != scheduleFixed {
+		return false
+	}
+	local := next.In(time.Local)
+	candidate := time.Date(local.Year(), local.Month(), local.Day(),
+		spec.hour, spec.minute, 0, 0, time.Local)
+	return local.Equal(candidate) && allowed[local.Weekday()]
 }
 
 // parseStoredTime 解析数据库中的 RFC3339 时间；空值或非法值返回零值。

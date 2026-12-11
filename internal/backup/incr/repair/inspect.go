@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 
 	"autobackup/internal/backup/incr/core"
 	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/volume"
 )
 
 // blockKey 是块在 block 表中的唯一键 (hash, size)。同 hash 不同 size 的
@@ -106,8 +108,7 @@ func (r *runner) inspect(ctx context.Context) error {
 			}
 			iv, ok := r.volumeByID[link.IndexVolumeID]
 			if !ok {
-				r.report.Errors = append(r.report.Errors,
-					fmt.Sprintf("数据卷 %s 关联的索引卷记录 %d 不存在", vol.Name, link.IndexVolumeID))
+				r.addError("数据卷 %s 关联的索引卷记录 %d 不存在", vol.Name, link.IndexVolumeID)
 				continue
 			}
 			st, err := r.inspectSimpleVolume(ctx, iv)
@@ -140,22 +141,54 @@ func (r *runner) inspect(ctx context.Context) error {
 		}
 	}
 	for _, bv := range r.blockVolumes {
-		if bv.bad {
-			r.addBadVolume(BadVolume{
-				Name:    bv.vol.Name,
-				Type:    bv.vol.Type,
-				Problem: bv.problem,
-				Blocks:  len(bv.missing),
-			})
+		if !bv.bad {
+			continue
 		}
+		// manifest 缺失/损坏且没有缺失块时无法通过补块修复；单独列为
+		// 不可修复项，避免每轮都当作可重试的坏卷反复报告。
+		if bv.manifestBad && len(bv.missing) == 0 {
+			r.addUnrepairableManifest(bv)
+			continue
+		}
+		r.addBadVolume(BadVolume{
+			Name:    bv.vol.Name,
+			Type:    bv.vol.Type,
+			Problem: bv.problem,
+			Blocks:  len(bv.missing),
+		})
 	}
 	return nil
+}
+
+// addUnrepairableManifest 记录一个 manifest 不可修复的卷，并追加一条
+// 明确错误；同一卷在一次运行内只记录一次。
+func (r *runner) addUnrepairableManifest(bv *blockVolumeState) {
+	if !bv.manifestReported {
+		bv.manifestReported = true
+		if len(r.report.UnrepairableVolumes) < maxReportItems {
+			r.report.UnrepairableVolumes = append(r.report.UnrepairableVolumes,
+				fmt.Sprintf("%s: manifest 缺失或损坏，无法自动修复", bv.vol.Name))
+		}
+	}
+	r.addError("数据卷 %s 的 manifest 缺失或损坏，无法自动修复，请重新备份或删除该卷",
+		bv.vol.Name)
+}
+
+// reportUnrepairableManifests 在修复结束后补报仍然存在、且旧卷未被替换的
+// manifest 问题；已被新卷替换的卷不再报告。
+func (r *runner) reportUnrepairableManifests() {
+	for _, bv := range r.blockVolumes {
+		if !bv.manifestBad || bv.oldRemoved || bv.manifestReported {
+			continue
+		}
+		r.addUnrepairableManifest(bv)
+	}
 }
 
 // inspectSimpleVolume 检查 dindex/dlist 文件存在、大小与整体哈希。ctx 取消
 // 属于整体中止，不记为坏卷。
 func (r *runner) inspectSimpleVolume(ctx context.Context, vol index.RemoteVolume) (*volumeState, error) {
-	st := &volumeState{vol: vol, referenced: true}
+	st := &volumeState{vol: vol}
 	path, err := volumePath(r.task.TargetPath, vol.Name)
 	if err != nil {
 		st.bad = true
@@ -193,7 +226,6 @@ func (r *runner) inspectSimpleVolume(ctx context.Context, vol index.RemoteVolume
 		st.problem = fmt.Sprintf("计算 SHA256 失败: %v", err)
 		return st, nil
 	}
-	st.hash = hash
 	if vol.Hash != "" && vol.Hash != hash {
 		st.bad = true
 		st.problem = fmt.Sprintf("整体 SHA256 不一致：索引库 %s，实际 %s", vol.Hash, hash)
@@ -206,7 +238,7 @@ func (r *runner) inspectSimpleVolume(ctx context.Context, vol index.RemoteVolume
 
 // inspectBlockFile 只检查 dblock 文件的存在/大小/类型；块内容由 readDBlock 校验。
 func (r *runner) inspectBlockFile(vol index.RemoteVolume) volumeState {
-	st := volumeState{vol: vol, referenced: true}
+	st := volumeState{vol: vol}
 	path, err := volumePath(r.task.TargetPath, vol.Name)
 	if err != nil {
 		st.bad = true
@@ -277,6 +309,8 @@ func (r *runner) readDBlock(ctx context.Context, bv *blockVolumeState) error {
 	}
 	defer func() { _ = zr.Close() }()
 
+	r.checkDBlockManifest(zr, bv)
+
 	valid := make(map[blockKey]bool, len(bv.blocks))
 	for _, file := range zr.File {
 		if err := ctx.Err(); err != nil {
@@ -328,6 +362,98 @@ func (r *runner) readDBlock(ctx context.Context, bv *blockVolumeState) error {
 		}
 	}
 	return nil
+}
+
+// maxManifestSize 限制 dblock 内 manifest.json 的读取大小，防止损坏卷
+// 声明超大条目导致内存耗尽。
+const maxManifestSize = 1 << 20
+
+// checkDBlockManifest 校验 dblock 的 manifest 是否存在且关键字段正确。
+// manifest 缺失或损坏无法通过补块修复，只记录问题；块内容仍继续校验。
+func (r *runner) checkDBlockManifest(zr *zip.ReadCloser, bv *blockVolumeState) {
+	var (
+		manifest *volume.Manifest
+		found    bool
+		detail   string
+	)
+	for _, file := range zr.File {
+		if file.Name != "manifest.json" {
+			continue
+		}
+		if found {
+			detail = "包含重复的 manifest.json"
+			continue
+		}
+		found = true
+		data, err := readZipEntry(file, maxManifestSize)
+		if err != nil {
+			detail = fmt.Sprintf("读取 manifest.json 失败: %v", err)
+			continue
+		}
+		var parsed volume.Manifest
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			detail = fmt.Sprintf("解析 manifest.json 失败: %v", err)
+			continue
+		}
+		manifest = &parsed
+	}
+
+	switch {
+	case !found:
+		r.markManifestProblem(bv, "缺少 manifest.json")
+	case detail != "":
+		r.markManifestProblem(bv, detail)
+	case manifest != nil:
+		r.validateDBlockManifest(bv, *manifest)
+	}
+}
+
+// validateDBlockManifest 校验 manifest 的关键字段。format/type/task_id/
+// blocksize/hash_algorithm 属于硬错误；compression/source_os 只告警。
+func (r *runner) validateDBlockManifest(bv *blockVolumeState, m volume.Manifest) {
+	var problems []string
+	if m.Format != core.Format {
+		problems = append(problems, fmt.Sprintf("format=%q", m.Format))
+	}
+	if m.VolumeType != volume.VolumeTypeBlocks {
+		problems = append(problems, fmt.Sprintf("volume_type=%q", m.VolumeType))
+	}
+	if r.task.ID != "" && m.TaskID != r.task.ID {
+		problems = append(problems, fmt.Sprintf("task_id=%q", m.TaskID))
+	}
+	if m.Blocksize <= 0 {
+		problems = append(problems, fmt.Sprintf("blocksize=%d", m.Blocksize))
+	} else if r.task.Blocksize > 0 && m.Blocksize != r.task.Blocksize {
+		problems = append(problems,
+			fmt.Sprintf("blocksize=%d（期望 %d）", m.Blocksize, r.task.Blocksize))
+	}
+	if m.HashAlgorithm != core.HashAlgorithm {
+		problems = append(problems, fmt.Sprintf("hash_algorithm=%q", m.HashAlgorithm))
+	}
+	if len(problems) > 0 {
+		r.markManifestProblem(bv, strings.Join(problems, "，"))
+		return
+	}
+	if m.Compression != core.Compression {
+		r.warn("数据卷 %s 的 manifest compression=%q，期望 %q",
+			bv.vol.Name, m.Compression, core.Compression)
+	}
+	if m.SourceOS != "windows" && m.SourceOS != "linux" {
+		r.warn("数据卷 %s 的 manifest source_os=%q 无效", bv.vol.Name, m.SourceOS)
+	}
+}
+
+// markManifestProblem 把 manifest 问题合并到卷的 problem，并标记为 bad。
+// 每个卷只合并一次，避免同一问题重复堆积。
+func (r *runner) markManifestProblem(bv *blockVolumeState, detail string) {
+	bv.manifestBad = true
+	bv.bad = true
+	msg := "manifest 校验失败: " + detail
+	if bv.problem == "" {
+		bv.problem = msg
+	} else if !strings.Contains(bv.problem, "manifest") {
+		bv.problem += "；" + msg
+	}
 }
 
 // matchDBlockEntry 读取一个 dblock 条目，返回内容与索引记录完全匹配的块键。

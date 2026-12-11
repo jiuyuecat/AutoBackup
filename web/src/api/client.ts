@@ -1,5 +1,4 @@
 import type {
-  BatchResult,
   CleanupReport,
   ConfigImportAction,
   ConfigImportItem,
@@ -25,7 +24,6 @@ import type {
   RestoreJobStatus,
   RestoreRequest,
   RestoreVersion,
-  RunRecord,
   SettingsMap,
   SettingsUpdateResult,
   StateSnapshot,
@@ -224,29 +222,6 @@ export async function runTask(id: string): Promise<void> {
 
 export async function cancelTask(id: string): Promise<void> {
   await request<{ ok: true }>(`/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST' })
-}
-
-export async function runTasks(ids: string[]): Promise<BatchResult[]> {
-  const data = await request<{ ok: true; results?: BatchResult[] }>('/tasks/run', {
-    method: 'POST',
-    body: { ids },
-  })
-  return asArray<BatchResult>(data.results)
-}
-
-export async function cancelTasks(ids: string[]): Promise<BatchResult[]> {
-  const data = await request<{ ok: true; results?: BatchResult[] }>('/tasks/cancel', {
-    method: 'POST',
-    body: { ids },
-  })
-  return asArray<BatchResult>(data.results)
-}
-
-export async function listRuns(id: string, limit = 50): Promise<RunRecord[]> {
-  const data = await request<{ ok: true; runs?: RunRecord[] }>(
-    `/tasks/${encodeURIComponent(id)}/runs?limit=${encodeURIComponent(String(limit))}`,
-  )
-  return asArray<RunRecord>(data.runs)
 }
 
 function normalizeLogEntry(raw: unknown): LogEntry | null {
@@ -503,7 +478,7 @@ function normalizeCleanupReport(raw: unknown): CleanupReport {
 }
 
 /** RepairJob 的字段缺失时按空值/0 处理，避免轮询期间页面崩溃。 */
-export function normalizeRepairJob(raw: unknown): RepairJob {
+function normalizeRepairJob(raw: unknown): RepairJob {
   const record = asRecord(raw)
   const status = normalizeJobStatus(record.status) as RepairJobStatus
   const mode = normalizeRepairMode(record.mode)
@@ -606,7 +581,12 @@ export async function listFiles(
   if (params.path !== undefined && params.path !== '') query.set('path', params.path)
   query.set('offset', String(params.offset ?? 0))
   query.set('limit', String(params.limit ?? 200))
-  const data = await request<{ ok: true; files?: unknown; total?: unknown }>(
+  const data = await request<{
+    ok: true
+    files?: unknown
+    total?: unknown
+    records_total?: unknown
+  }>(
     `/tasks/${encodeURIComponent(taskId)}/files?${query.toString()}`,
     { signal },
   )
@@ -616,7 +596,17 @@ export async function listFiles(
         .filter((item): item is RestoreFileEntry => item !== null)
     : []
   const total = Number(data.total)
-  return { files, total: Number.isFinite(total) && total >= 0 ? total : files.length }
+  const recordsTotal = Number(data.records_total)
+  return {
+    files,
+    total: Number.isFinite(total) && total >= 0 ? total : files.length,
+    records_total:
+      Number.isFinite(recordsTotal) && recordsTotal >= 0
+        ? recordsTotal
+        : Number.isFinite(total) && total >= 0
+          ? total
+          : files.length,
+  }
 }
 
 /** 删除一个增量版本；最新版本由服务端拒绝（HTTP 409）。 */
@@ -700,28 +690,40 @@ export async function cancelRepair(jobId: string): Promise<RepairJob> {
 // ---- 未记录卷分析与索引重建/清理 ----
 
 function normalizeOrphanType(value: unknown): OrphanType {
-  return value === 'dlist' || value === 'dindex' ? value : 'dblock'
+  return value === 'dlist' || value === 'dblock' || value === 'dindex' ? value : 'other'
 }
 
 function normalizeOrphanItem(raw: unknown): OrphanItem | null {
   const record = asRecord(raw)
   const name = textField(record, 'name')
   if (name === '') return null
+  const rel = textField(record, 'rel')
   return {
     name,
+    // 旧服务端没有 rel；回退为文件名，保证列表与清理入参可用。
+    rel: rel === '' ? name : rel,
     type: normalizeOrphanType(record.type),
     size: numberField(record, 'size'),
   }
 }
 
-/** 未记录卷报告；字段缺失时回退到由 items 推算的统计值。 */
-export function normalizeOrphanReport(raw: unknown): OrphanReport {
+/** 未记录卷报告；字段缺失时回退到由 items/others 推算的统计值。 */
+function normalizeOrphanReport(raw: unknown): OrphanReport {
   const record = asRecord(raw)
   const items = Array.isArray(record.items)
     ? record.items
         .map((item) => normalizeOrphanItem(item))
         .filter((item): item is OrphanItem => item !== null)
     : []
+  // 兼容旧服务端把“其他文件”命名为 other 的响应；优先使用 others。
+  const rawOthers = Array.isArray(record.others)
+    ? record.others
+    : Array.isArray(record.other)
+      ? record.other
+      : []
+  const others = rawOthers
+    .map((item) => normalizeOrphanItem(item))
+    .filter((item): item is OrphanItem => item !== null)
 
   const byType: Record<string, number> = {}
   const rawByType = asRecord(record.by_type)
@@ -734,14 +736,20 @@ export function normalizeOrphanReport(raw: unknown): OrphanReport {
   }
 
   const totalSize = Number(record.total_size)
+  const othersSize = Number(record.others_size)
   const recoverable = Number(record.recoverable)
   return {
     items,
+    others,
     by_type: byType,
     total_size:
       Number.isFinite(totalSize) && totalSize >= 0
         ? totalSize
         : items.reduce((sum, item) => sum + item.size, 0),
+    others_size:
+      Number.isFinite(othersSize) && othersSize >= 0
+        ? othersSize
+        : others.reduce((sum, item) => sum + item.size, 0),
     recoverable:
       Number.isFinite(recoverable) && recoverable >= 0
         ? recoverable
@@ -779,21 +787,24 @@ export async function startRebuild(taskId: string): Promise<RepairJob> {
 export type CleanupMode = 'quarantine' | 'delete'
 
 /**
- * 隔离或删除未记录卷；names 为本次清理的卷文件名。
- * allowDlist 仅在列表包含未记录 dlist 时必须显式传 true，服务端据此放行；
+ * 隔离或删除目标目录中的文件。
+ * names 为“未记录的卷”的文件名；others 为“其他文件”的 rel（相对目标目录路径）。
+ * 两组都显式发送（即使为空数组），避免服务端把缺省理解成“处理全部 items”。
+ * allowDlist 仅在清理未记录 dlist 时必须显式传 true，服务端据此放行；
  * 不传由服务端返回 409 拒绝。
  */
 export async function startCleanup(
   taskId: string,
   mode: CleanupMode,
   names: string[],
+  others: string[],
   allowDlist = false,
 ): Promise<RepairJob> {
   const data = await request<{ ok: true; job?: unknown }>(
     `/tasks/${encodeURIComponent(taskId)}/orphans/cleanup`,
     {
       method: 'POST',
-      body: allowDlist ? { mode, names, allow_dlist: true } : { mode, names },
+      body: { mode, names, others, ...(allowDlist ? { allow_dlist: true } : {}) },
     },
   )
   if (data.job === undefined || data.job === null) {
@@ -833,7 +844,7 @@ function normalizeSystemHistory(raw: unknown): SystemHistoryPoint[] {
 }
 
 /** GET /api/system 的运行状态；缺失字段按空值/零处理，避免页面崩溃。 */
-export function normalizeSystemStatus(raw: unknown): SystemStatus {
+function normalizeSystemStatus(raw: unknown): SystemStatus {
   const record = asRecord(raw)
   return {
     ok: record.ok !== false,

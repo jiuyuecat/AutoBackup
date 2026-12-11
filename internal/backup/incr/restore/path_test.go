@@ -18,21 +18,21 @@ func TestNormalizeRelPath(t *testing.T) {
 	invalid := []string{
 		"",
 		"/abs.txt",
-		`C:\evil.txt`,
-		"C:evil.txt",
-		`\\server\share`,
 		"../evil.txt",
 		"a/../b",
 		"a/./b",
 		"a//b",
 		"a/",
-		"a\\b",
 		"a\x00b",
 	}
 	if runtime.GOOS == "windows" {
-		invalid = append(invalid, "CON", "con.txt", "a<b.txt", "a?b.txt", "trail.", "trail ")
+		// Windows 把反斜杠当分隔符并拒绝盘符，见 path_windows_test.go。
+		invalid = append(invalid, `C:\evil.txt`, "C:evil.txt", `\\server\share`,
+			"CON", "con.txt", "a<b.txt", "a?b.txt", "trail.", "trail ")
 	} else {
-		valid = append(valid, "CON", "a<b.txt", "trail.", "trail ")
+		// Linux 反斜杠和冒号都是合法文件名字符，见 path_linux_test.go。
+		valid = append(valid, "CON", "a<b.txt", "trail.", "trail ",
+			`a\b`, `\\server\share`, "C:evil.txt", `C:\evil.txt`)
 	}
 
 	for _, path := range valid {

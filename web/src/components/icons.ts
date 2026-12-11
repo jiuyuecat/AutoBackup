@@ -29,7 +29,6 @@ export type IconName =
   | 'calendar'
   | 'archive'
   | 'download'
-  | 'upload'
   | 'arrow-left'
   | 'sun'
   | 'moon'
@@ -77,7 +76,6 @@ export const ICON_PATHS: Record<IconName, string[]> = {
   calendar: ['M5 5h14a1 1 0 0 1 1 1v14H4V6a1 1 0 0 1 1-1z', 'M8 3v4', 'M16 3v4', 'M4 10h16'],
   archive: ['M4 7h16v13H4z', 'M3 4h18v3H3z', 'M9 11h6'],
   download: ['M12 4v10', 'M8 10l4 4 4-4', 'M4 19h16'],
-  upload: ['M12 20V10', 'M8 14l4-4 4 4', 'M4 5h16'],
   'arrow-left': ['M19 12H5', 'M11 6l-6 6 6 6'],
   sun: [
     'M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z',

@@ -25,6 +25,34 @@ func writeTestFile(t *testing.T, path string) {
 	}
 }
 
+func TestIsTaskIndexFile(t *testing.T) {
+	cases := []struct {
+		name string
+		file string
+		want bool
+	}{
+		{name: "索引库", file: "alpha.db", want: true},
+		{name: "WAL", file: "alpha.db-wal", want: true},
+		{name: "SHM", file: "alpha.db-shm", want: true},
+		{name: "journal", file: "alpha.db-journal", want: true},
+		{name: "备份", file: "alpha.db.bak-20260101_010203", want: true},
+		{name: "重建临时库", file: ".alpha.rebuild-0123456789abcdef.db", want: true},
+		{name: "重建回退作业名", file: ".alpha.rebuild-job-1765000000000000000.db", want: true},
+		{name: "相邻任务索引", file: "alpha.db2.db", want: false},
+		{name: "相邻任务 WAL", file: "alpha.db2.db-wal", want: false},
+		{name: "其他任务索引", file: "beta.db", want: false},
+		{name: "带点后缀", file: "alpha.dbx", want: false},
+		{name: "其他任务重建库", file: ".alpha.rebuild-.rebuild-x.db", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTaskIndexFile(tc.file, "alpha"); got != tc.want {
+				t.Fatalf("isTaskIndexFile(%q, alpha) = %v，期望 %v", tc.file, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestValidateTaskDataRemoval(t *testing.T) {
 	dataDir := t.TempDir()
 	root := t.TempDir()
@@ -149,6 +177,11 @@ func TestDeleteTaskWithData(t *testing.T) {
 	writeTestFile(t, filepath.Join(target, ".tmp", "alpha_volume.tmp"))
 	writeTestFile(t, filepath.Join(env.server.dataDir, "index", "alpha.db"))
 	writeTestFile(t, filepath.Join(env.server.dataDir, "index", "alpha.db-wal"))
+	writeTestFile(t, filepath.Join(env.server.dataDir, "index", "alpha.db.bak-20260101_010203"))
+	writeTestFile(t, filepath.Join(env.server.dataDir, "index", ".alpha.rebuild-0123456789abcdef.db"))
+	// 任务 alpha.db2 的索引不能被任务 alpha 的删除操作误删。
+	otherIndex := filepath.Join(env.server.dataDir, "index", "alpha.db2.db")
+	writeTestFile(t, otherIndex)
 
 	rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks",
 		sampleTask("alpha", source, target))
@@ -172,6 +205,9 @@ func TestDeleteTaskWithData(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(env.server.dataDir, "index", "alpha.db")); !os.IsNotExist(err) {
 		t.Error("索引库未删除")
+	}
+	if _, err := os.Stat(otherIndex); err != nil {
+		t.Errorf("相邻任务 alpha.db2 的索引不应被删除: %v", err)
 	}
 }
 

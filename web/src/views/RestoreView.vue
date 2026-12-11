@@ -36,10 +36,10 @@ import {
 } from '../utils/restore'
 
 const steps = [
-  { key: 'task', label: '任务', desc: '选择备份任务' },
-  { key: 'version', label: '版本与内容', desc: '版本与恢复范围' },
-  { key: 'target', label: '目标', desc: '目录与冲突' },
-  { key: 'run', label: '执行', desc: '确认与进度' },
+  { key: 'task', label: '任务' },
+  { key: 'version', label: '版本与内容' },
+  { key: 'target', label: '目标' },
+  { key: 'run', label: '执行' },
 ]
 
 const route = useRoute()
@@ -51,6 +51,7 @@ function queryTaskId(): string {
 
 const tasks = ref<TaskDTO[]>([])
 const tasksLoading = ref(false)
+const tasksError = ref('')
 const taskId = ref(queryTaskId())
 const customSource = ref<CustomSourceInfo | null>(null)
 
@@ -80,8 +81,10 @@ const canceling = ref(false)
 
 let pollTimer: number | undefined
 let versionRequest = 0
-/** 每次换作业、取消或重置都递增；响应回来时与当前值不一致即丢弃。 */
+/** 每次换作业、取消、重置或卸载都递增；响应回来时与当前值不一致即丢弃。 */
 let jobGeneration = 0
+/** 组件卸载后禁止再启动轮询或写回用户可见状态。 */
+let disposed = false
 
 const isCustomSource = computed(() => taskId.value.startsWith('custom:'))
 const taskReady = computed(() => {
@@ -141,13 +144,26 @@ const navigationLocked = computed(
   () => jobId.value !== '' || submitting.value || deleting.value,
 )
 const pendingJob = computed(() => jobId.value !== '' && job.value === null)
+
+/** 备份阶段；state.active 同时包含恢复/导出进度，不能整体当成“备份忙”。 */
+const BACKUP_PHASES = new Set([
+  'scanning',
+  'compressing',
+  'processing',
+  'chunking',
+  'dedup',
+  'uploading',
+  'packing',
+  'finalizing',
+])
+
 const backupBusy = computed(
   () =>
-    store.snapshot.active.length > 0 ||
-    store.snapshot.tasks.some((task) => isActiveStatus(task.status)),
+    store.snapshot.tasks.some((task) => isActiveStatus(task.status)) ||
+    store.snapshot.active.some((item) => BACKUP_PHASES.has(item.phase)),
 )
 const startButtonLabel = computed(() => {
-  if (submitting.value) return '提交中…'
+  if (submitting.value) return browserDownload.value ? '下载中…' : '提交中…'
   if (browserDownload.value) return '下载 zip'
   if (exportZip.value) return '导出 zip'
   return '开始恢复'
@@ -168,6 +184,7 @@ function scrollTop(): void {
 async function loadTasks(): Promise<void> {
   if (tasksLoading.value) return
   tasksLoading.value = true
+  tasksError.value = ''
   try {
     tasks.value = await listTasks()
     if (taskId.value !== '' && !tasks.value.some((task) => task.id === taskId.value)) {
@@ -177,8 +194,8 @@ async function loadTasks(): Promise<void> {
     if (taskId.value !== '' && versions.value.length === 0 && !versionsLoading.value) {
       void loadVersions()
     }
-  } catch {
-    // 顶部连接状态已提示断线，页面不再重复展示错误条。
+  } catch (err) {
+    tasksError.value = messageOf(err)
   } finally {
     tasksLoading.value = false
   }
@@ -260,7 +277,7 @@ function validateStep(index: number): string {
     const dir = targetDir.value.trim()
     if (dir === '') return '请输入恢复目标目录。'
     if (!isAbsoluteRestorePath(dir)) {
-      return '恢复目标必须是绝对路径：Windows 盘符（如 D:\\restore）或 / 开头。'
+      return '恢复目标必须是绝对路径：Windows 盘符（D:\\restore）、UNC（\\\\server\\share）或 / 开头。'
     }
     return ''
   }
@@ -379,6 +396,61 @@ function buildPayload(): RestoreRequest | null {
   return payload
 }
 
+/** 从 Content-Disposition 中提取服务端文件名；优先 RFC 5987 的 filename*。 */
+function filenameFromDisposition(value: string | null): string {
+  if (value === null || value === '') return ''
+  const encoded = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(value)
+  if (encoded !== null) {
+    try {
+      return decodeURIComponent(encoded[1].trim().replace(/^"|"$/g, ''))
+    } catch {
+      // 非法编码时退回普通 filename。
+    }
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(value)
+  return plain === null ? '' : plain[1].trim()
+}
+
+/**
+ * 下载版本 zip。先 fetch 检查状态，失败时保留在恢复向导内展示错误；
+ * 成功再通过 Blob 触发保存，避免错误 JSON 把当前页面导航走。
+ */
+async function downloadVersionZip(url: string): Promise<void> {
+  let response: Response
+  try {
+    response = await fetch(url, {
+      headers: { Accept: 'application/zip' },
+      cache: 'no-store',
+    })
+  } catch {
+    throw new ApiError('无法连接到服务，请确认 AutoBackup 正在运行。', 0)
+  }
+  if (!response.ok) {
+    let message = `下载失败（HTTP ${response.status}）`
+    try {
+      const text = await response.text()
+      const parsed = JSON.parse(text) as { error?: unknown }
+      if (typeof parsed.error === 'string' && parsed.error !== '') message = parsed.error
+    } catch {
+      // 保留默认错误文本。
+    }
+    throw new ApiError(message, response.status)
+  }
+  const blob = await response.blob()
+  const filename =
+    filenameFromDisposition(response.headers.get('Content-Disposition')) ||
+    'autobackup-export.zip'
+  const objectURL = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = objectURL
+  link.download = filename
+  link.rel = 'noopener'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(objectURL), 1000)
+}
+
 function startPolling(delay: number): void {
   stopPolling()
   const id = jobId.value
@@ -427,21 +499,27 @@ async function pollJob(generation: number): Promise<void> {
 
 async function startJob(): Promise<void> {
   if (submitting.value || jobId.value !== '') return
-  if (backupBusy.value) {
-    stepError.value = '有备份正在运行或排队，暂不能开始恢复。'
-    return
-  }
   if (!validateAll()) return
+  // 浏览器下载是只读 GET，不参与备份忙检查，也不创建恢复作业。
   if (browserDownload.value) {
     if (exportHref.value === '') {
       stepError.value = '当前版本无法生成下载地址。'
       return
     }
-    const link = document.createElement('a')
-    link.href = exportHref.value
-    link.rel = 'noopener'
-    link.click()
-    setBanner('success', '已开始下载版本 zip')
+    submitting.value = true
+    stepError.value = ''
+    try {
+      await downloadVersionZip(exportHref.value)
+      if (!disposed) setBanner('success', '版本 zip 已开始下载')
+    } catch (err) {
+      if (!disposed) stepError.value = `下载失败：${messageOf(err)}`
+    } finally {
+      if (!disposed) submitting.value = false
+    }
+    return
+  }
+  if (backupBusy.value) {
+    stepError.value = '有备份正在运行或排队，暂不能开始恢复。'
     return
   }
   const payload = buildPayload()
@@ -453,8 +531,10 @@ async function startJob(): Promise<void> {
   submitting.value = true
   stepError.value = ''
   jobError.value = ''
+  const generation = jobGeneration
   try {
     const id = await startRestore(taskId.value, payload)
+    if (disposed || generation !== jobGeneration) return
     jobGeneration += 1
     jobId.value = id
     job.value = null
@@ -462,9 +542,9 @@ async function startJob(): Promise<void> {
     scrollTop()
     startPolling(0)
   } catch (err) {
-    stepError.value = `启动恢复失败：${messageOf(err)}`
+    if (!disposed) stepError.value = `启动恢复失败：${messageOf(err)}`
   } finally {
-    submitting.value = false
+    if (!disposed) submitting.value = false
   }
 }
 
@@ -533,6 +613,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   jobGeneration += 1
   stopPolling()
 })
@@ -549,6 +630,17 @@ onBeforeUnmount(() => {
     />
 
     <div class="wizard-card">
+      <div v-if="tasksError" class="inline-banner" role="alert">
+        任务列表加载失败：{{ tasksError }}
+        <button
+          type="button"
+          class="link-btn"
+          :disabled="tasksLoading"
+          @click="loadTasks"
+        >
+          {{ tasksLoading ? '重试中…' : '重试' }}
+        </button>
+      </div>
       <div v-if="stepError && step !== 2" class="inline-banner" role="alert">
         {{ stepError }}
       </div>
@@ -629,8 +721,8 @@ onBeforeUnmount(() => {
             v-if="jobId === ''"
             type="button"
             class="btn btn-primary"
-            :disabled="submitting || backupBusy"
-            :title="backupBusy ? '有备份正在运行或排队，暂不能开始恢复' : ''"
+            :disabled="submitting || (backupBusy && !browserDownload)"
+            :title="backupBusy && !browserDownload ? '有备份正在运行或排队，暂不能开始恢复' : ''"
             @click="startJob"
           >
             {{ startButtonLabel }}

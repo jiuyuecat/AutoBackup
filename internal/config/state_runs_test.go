@@ -3,7 +3,6 @@ package config
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 	"testing"
 )
@@ -81,7 +80,41 @@ func TestTaskStateInitialUpsertAndNotFound(t *testing.T) {
 	}
 }
 
-func TestRunHistoryInsertUpdateAndList(t *testing.T) {
+func TestListTaskStates(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	taskA := newTestTask(t, "state-list-a")
+	taskB := newTestTask(t, "state-list-b")
+	for _, task := range []*Task{&taskA, &taskB} {
+		if err := s.CreateTask(ctx, task); err != nil {
+			t.Fatalf("CreateTask(%s) 失败: %v", task.ID, err)
+		}
+	}
+	if err := s.SetTaskState(ctx, TaskState{
+		TaskID:        taskA.ID,
+		NextRun:       "2026-12-02T02:00:00Z",
+		LastStatus:    "done",
+		LastElapsedMS: 1234,
+	}); err != nil {
+		t.Fatalf("SetTaskState 失败: %v", err)
+	}
+
+	states, err := s.ListTaskStates(ctx)
+	if err != nil {
+		t.Fatalf("ListTaskStates 失败: %v", err)
+	}
+	stateA, ok := states[taskA.ID]
+	if !ok || stateA.LastStatus != "done" || stateA.LastElapsedMS != 1234 {
+		t.Fatalf("task-a 状态 = %+v, ok=%v", stateA, ok)
+	}
+	stateB, ok := states[taskB.ID]
+	if !ok || stateB.LastStatus != "" {
+		t.Fatalf("task-b 初始状态 = %+v, ok=%v", stateB, ok)
+	}
+}
+
+func TestRunHistoryInsertAndUpdate(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
 
@@ -146,39 +179,6 @@ func TestRunHistoryInsertUpdateAndList(t *testing.T) {
 		t.Fatalf("UpdateRun 失败: %v", err)
 	}
 
-	runsA, err := s.ListRuns(ctx, taskA.ID, 0)
-	if err != nil {
-		t.Fatalf("ListRuns(task-a) 失败: %v", err)
-	}
-	if len(runsA) != 2 {
-		t.Fatalf("task-a 运行历史数 = %d, 期望 2", len(runsA))
-	}
-	if runsA[0].ID != "run-2" || runsA[1].ID != "run-1" {
-		t.Fatalf("task-a 运行历史顺序 = [%s %s], 期望 [run-2 run-1]", runsA[0].ID, runsA[1].ID)
-	}
-	if !reflect.DeepEqual(runsA[1], r1) {
-		t.Fatalf("更新后的 run-1 = %#v, 期望 %#v", runsA[1], r1)
-	}
-	if runsA[0].FinishedAt != r2.FinishedAt || runsA[0].Output != r2.Output {
-		t.Fatalf("run-2 读取结果不正确: %#v", runsA[0])
-	}
-
-	limited, err := s.ListRuns(ctx, taskA.ID, 1)
-	if err != nil {
-		t.Fatalf("ListRuns(task-a, 1) 失败: %v", err)
-	}
-	if len(limited) != 1 || limited[0].ID != "run-2" {
-		t.Fatalf("limit=1 结果 = %#v, 期望仅 run-2", limited)
-	}
-
-	all, err := s.ListRuns(ctx, "", 2)
-	if err != nil {
-		t.Fatalf("ListRuns(all, 2) 失败: %v", err)
-	}
-	if len(all) != 2 || all[0].ID != "run-3" || all[1].ID != "run-2" {
-		t.Fatalf("全部运行历史前两条 = %#v, 期望 [run-3 run-2]", all)
-	}
-
 	missing := RunHistory{
 		ID:        "run-missing",
 		TaskID:    taskA.ID,
@@ -188,25 +188,5 @@ func TestRunHistoryInsertUpdateAndList(t *testing.T) {
 	}
 	if err := s.UpdateRun(ctx, &missing); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("UpdateRun 不存在时错误 = %v, 期望 ErrNotFound", err)
-	}
-
-	for i := 0; i < 105; i++ {
-		r := RunHistory{
-			ID:        fmt.Sprintf("many-%03d", i),
-			TaskID:    "task-many",
-			Kind:      "backup",
-			StartedAt: "2026-12-31T00:00:00Z",
-			Status:    "done",
-		}
-		if err := s.InsertRun(ctx, &r); err != nil {
-			t.Fatalf("批量 InsertRun(%s) 失败: %v", r.ID, err)
-		}
-	}
-	defaultLimit, err := s.ListRuns(ctx, "", 0)
-	if err != nil {
-		t.Fatalf("默认 limit ListRuns 失败: %v", err)
-	}
-	if len(defaultLimit) != 100 {
-		t.Fatalf("默认 limit 返回 %d 条, 期望 100", len(defaultLimit))
 	}
 }

@@ -305,12 +305,11 @@ func TestRestorePathSafety(t *testing.T) {
 	invalid := []string{
 		"../evil.txt",
 		"/abs.txt",
-		`C:\evil.txt`,
 		"a/../../evil.txt",
 	}
 	if runtime.GOOS == "windows" {
 		// Linux 允许这些文件名；Windows 必须跳过。
-		invalid = append(invalid, "CON", "NUL", "a<b.txt", "trail.", "trail ")
+		invalid = append(invalid, `C:\evil.txt`, "C:evil.txt", "CON", "NUL", "a<b.txt", "trail.", "trail ")
 	}
 
 	items := []restoreZipItem{{name: "ok.txt", data: []byte("ok"), mode: 0o644}}
@@ -607,7 +606,7 @@ func TestRestoreProgressKeepsOtherTasks(t *testing.T) {
 	})
 
 	bus := state.New(10)
-	bus.SetActive([]state.Active{{TaskID: "backup", Phase: "compressing", FilesDone: 3}})
+	bus.UpdateActive(state.Active{TaskID: "backup", Phase: "compressing", FilesDone: 3})
 
 	target := filepath.Join(t.TempDir(), "target")
 	report, err := Restore(context.Background(), RestoreOptions{

@@ -73,6 +73,22 @@ func decodeRepairJob(t *testing.T, rec *httptest.ResponseRecorder) repairjob.Job
 	return body.Job
 }
 
+// TestRepairSubmitInternalError 验证管理器内部配置错误返回 500 且不泄露细节。
+func TestRepairSubmitInternalError(t *testing.T) {
+	store := newRepairWebStore(t)
+	createRepairWebTask(t, store, "inc", config.TaskTypeIncremental)
+	mgr := repairjob.New(repairjob.Options{Store: store})
+	s := New(Options{Bus: state.New(10), Store: store, Repair: mgr})
+
+	rec := repairRequest(s, http.MethodPost, "/api/tasks/inc/repair", "")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("状态码 = %d，期望 500，响应 %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "缺少数据目录") {
+		t.Fatalf("响应泄露了内部错误细节: %s", rec.Body.String())
+	}
+}
+
 // TestRepairAPIManagerUnavailable 验证管理器未配置时相关接口返回 503。
 func TestRepairAPIManagerUnavailable(t *testing.T) {
 	s := newTestServer(t, nil)

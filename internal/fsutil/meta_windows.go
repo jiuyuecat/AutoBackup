@@ -35,7 +35,7 @@ func IsSpecial(string) (bool, error) {
 // meta.Attrs 非 0（Windows 来源）时恢复只读/隐藏/系统/归档位，并保留目录、
 // 重解析点等运行时属性；meta.Attrs 为 0（跨系统来源）时按 mode 的写权限
 // 推断只读位。uid/gid 在 Windows 上忽略。
-func applyMeta(path string, meta Meta) []error {
+func applyMeta(path string, meta Meta, _ string) []error {
 	var warns []error
 
 	ptr, err := windows.UTF16PtrFromString(LongPath(path))

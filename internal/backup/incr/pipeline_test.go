@@ -238,7 +238,12 @@ func pipelineReadBlockFromIndex(t *testing.T, db *index.DB, target string, block
 	if err != nil {
 		t.Fatalf("读取块 %s 的卷失败: %v", block.Hash, err)
 	}
-	data, err := volume.ReadBlock(volume.Path(target, vol.Name), block.Hash)
+	reader, err := volume.NewBlockReader(target)
+	if err != nil {
+		t.Fatalf("创建块读取器失败: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+	data, err := reader.ReadBlock(vol.Name, block.Hash)
 	if err != nil {
 		t.Fatalf("读取块 %s 失败: %v", block.Hash, err)
 	}
@@ -365,10 +370,10 @@ func pipelineQueryInt(t *testing.T, dbPath, query string, args ...any) int {
 	return value
 }
 
-// pipelineTmpResidue 返回 .tmp 下本任务前缀的普通文件。
+// pipelineTmpResidue 返回 tmp 下本任务前缀的普通文件。
 func pipelineTmpResidue(t *testing.T, target, taskID string) []string {
 	t.Helper()
-	tmpDir := filepath.Join(target, ".tmp")
+	tmpDir := volume.TempDir(target)
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -426,10 +431,6 @@ func TestPipelineFirstRun(t *testing.T) {
 	if result.Bytes != wantBytes {
 		t.Fatalf("Bytes = %d, want %d", result.Bytes, wantBytes)
 	}
-	if result.UploadedBlocks == 0 {
-		t.Fatal("首次运行应上传块")
-	}
-
 	if got := len(pipelineVolumeFiles(t, h.target, ".dblock.zip")); got != 1 {
 		t.Fatalf("dblock 数量 = %d, want 1", got)
 	}
@@ -447,8 +448,8 @@ func TestPipelineFirstRun(t *testing.T) {
 			t.Fatalf("根目录不应有 %s 卷，实际 %v", suffix, got)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(h.target, ".tmp")); err == nil {
-		t.Fatal("成功运行后空的 .tmp 目录应被删除")
+	if _, err := os.Stat(volume.TempDir(h.target)); err == nil {
+		t.Fatal("成功运行后空的 tmp 目录应被删除")
 	}
 
 	db := h.openIndex(task.ID)
@@ -544,8 +545,8 @@ func TestPipelineSecondRunNoChanges(t *testing.T) {
 	if result.Timestamp != "" {
 		t.Fatalf("无变化时 Timestamp 应为空，实际 %q", result.Timestamp)
 	}
-	if result.UploadedBlocks != 0 || result.UploadedBytes != 0 {
-		t.Fatalf("无变化时不应上传块，实际 %d 块 / %d 字节", result.UploadedBlocks, result.UploadedBytes)
+	if pipelineContainsSubstring(result.Warnings, "重新上传") {
+		t.Fatalf("卷完整且无变化时不应触发重新基线: %v", result.Warnings)
 	}
 	if got := pipelineVolumeFiles(t, h.target, ".dblock.zip"); len(got) != len(beforeBlocks) {
 		t.Fatalf("dblock 数量变化: %d -> %d", len(beforeBlocks), len(got))
@@ -576,6 +577,7 @@ func TestPipelineChangedBlockOnly(t *testing.T) {
 	h.mustRun(task)
 
 	db := h.openIndex(task.ID)
+	beforeBlockRows := pipelineQueryInt(t, h.dbPath(task.ID), "SELECT COUNT(*) FROM block")
 	_, firstDList := pipelineFileSetAt(t, db, h.target, 0)
 
 	modified := make([]byte, len(original))
@@ -594,14 +596,9 @@ func TestPipelineChangedBlockOnly(t *testing.T) {
 	if !result.NewVersion {
 		t.Fatal("文件变化后应创建新版本")
 	}
-	if result.Changed == 0 {
-		t.Fatal("应记录 changed")
-	}
-	if result.UploadedBlocks == 0 || result.UploadedBlocks > 2 {
-		t.Fatalf("UploadedBlocks = %d, want 1..2（1 个数据块 + 1 个 blocklist）", result.UploadedBlocks)
-	}
-	if result.ReusedBlocks == 0 {
-		t.Fatal("应复用未变化的块")
+	afterBlockRows := pipelineQueryInt(t, h.dbPath(task.ID), "SELECT COUNT(*) FROM block")
+	if added := afterBlockRows - beforeBlockRows; added < 1 || added > 2 {
+		t.Fatalf("变化文件新增块行数 = %d，期望 1..2（1 个数据块 + 1 个 blocklist）", added)
 	}
 
 	filesets, err := db.ListFileSets(context.Background())
@@ -648,10 +645,6 @@ func TestPipelineAddAndDeleteFile(t *testing.T) {
 	if !result.NewVersion {
 		t.Fatal("新增/删除文件后应创建新版本")
 	}
-	if result.Deleted != 1 {
-		t.Fatalf("Deleted = %d, want 1", result.Deleted)
-	}
-
 	_, secondDList := pipelineFileSetAt(t, db, h.target, 0)
 	pipelineVerifyVersion(t, db, h.target, secondDList, task.Blocksize,
 		map[string][]byte{"a.txt": []byte("aaa"), "c.txt": []byte("ccc")})
@@ -684,12 +677,6 @@ func TestPipelineDirectoryMtimeChange(t *testing.T) {
 	result := h.mustRun(task)
 	if !result.NewVersion {
 		t.Fatal("目录 mtime 变化应创建新版本")
-	}
-	if result.Changed == 0 {
-		t.Fatal("应记录变化的目录")
-	}
-	if result.UploadedBlocks != 0 {
-		t.Fatalf("目录 mtime 变化不应上传块，实际 %d", result.UploadedBlocks)
 	}
 	if got := pipelineVolumeFiles(t, h.target, ".dblock.zip"); len(got) != len(beforeBlocks) {
 		t.Fatalf("dblock 数量变化: %d -> %d", len(beforeBlocks), len(got))

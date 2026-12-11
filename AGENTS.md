@@ -26,7 +26,7 @@
 | 6 | 日志保留原格式：`logs/YYYY.M.D_HHMM.log`，正文 `[HH:MM:SS] [LEVEL] msg`，文件头/尾格式不变 |
 | 7 | v1 只备份本地磁盘；不做加密、远端后端、VSS、USN journal |
 | 8 | 使用 `modernc.org/sqlite`，全项目禁止 cgo |
-| 9 | 双端支持 Windows amd64 与 Linux amd64；纯 Go 交叉编译，产物为两个可执行文件 |
+| 9 | 双端支持 Windows 与 Linux，发布 amd64（产物名 `x64`）/arm64/386（产物名 `x86`），另附 Linux ARMv7（`GOARM=7`，产物名 `arm32v7`）；纯 Go 交叉编译，共七个可执行文件 |
 | 10 | 跨系统恢复双向尽力支持：权限/属性按目标系统映射，非法文件名/大小写冲突跳过并汇总报告 |
 | 11 | Linux 保存 mode + uid/gid；root 运行时恢复属主与权限，非 root 只恢复 mode 并告警 |
 | 12 | 备份任务**默认无上限并发**：到点/手动任务各自独立执行，不提供串行/并行上限设置；同一任务仍不得并发 |

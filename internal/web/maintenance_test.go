@@ -114,6 +114,54 @@ func TestOrphanAnalyzeAndCleanupAPI(t *testing.T) {
 	}
 }
 
+// TestOrphanCleanupOthers 验证清理接口透传 others，并且只清理 Others 时不受
+// 未记录 dlist 的 409 保护拦截。
+func TestOrphanCleanupOthers(t *testing.T) {
+	store := newRepairWebStore(t)
+	createRepairWebTask(t, store, "inc3", config.TaskTypeIncremental)
+	createRepairWebTask(t, store, "inc4", config.TaskTypeIncremental)
+
+	task3, err := store.GetTask(t.Context(), "inc3")
+	if err != nil {
+		t.Fatalf("读取任务失败: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(task3.TargetPath, "inc3_20260101_010101.dlist.zip"), []byte("dlist"), 0o644); err != nil {
+		t.Fatalf("写入 dlist 失败: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(task3.TargetPath, "notes.txt"), []byte("notes"), 0o644); err != nil {
+		t.Fatalf("写入普通文件失败: %v", err)
+	}
+
+	task4, err := store.GetTask(t.Context(), "inc4")
+	if err != nil {
+		t.Fatalf("读取任务失败: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(task4.TargetPath, "stray.bin"), []byte("stray"), 0o644); err != nil {
+		t.Fatalf("写入普通文件失败: %v", err)
+	}
+
+	mgr := repairjob.New(repairjob.Options{DataDir: t.TempDir(), Store: store})
+	s := New(Options{Bus: state.New(10), Store: store, Repair: mgr})
+
+	// 存在未记录 dlist 时，只点名 others 不应返回 409。
+	rec := repairRequest(s, http.MethodPost, "/api/tasks/inc3/orphans/cleanup",
+		`{"mode":"quarantine","others":["notes.txt"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("others-only 清理 = %d %s，期望 200", rec.Code, rec.Body.String())
+	}
+	if job := decodeRepairJob(t, rec); job.Mode != repairjob.ModeCleanup {
+		t.Errorf("清理作业模式 = %q", job.Mode)
+	}
+
+	// 只有 Other、没有任何 Items 时允许提交（作业提交阶段只校验目录里确实
+	// 有可清理项；未知 rel 在实际清理时跳过）。
+	rec = repairRequest(s, http.MethodPost, "/api/tasks/inc4/orphans/cleanup",
+		`{"mode":"delete","others":["stray.bin"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("only-others 清理 = %d %s，期望 200", rec.Code, rec.Body.String())
+	}
+}
+
 // TestRebuildAPI 覆盖重建索引作业提交与重复提交。
 func TestRebuildAPI(t *testing.T) {
 	store := newRepairWebStore(t)

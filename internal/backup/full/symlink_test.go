@@ -37,6 +37,37 @@ func TestSymlinkFileFollowed(t *testing.T) {
 	}
 }
 
+// TestSymlinkDuplicateDirectoryVisitedOnce 验证两个符号链接指向同一真实
+// 目录时，visited 文件 ID 会阻止第二次重复遍历。
+func TestSymlinkDuplicateDirectoryVisitedOnce(t *testing.T) {
+	src := t.TempDir()
+	tgt := t.TempDir()
+	outside := t.TempDir()
+	writeTestFile(t, filepath.Join(outside, "inside.txt"), "inside")
+
+	if err := os.Symlink(outside, filepath.Join(src, "link1")); err != nil {
+		t.Skipf("当前环境不允许创建目录符号链接: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(src, "link2")); err != nil {
+		t.Skipf("当前环境不允许创建目录符号链接: %v", err)
+	}
+
+	result, err := newTestEngine().Run(context.Background(), testTask(src, tgt))
+	if err != nil {
+		t.Fatalf("Run 失败: %v", err)
+	}
+	if result.Files != 1 {
+		t.Fatalf("重复目录应只遍历一次，Files = %d", result.Files)
+	}
+	entries := readZip(t, result.OutputPath)
+	if _, ok := entries["link1/inside.txt"]; !ok {
+		t.Fatalf("应保留首次遍历内容: %v", sortedNames(entries))
+	}
+	if _, ok := entries["link2/inside.txt"]; ok {
+		t.Fatalf("重复目录不应再次写入: %v", sortedNames(entries))
+	}
+}
+
 func TestSymlinkDirectoryLoop(t *testing.T) {
 	src := t.TempDir()
 	tgt := t.TempDir()

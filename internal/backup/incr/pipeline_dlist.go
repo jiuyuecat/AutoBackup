@@ -224,43 +224,74 @@ func recordFromPrevious(lookup index.FileLookup, blocksets map[int64]*index.Bloc
 
 // writeDList 写清单卷。版本时间使用本次运行开始时刻，保证 dlist 文件名、
 // fileset.timestamp 与后续 fileset 行一致。
+//
+// 目标目录内容曾丢失时，索引库里可能仍有同名 dlist 记录，而旧文件已不在
+// 磁盘上；volume 的命名只检查磁盘，可能生成重名。这里按索引库再核对一次，
+// 冲突时删除刚写的文件并把版本时间推后 1 秒重试。
 func (r *run) writeDList(records []volume.FileListRecord, files, bytes int64) (*volume.SealedVolume, error) {
-	timestamp := r.startedAt
-	sealed, err := volume.WriteFileList(volume.WriteFileListOptions{
-		TargetDir: r.target,
-		TaskID:    r.task.ID,
-		Timestamp: timestamp,
-		Blocksize: r.task.Blocksize,
-		SourceOS:  fsutil.OSName(),
-		Now:       r.p.now,
-		FileSet: volume.FileSetInfo{
-			Timestamp: timestamp.UTC().Format(time.RFC3339),
-			IsFull:    true,
-			FileCount: files,
-			TotalSize: bytes,
-		},
-		Files: records,
-	})
-	if sealed != nil {
-		r.dlistPath = sealed.Path
-	}
-	if err != nil {
+	const maxNameAttempts = 32
+	for attempt := 0; attempt < maxNameAttempts; attempt++ {
+		timestamp := r.startedAt
+		sealed, err := volume.WriteFileList(volume.WriteFileListOptions{
+			TargetDir: r.target,
+			TaskID:    r.task.ID,
+			Timestamp: timestamp,
+			Blocksize: r.task.Blocksize,
+			SourceOS:  fsutil.OSName(),
+			Now:       r.p.now,
+			FileSet: volume.FileSetInfo{
+				Timestamp: timestamp.UTC().Format(time.RFC3339),
+				IsFull:    true,
+				FileCount: files,
+				TotalSize: bytes,
+			},
+			Files: records,
+		})
 		if sealed != nil {
-			r.removeVolumeFile(sealed.Path)
+			r.dlistPath = sealed.Path
 		}
-		return nil, fmt.Errorf("写清单卷失败: %w", err)
+		if err != nil {
+			if sealed != nil {
+				r.removeVolumeFile(sealed.Path)
+			}
+			return nil, fmt.Errorf("写清单卷失败: %w", err)
+		}
+
+		_, lookupErr := r.db.GetVolumeByName(context.Background(), sealed.Name)
+		switch {
+		case errors.Is(lookupErr, index.ErrNotFound):
+			// dlist 已落盘但 fileset 事务尚未提交；先写入 pending 清单。
+			r.journal.add(sealed.Name)
+			return sealed, nil
+		case lookupErr != nil:
+			r.removeVolumeFile(sealed.Path)
+			return nil, fmt.Errorf("检查清单卷名是否被占用失败: %w", lookupErr)
+		default:
+			// 索引库已有同名卷记录：删除刚写的文件，版本时间 +1 秒后重试。
+			r.removeVolumeFile(sealed.Path)
+			r.startedAt = r.startedAt.Add(time.Second)
+		}
 	}
-	// dlist 已落盘但 fileset 事务尚未提交；先写入 pending 清单。
-	r.journal.add(sealed.Name)
-	return sealed, nil
+	return nil, fmt.Errorf("清单卷名与索引库记录连续 %d 次冲突，无法生成新版本", maxNameAttempts)
+}
+
+// 提交事务的超时按版本记录数放大：固定 10s 在几十万文件、慢盘或杀毒扫描
+// 环境下可能让整个备份在收尾阶段被回滚。
+const (
+	commitBaseTimeout      = 30 * time.Second
+	commitPerRecordTimeout = 100 * time.Microsecond
+)
+
+func commitTimeout(recordCount int) time.Duration {
+	return commitBaseTimeout + time.Duration(recordCount)*commitPerRecordTimeout
 }
 
 // commitFileSet 在独立事务中写入 blockset/filelookup/filesetentry/版本记录。
 //
-// 事务使用 Background + 10s 超时，不随运行 ctx 取消：一旦开始提交就保证新版本
-// 完整，避免出现“卷已提交、清单缺失”的半版本。
+// 事务使用 Background + 按记录数放大的超时，不随运行 ctx 取消：一旦开始提交
+// 就保证新版本完整，避免出现“卷已提交、清单缺失”的半版本。
 func (r *run) commitFileSet(records []volume.FileListRecord, files, bytes int64, dlist *volume.SealedVolume) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout(len(records)))
 	defer cancel()
 
 	tx, err := r.db.Begin(ctx)

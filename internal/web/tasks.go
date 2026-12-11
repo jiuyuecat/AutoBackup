@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -19,19 +18,26 @@ import (
 const (
 	// maxBodyBytes 是写接口请求体上限，避免异常客户端占用内存。
 	maxBodyBytes = 1 << 20
-	// 运行历史与日志查询的默认/最大条数。
-	defaultRunsLimit = 50
+	// 日志查询的默认/最大条数。
 	defaultLogsLimit = 500
 	maxLogsLimit     = 1000
-	maxQueryLimit    = 500
+	// maxBatchIDs 限制批量运行/取消的 ID 数，避免一次请求放大成大量串行查询。
+	maxBatchIDs = 1000
+
+	// 任务默认值；与 docs/DEVELOPMENT.md 第 5 节 tasks 表的 DEFAULT 一致。
+	defaultTaskCompressionLevel = 6
+	defaultTaskBlocksize        = 1 << 20
+	defaultTaskDblockSize       = 50 << 20
+	defaultTaskScheduleDays     = "all"
 )
 
 // taskDTO 是任务的 API 表示；字段名与 docs/DEVELOPMENT.md 第 14 节一致。
+// Enabled 使用指针以区分“未提供”（默认 true）与显式 false。
 type taskDTO struct {
 	ID               string      `json:"id"`
 	Name             string      `json:"name"`
 	Type             string      `json:"type"`
-	Enabled          bool        `json:"enabled"`
+	Enabled          *bool       `json:"enabled"`
 	SourcePath       string      `json:"source_path"`
 	TargetPath       string      `json:"target_path"`
 	Depth            int         `json:"depth"`
@@ -61,22 +67,6 @@ type filterDTO struct {
 	Pattern string `json:"pattern"`
 }
 
-// runDTO 是 run_history 的 API 表示。
-type runDTO struct {
-	ID         string `json:"id"`
-	TaskID     string `json:"task_id"`
-	Kind       string `json:"kind"`
-	StartedAt  string `json:"started_at"`
-	FinishedAt string `json:"finished_at"`
-	Status     string `json:"status"`
-	FilesTotal int64  `json:"files_total"`
-	FilesDone  int64  `json:"files_done"`
-	BytesTotal int64  `json:"bytes_total"`
-	BytesDone  int64  `json:"bytes_done"`
-	Output     string `json:"output"`
-	Error      string `json:"error"`
-}
-
 type okBody struct {
 	OK bool `json:"ok"`
 }
@@ -89,11 +79,6 @@ type taskBody struct {
 type tasksBody struct {
 	OK    bool      `json:"ok"`
 	Tasks []taskDTO `json:"tasks"`
-}
-
-type runsBody struct {
-	OK   bool     `json:"ok"`
-	Runs []runDTO `json:"runs"`
 }
 
 // logEntry 是 /api/logs 的单条记录，沿用 /api/state 的字段名；date 是
@@ -175,8 +160,6 @@ func (s *Server) handleTaskPath(w http.ResponseWriter, r *http.Request) {
 			s.taskRun(w, r, id)
 		case "cancel":
 			s.taskCancel(w, r, id)
-		case "runs":
-			s.taskRuns(w, r, id)
 		case "versions":
 			s.taskVersions(w, r, id)
 		case "files":
@@ -257,14 +240,19 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusInternalServerError, "读取任务列表失败")
 		return
 	}
+	states, err := s.store.ListTaskStates(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "读取任务状态失败")
+		return
+	}
 	out := make([]taskDTO, 0, len(tasks))
 	for _, task := range tasks {
-		dto, err := s.taskDTO(r.Context(), task)
-		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, "读取任务状态失败")
-			return
+		var taskState *config.TaskState
+		if state, ok := states[task.ID]; ok {
+			copied := state
+			taskState = &copied
 		}
-		out = append(out, dto)
+		out = append(out, s.taskDTOWithState(task, taskState))
 	}
 	writeJSON(w, r, http.StatusOK, tasksBody{OK: true, Tasks: out})
 }
@@ -385,6 +373,7 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request, id string) {
 		writeError(w, r, http.StatusInternalServerError, "更新任务失败")
 		return
 	}
+	s.filesCache.invalidateTask(id)
 	s.refreshScheduler(ctx)
 
 	saved, err := s.store.GetTask(ctx, id)
@@ -413,14 +402,14 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request, id string) {
 
 	// 删除任务行会破坏运行中作业依赖的配置与索引，必须先取得任务锁并确认
 	// 校验/修复、恢复/导出管理器没有该任务的排队或运行中作业。
-	lock, err := s.lockTaskForDelete(id)
+	lock, err := s.lockTaskForActivity(id)
 	if err != nil {
 		// 任务锁被占用或无法准备锁文件时都视为冲突，避免在无法串行化的情况下删除。
 		writeError(w, r, http.StatusConflict, err.Error())
 		return
 	}
 	if lock != nil {
-		defer s.unlockTaskForDelete(lock)
+		defer s.unlockTaskForActivity(lock)
 	}
 	if s.repair != nil && s.repair.ActiveTask(id) {
 		writeError(w, r, http.StatusConflict, fmt.Sprintf("任务 %s 有校验/修复作业在排队或运行中，无法删除", id))
@@ -449,6 +438,7 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request, id string) {
 		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
+	s.filesCache.invalidateTask(id)
 	s.refreshScheduler(r.Context())
 	var warnings []string
 	if removeData {
@@ -471,9 +461,14 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request, id string) {
 	})
 }
 
-// lockTaskForDelete 获取 {data-dir}/locks/{id}.lock，阻止备份、恢复与维护作业
-// 在删除过程中启动。没有可用数据目录时返回 nil 锁并保持原有行为。
-func (s *Server) lockTaskForDelete(taskID string) (fsutil.Lock, error) {
+// lockTaskForActivity 获取 {data-dir}/locks/{id}.lock，阻止备份、恢复与维护
+// 作业在删除、导出等活动期间启动。没有可用数据目录时返回 nil 锁并保持原有
+// 行为。
+func (s *Server) lockTaskForActivity(taskID string) (fsutil.Lock, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, nil
+	}
 	dataDir := strings.TrimSpace(s.dataDir)
 	if dataDir == "" && s.restore != nil {
 		dataDir = strings.TrimSpace(s.restore.DataDir())
@@ -488,15 +483,15 @@ func (s *Server) lockTaskForDelete(taskID string) (fsutil.Lock, error) {
 	if err := lock.Lock(); err != nil {
 		_ = lock.Close()
 		if errors.Is(err, fsutil.ErrLocked) {
-			return nil, fmt.Errorf("%w：任务正在运行，无法删除（任务锁被占用）", fsutil.ErrLocked)
+			return nil, fmt.Errorf("%w：任务正在运行或维护中，无法执行该操作（任务锁被占用）", fsutil.ErrLocked)
 		}
 		return nil, fmt.Errorf("获取任务锁失败: %w", err)
 	}
 	return lock, nil
 }
 
-// unlockTaskForDelete 释放删除任务时持有的任务锁。
-func (s *Server) unlockTaskForDelete(lock fsutil.Lock) {
+// unlockTaskForActivity 释放活动任务持有的任务锁。
+func (s *Server) unlockTaskForActivity(lock fsutil.Lock) {
 	if lock == nil {
 		return
 	}
@@ -643,7 +638,21 @@ func decodeBatchIDs(w http.ResponseWriter, r *http.Request) ([]string, bool) {
 		writeError(w, r, http.StatusBadRequest, "ids 不能为空")
 		return nil, false
 	}
-	return body.IDs, true
+	if len(body.IDs) > maxBatchIDs {
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("ids 数量不能超过 %d", maxBatchIDs))
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(body.IDs))
+	ids := make([]string, 0, len(body.IDs))
+	for _, raw := range body.IDs {
+		id := strings.TrimSpace(raw)
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids, true
 }
 
 // runningOrQueued 判断任务是否正在运行或排队；调度器不可用时按空闲处理。
@@ -671,21 +680,30 @@ func (s *Server) writeStoreError(w http.ResponseWriter, r *http.Request, err err
 
 // taskDTO 把数据库任务与调度器/task_state 信息合并为 API 表示。
 func (s *Server) taskDTO(ctx context.Context, task config.Task) (taskDTO, error) {
-	dto := taskFromConfig(task)
-	dto.Status = "idle"
-
 	ts, err := s.store.GetTaskState(ctx, task.ID)
 	switch {
 	case err == nil:
+		return s.taskDTOWithState(task, &ts), nil
+	case errors.Is(err, config.ErrNotFound):
+		// 新建任务的初始状态行缺失时按空状态处理。
+		return s.taskDTOWithState(task, nil), nil
+	default:
+		return taskDTO{}, err
+	}
+}
+
+// taskDTOWithState 用已读取的状态（nil 表示缺失）构造 DTO，供单任务与
+// 批量列表共用，避免列表接口逐任务查询 task_state。
+func (s *Server) taskDTOWithState(task config.Task, ts *config.TaskState) taskDTO {
+	dto := taskFromConfig(task)
+	dto.Status = "idle"
+
+	if ts != nil {
 		dto.LastRun = formatLocalTime(ts.LastRun)
 		dto.NextRun = formatLocalTime(ts.NextRun)
 		if ts.LastElapsedMS > 0 {
 			dto.LastElapsed = formatElapsed(ts.LastElapsedMS)
 		}
-	case errors.Is(err, config.ErrNotFound):
-		// 新建任务的初始状态行缺失时按空状态处理。
-	default:
-		return taskDTO{}, err
 	}
 
 	if s.sched != nil {
@@ -694,15 +712,19 @@ func (s *Server) taskDTO(ctx context.Context, task config.Task) (taskDTO, error)
 			dto.NextRun = formatDisplayTime(next)
 		}
 	}
-	return dto, nil
+	return dto
 }
 
 func taskFromDTO(dto taskDTO) config.Task {
+	enabled := true
+	if dto.Enabled != nil {
+		enabled = *dto.Enabled
+	}
 	task := config.Task{
 		ID:               dto.ID,
 		Name:             dto.Name,
 		Type:             dto.Type,
-		Enabled:          dto.Enabled,
+		Enabled:          enabled,
 		SourcePath:       dto.SourcePath,
 		TargetPath:       dto.TargetPath,
 		Depth:            dto.Depth,
@@ -728,7 +750,40 @@ func taskFromDTO(dto taskDTO) config.Task {
 			})
 		}
 	}
+	normalizeTaskDefaults(&task)
 	return task
+}
+
+// normalizeTaskDefaults 把 API/YAML 中省略的字段归一为文档默认值，避免依赖
+// tasks 表的 DEFAULT（CreateTask 会显式写入全部列）。full 任务不使用增量
+// 字段，统一回到默认值/零值，防止把非法值带进数据库。
+func normalizeTaskDefaults(task *config.Task) {
+	if strings.TrimSpace(task.ScheduleDays) == "" {
+		task.ScheduleDays = defaultTaskScheduleDays
+	} else {
+		task.ScheduleDays = strings.TrimSpace(task.ScheduleDays)
+	}
+	if task.CompressionLevel == 0 {
+		task.CompressionLevel = defaultTaskCompressionLevel
+	}
+	switch task.Type {
+	case config.TaskTypeIncremental:
+		if task.Blocksize == 0 {
+			task.Blocksize = defaultTaskBlocksize
+		}
+		if task.DblockSize == 0 {
+			task.DblockSize = defaultTaskDblockSize
+		}
+	case config.TaskTypeFull:
+		task.Blocksize = defaultTaskBlocksize
+		task.DblockSize = defaultTaskDblockSize
+		task.KeepVersions = 0
+		task.KeepTime = ""
+	}
+}
+
+func boolPtr(value bool) *bool {
+	return &value
 }
 
 func taskFromConfig(task config.Task) taskDTO {
@@ -736,7 +791,7 @@ func taskFromConfig(task config.Task) taskDTO {
 		ID:               task.ID,
 		Name:             task.Name,
 		Type:             task.Type,
-		Enabled:          task.Enabled,
+		Enabled:          boolPtr(task.Enabled),
 		SourcePath:       task.SourcePath,
 		TargetPath:       task.TargetPath,
 		Depth:            task.Depth,
@@ -777,22 +832,6 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 	return true
-}
-
-// parseLimit 解析查询参数 limit：缺省用 def，非法返回错误，超过 500 截断。
-func parseLimit(r *http.Request, def int) (int, error) {
-	value := strings.TrimSpace(r.URL.Query().Get("limit"))
-	if value == "" {
-		return def, nil
-	}
-	n, err := strconv.Atoi(value)
-	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("limit 参数必须是正整数")
-	}
-	if n > maxQueryLimit {
-		n = maxQueryLimit
-	}
-	return n, nil
 }
 
 // formatDisplayTime 按界面格式输出本地时间：月日不补零、小时不补零、分钟两位

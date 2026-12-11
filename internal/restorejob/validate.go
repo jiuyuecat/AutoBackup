@@ -295,20 +295,13 @@ func ListFullVersions(targetDir, taskID string) ([]FullVersion, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取备份目标目录失败 %s: %w", targetDir, err)
 	}
-	prefix := taskID + "_"
 	versions := make([]FullVersion, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".zip") {
-			continue
-		}
-		// 目标目录可能混有增量卷，全量版本只认 {taskid}_时间戳.zip。
-		if strings.HasSuffix(name, ".dblock.zip") ||
-			strings.HasSuffix(name, ".dindex.zip") ||
-			strings.HasSuffix(name, ".dlist.zip") {
+		if !matchFullVersionName(taskID, name) {
 			continue
 		}
 		fileInfo, err := entry.Info()
@@ -330,7 +323,8 @@ func ListFullVersions(targetDir, taskID string) ([]FullVersion, error) {
 	return versions, nil
 }
 
-// ValidFullVersionName 校验全量版本名只是安全的文件名，且匹配任务前缀。
+// ValidFullVersionName 校验全量版本名只是安全的文件名，且严格匹配
+// {taskid}_{YYYYMMDD}_{HHMMSS}[_N].zip。
 func ValidFullVersionName(name, taskID string) bool {
 	if name == "" || name == "." || name == ".." {
 		return false
@@ -341,7 +335,49 @@ func ValidFullVersionName(name, taskID string) bool {
 	if filepath.Base(name) != name {
 		return false
 	}
-	return strings.HasPrefix(name, taskID+"_") && strings.HasSuffix(name, ".zip")
+	return matchFullVersionName(taskID, name)
+}
+
+// matchFullVersionName 判断 name 是否是 taskID 的正式全量版本名：
+// {taskID}_{YYYYMMDD}_{HHMMSS}[_N].zip。N 为至少一位数字，与
+// full.backupZipPattern 的同秒冲突后缀保持一致；时间戳只校验格式，不校验
+// 日历合法性。
+func matchFullVersionName(taskID, name string) bool {
+	if taskID == "" || !strings.HasSuffix(name, ".zip") {
+		return false
+	}
+	prefix := taskID + "_"
+	if !strings.HasPrefix(name, prefix) {
+		return false
+	}
+	body := name[len(prefix) : len(name)-len(".zip")]
+	const stampLen = len("20060102_150405")
+	if len(body) != stampLen && len(body) < stampLen+2 {
+		return false
+	}
+	stamp := body[:stampLen]
+	if stamp[8] != '_' ||
+		!allASCIIDigits(stamp[:8]) ||
+		!allASCIIDigits(stamp[9:]) {
+		return false
+	}
+	tail := body[stampLen:]
+	if tail == "" {
+		return true
+	}
+	return tail[0] == '_' && len(tail) > 1 && allASCIIDigits(tail[1:])
+}
+
+func allASCIIDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveIncrementalVersion 打开索引库并解析版本；0 表示最新版本。

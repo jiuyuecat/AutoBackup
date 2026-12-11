@@ -268,6 +268,68 @@ func TestSubmitFullRestore(t *testing.T) {
 	}
 }
 
+// TestSubmitRejectsWhenRepairActive 验证同任务有校验/修复作业时恢复提交直接
+// 返回冲突，并同时匹配 web 层使用的 409 哨兵。
+func TestSubmitRejectsWhenRepairActive(t *testing.T) {
+	h := restorejobNewHarness(t)
+	task := h.task(func(task *config.Task) { task.Type = config.TaskTypeFull })
+	restorejobWriteZip(t, filepath.Join(h.backupDir, task.ID+"_20261208_030000.zip"), map[string][]byte{
+		"a.txt": []byte("alpha"),
+	})
+
+	m := h.manager(Options{
+		RepairActive: func(taskID string) bool { return taskID == task.ID },
+	})
+	_, msg, err := m.Submit(SubmitRequest{
+		TaskID:    task.ID,
+		TargetDir: filepath.Join(h.root, "restore"),
+	})
+	if !errors.Is(err, ErrRepairJobActive) {
+		t.Fatalf("提交错误 = %v，期望 ErrRepairJobActive", err)
+	}
+	if !errors.Is(err, ErrBackupRunning) {
+		t.Fatalf("提交错误 %v 应同时匹配 ErrBackupRunning 以映射 409", err)
+	}
+	if !strings.Contains(msg, "校验/修复") {
+		t.Fatalf("冲突消息 = %q", msg)
+	}
+}
+
+// TestRestorePublishesOutcomeToBus 验证恢复结束摘要、警告与计数写入 Bus。
+func TestRestorePublishesOutcomeToBus(t *testing.T) {
+	h := restorejobNewHarness(t)
+	task := h.task(func(task *config.Task) { task.Type = config.TaskTypeFull })
+	restorejobWriteZip(t, filepath.Join(h.backupDir, task.ID+"_20261208_030000.zip"), map[string][]byte{
+		"ok.txt":      []byte("ok"),
+		"../evil.txt": []byte("evil"),
+	})
+
+	m := h.manager(Options{})
+	restorejobStartManager(t, m)
+	job, _, err := m.Submit(SubmitRequest{
+		TaskID:    task.ID,
+		TargetDir: filepath.Join(h.root, "restore"),
+	})
+	if err != nil {
+		t.Fatalf("提交恢复失败: %v", err)
+	}
+	done := restorejobWaitJob(t, m, job.ID)
+	if done.Status != StatusDone {
+		t.Fatalf("作业状态 = %s，错误 %s", done.Status, done.Error)
+	}
+
+	snap := h.bus.Snapshot()
+	if snap.WarningCount != 1 || snap.ErrorCount != 0 {
+		t.Fatalf("Bus 计数 = %d/%d, 期望 0/1", snap.ErrorCount, snap.WarningCount)
+	}
+	if len(snap.Warnings) != 1 || !strings.Contains(snap.Warnings[0], "evil") {
+		t.Fatalf("Bus warnings = %v", snap.Warnings)
+	}
+	if !strings.Contains(snap.Message, "完成") {
+		t.Fatalf("Bus message = %q", snap.Message)
+	}
+}
+
 // TestRestoreRejectedWhileBackupRuns 验证有备份运行或排队时拒绝提交恢复；
 // 备份结束后恢复可以正常提交、暂停调度并在完成后恢复。
 func TestRestoreRejectedWhileBackupRuns(t *testing.T) {

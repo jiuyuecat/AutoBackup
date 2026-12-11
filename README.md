@@ -1,79 +1,74 @@
 # AutoBackup
 
-用 Go 重写的自动备份程序，目标是在 Windows 和 Linux 上提供一个单文件、带 WebUI 的备份工具。
+Windows / Linux 双端单文件备份工具，内置 WebUI。后端用 Go 编写，前端用 Vue 3 + Vite 构建并嵌入可执行文件；配置与任务存 SQLite，无需外部数据库，也不需要 cgo。
 
-## 两种任务类型
+## 功能
 
-- **full（全量）**：每次运行把整个源目录流式打包成一个 zip。命名、日志、清理逻辑沿用原 Python 项目 `autobackup`。
-- **incremental（增量）**：参考 Duplicati 的块级去重模型。文件按固定块大小切块、SHA256 去重，数据写入 `dblock` / `dindex` / `dlist` 三类 zip 卷，本地 SQLite 索引记录版本与块引用。未变化的文件只登记引用，不重复上传内容。
+- **两种备份类型**
+  - `full`：每次把源目录打包成一个 zip；按 CPU 核数并行压缩，单文件超过 64 MiB 时改为顺序流式压缩。文件命名、日志格式与清理语义沿用原 `autobackup` 项目。
+  - `incremental`：**增量备份逻辑借鉴 Duplicati 的块级去重模型**。文件切块后用 SHA256 去重，数据写入 `dblock`、索引写入 `dindex`、版本清单写入 `dlist`；未变化的文件只登记引用，不重复写入内容。
+- **计划与筛选**：每天固定时间或按间隔触发，支持星期过滤；包含/排除正则与目录深度限制；任务默认并发运行，同一任务不会并发。
+- **保留与空间回收**：全量按数量清理，增量按版本数/时间清理；compact 回收空卷与浪费空间，并把大量小卷合并成较少的新卷。
+- **自愈与对账**：运行前核对上一版本依赖的卷，缺失时自动重新基线；备份盘未挂载时拒绝写入；索引丢失可从卷重建；目标目录中未记录的卷可分析、隔离或删除。
+- **恢复**：整版本、指定文件或目录恢复到新路径；覆盖/跳过/重命名策略，路径安全检查与跨系统元数据映射；未注册为任务的备份目录也可直接扫描恢复；可将版本导出为 zip。
+- **WebUI**：深色面板、任务向导、实时进度与日志、文件树浏览与恢复、设置、日志检索、系统状态图表、全局通知。默认监听 `0.0.0.0:8234`，可用 `--listen` 修改。
+- **运维**：Windows 服务与 systemd unit；控制台日志按级别着色，文件日志保留固定格式；`--data-dir` 可指定数据目录。
 
-## 核心特性
+## 快速开始
 
-- 任务级 `full` / `incremental` 两种类型，独立配置。
-- 计划任务：每天固定时间（`HH:MM`）或间隔（`Nm` / `Nh` / `Nd`），支持按星期过滤。
-- 包含/排除正则、目录深度、自动保留清理（`keep_count` / `keep_versions` / `keep_time`）。
-- 增量块级去重：首次全量块、二次零上传、改一文件只上传变化块。
-- 完整恢复：全量 zip 或增量版本 → 目标目录；支持整版本/文件/目录范围、覆盖/跳过/重命名、路径安全与跨系统元数据映射；目标步骤支持使用原路径；可将单个版本导出为 zip 写入恢复目录或用浏览器下载；未注册为任务的备份目录也可直接扫描恢复；有备份运行/排队时拒绝恢复。
-- 版本删除、浪费空间 compact、从 dlist/dindex/dblock 重建索引库；目标目录中“索引库未记录的卷”可分析、隔离到 `orphan-时间戳/` 或删除，存在可恢复 dlist 时支持“尝试重建 / 仅隔离 / 删除多余的”。
-- 增量卷分层存放：dlist 在备份目录根目录，dblock 在 `dblock/`，dindex 在 `dindex/`。
-- 删除任务时可选同时删除整个备份目录与索引库；不勾选则两者保留，便于以后恢复。
-- WebUI：Duplicati 风格主页（备份/恢复快捷卡片、我的备份）、左侧导航、明暗主题切换、4 步向导、实时进度与日志、恢复向导、设置、YAML 手工导入导出、系统状态页面（CPU/内存/网络/源读取实时曲线）；右下角全局通知面板集中展示警告，新警告自动弹出。
-- 控制台日志按级别着色：双击 exe 或直接在终端运行时，TRACE/DEBUG、INFO、WARN、ERROR 使用不同颜色；文件日志保持原格式。
-- 单文件：前端构建产物通过 `go:embed` 打包；SQLite 使用纯 Go 驱动，无 cgo。
-- 双端：Windows amd64 与 Linux amd64；Windows 服务与 systemd 部署支持。
-- 跨系统恢复：Windows 备份可在 Linux 恢复，反之亦然；权限/属性按目标系统尽力映射。
+从 [Releases](../../releases) 下载对应平台的可执行文件，或自行构建：
 
-## 当前状态
+```bash
+# 当前平台
+go build -trimpath -o bin/autobackup ./cmd/autobackup
 
-P0–P6 已完成并打 tag（`phase-0` ~ `phase-6`），发布版本 `V1.23`。最终全量测试、race、Linux/WSL 测试、双端构建与浏览器验收均通过；Windows 服务已在本机管理员 UAC 下完成安装/启动/停止/卸载验收，正式 Linux 发行版的 systemd 部署建议在目标机复验一次。
-详细设计与阶段计划见：
+# 前端 + Windows/Linux 双端产物（需 Node.js 20+）
+scripts/build.sh            # Windows: powershell -File scripts/build.ps1
+scripts/build.sh --skip-web # 使用已提交的 web/dist，仅重新编译 Go
+```
+
+构建脚本默认产出 Windows/Linux 的 amd64 两个产物。其它架构按需单独交叉编译（均无需 cgo）：
+
+```bash
+CGO_ENABLED=0 GOOS=windows GOARCH=arm64       go build -o bin/autobackup_win_arm64.exe ./cmd/autobackup
+CGO_ENABLED=0 GOOS=linux   GOARCH=arm64       go build -o bin/autobackup_linux_arm64 ./cmd/autobackup
+CGO_ENABLED=0 GOOS=windows GOARCH=386         go build -o bin/autobackup_win_x86.exe ./cmd/autobackup
+CGO_ENABLED=0 GOOS=linux   GOARCH=386         go build -o bin/autobackup_linux_x86 ./cmd/autobackup
+CGO_ENABLED=0 GOOS=linux   GOARCH=arm GOARM=7 go build -o bin/autobackup_linux_arm32v7 ./cmd/autobackup
+```
+
+启动后终端会打印 WebUI 地址，程序不会自动打开浏览器：
+
+```bash
+./bin/autobackup_linux_x64 --data-dir=/var/lib/autobackup
+# Windows: bin\autobackup_win_x64.exe --data-dir="C:\ProgramData\AutoBackup"
+```
+
+打开 `http://127.0.0.1:8234/`，在向导中创建第一个任务。其他参数见 `--help`，服务安装与升级见 [部署文档](docs/DEPLOYMENT.md)。
+
+运行时目录：
+
+```text
+data/    应用库与每任务索引库（可被 --data-dir 覆盖）
+logs/    运行日志
+```
+
+## 代码结构
+
+```text
+cmd/autobackup/   程序入口
+internal/         后端实现（配置、调度、备份引擎、恢复、Web 服务、平台抽象等）
+web/              前端源码；dist/ 为构建产物，由 go:embed 嵌入
+deploy/           systemd unit 与 Windows 服务说明
+docs/             规格、进度与部署文档
+```
+
+## 文档
 
 - [开发规格与阶段计划](docs/DEVELOPMENT.md)
 - [进度清单](docs/PROGRESS.md)
 - [部署与使用](docs/DEPLOYMENT.md)
 
-## 构建
+## 当前状态
 
-前置：Go 1.26+、Node.js 20+（仅构建前端时需要）。
-
-```bash
-# 前端 + 双端产物
-scripts/build.sh
-
-# 仅使用已提交的 web/dist
-scripts/build.sh --skip-web
-
-# 当前平台
-go build -trimpath -o bin/autobackup ./cmd/autobackup
-```
-
-运行时数据默认放在可执行文件同级：
-
-```text
-data/              应用库与每任务索引库（--data-dir 可覆盖）
-logs/              运行日志
-```
-
-systemd 部署建议 `--data-dir=/var/lib/autobackup`；Windows 服务建议 `C:\ProgramData\AutoBackup`。
-
-## 快速开始
-
-```bash
-./bin/autobackup_linux_amd64 --data-dir=/var/lib/autobackup
-# Windows: bin\autobackup_windows_amd64.exe --data-dir="C:\ProgramData\AutoBackup"
-```
-
-启动后终端会输出 WebUI 访问地址（默认监听所有网卡，端口 8234：本机 `http://127.0.0.1:8234/`，局域网地址会自动识别并显示实际 IP）；程序不会自动打开浏览器，请手动访问。在任务向导中创建第一个备份任务。
-服务安装与升级见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
-
-## 目录结构
-
-```text
-cmd/autobackup/    程序入口
-internal/          后端实现（config/scheduler/fsutil/backup/logfile/state/web/...）
-web/               前端源码与构建产物（dist 会被 go:embed）
-deploy/            systemd unit、Windows 服务说明
-docs/              开发、部署与进度文档
-reference/         参考项目源码（不提交）
-tmp/               临时文件与手工测试数据（不提交）
-```
+P0–P6 已完成，发布版本 `V1.24`。全量测试、竞态检测、Windows/Linux 交叉构建与浏览器验收通过；正式 Linux 发行版的 systemd 部署建议在目标机复验一次。

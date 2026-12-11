@@ -69,6 +69,8 @@ func TestPipelineBatchRebuildsUnchangedRecordsIdentically(t *testing.T) {
 		}
 	}
 
+	beforeBlocks := len(pipelineVolumeFiles(t, h.target, ".dblock.zip"))
+
 	// 修改一个文件触发新版本，其余 10 个文件保持未变化。
 	modified := []byte("second version!")
 	h.write("mutable.txt", modified)
@@ -81,11 +83,8 @@ func TestPipelineBatchRebuildsUnchangedRecordsIdentically(t *testing.T) {
 	if !second.NewVersion {
 		t.Fatal("修改文件后应创建新版本")
 	}
-	if second.Changed == 0 {
-		t.Fatal("应记录变化文件")
-	}
-	if second.UploadedBlocks == 0 {
-		t.Fatal("修改文件后应上传新块")
+	if got := len(pipelineVolumeFiles(t, h.target, ".dblock.zip")); got <= beforeBlocks {
+		t.Fatalf("修改文件后应写出新 dblock: %d -> %d", beforeBlocks, got)
 	}
 
 	secondSet, secondDList := pipelineFileSetAt(t, db, h.target, 0)

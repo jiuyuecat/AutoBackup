@@ -45,36 +45,35 @@ func TestPauseOwnersAreIndependent(t *testing.T) {
 	}
 }
 
-// TestPauseResumeManualOwner 验证 Pause/Resume 是 owner="manual" 的兼容
-// 包装：Resume 只释放 manual 引用，不会提前恢复其他 owner 的暂停。
+// TestManualOwnerPauseRelease 验证按 owner 释放暂停不会提前恢复其他 owner。
 func TestPauseResumeManualOwner(t *testing.T) {
 	clock := newFakeClock(at(2026, 12, 8, 10, 0))
 	scheduler := New(testOptions(newTestStore(t), clock, newChannelRunner()))
 
-	scheduler.Pause()
+	scheduler.AcquirePause("manual")
 	if !scheduler.Paused() {
-		t.Fatal("Pause 后 Paused 应为 true")
+		t.Fatal("AcquirePause(manual) 后 Paused 应为 true")
 	}
-	scheduler.Pause()
+	scheduler.AcquirePause("manual")
 	scheduler.AcquirePause("restore")
-	scheduler.Resume()
+	scheduler.ReleasePause("manual")
 	if !scheduler.Paused() {
-		t.Fatal("Resume 只应释放 manual 引用，restore 仍持有暂停")
+		t.Fatal("ReleasePause(manual) 只应释放 manual 引用，restore 仍持有暂停")
 	}
 	scheduler.ReleasePause("restore")
 	if scheduler.Paused() {
 		t.Fatal("restore 释放后 Paused 应为 false")
 	}
 
-	// 未持有时 Resume 是空操作。
-	scheduler.Resume()
+	// 未持有时 ReleasePause(manual) 是空操作。
+	scheduler.ReleasePause("manual")
 	if scheduler.Paused() {
-		t.Fatal("空 Resume 不应改变暂停状态")
+		t.Fatal("空 ReleasePause(manual) 不应改变暂停状态")
 	}
 }
 
 // TestPauseBlocksAutoTriggerAndEnqueue 验证暂停期间不触发、不可手动入队，
-// Resume 后已到点的任务立即恢复执行。
+// 释放 owner 后已到点的任务立即恢复执行。
 func TestPauseBlocksAutoTriggerAndEnqueue(t *testing.T) {
 	clock := newFakeClock(at(2026, 12, 8, 10, 0))
 	store := newTestStore(t)
@@ -84,9 +83,9 @@ func TestPauseBlocksAutoTriggerAndEnqueue(t *testing.T) {
 	scheduler := New(testOptions(store, clock, runner))
 
 	// 在启动前暂停：首次运行已到点，但不应自动入队。
-	scheduler.Pause()
+	scheduler.AcquirePause("manual")
 	if !scheduler.Paused() {
-		t.Fatal("Pause 后 Paused 应为 true")
+		t.Fatal("AcquirePause(manual) 后 Paused 应为 true")
 	}
 	startScheduler(t, scheduler)
 
@@ -100,9 +99,9 @@ func TestPauseBlocksAutoTriggerAndEnqueue(t *testing.T) {
 		t.Fatal("暂停期间 Enqueue 应返回 false")
 	}
 
-	scheduler.Resume()
+	scheduler.ReleasePause("manual")
 	if scheduler.Paused() {
-		t.Fatal("Resume 后 Paused 应为 false")
+		t.Fatal("ReleasePause(manual) 后 Paused 应为 false")
 	}
 
 	receiveTask(t, runner.started, 2*time.Second, "a")
@@ -111,7 +110,7 @@ func TestPauseBlocksAutoTriggerAndEnqueue(t *testing.T) {
 		return scheduler.Status("a") == statusIdle
 	})
 
-	// 下一次到点后应自动触发，验证 Resume 不是只恢复了手动入队。
+	// 下一次到点后应自动触发，验证恢复暂停后任务继续按调度运行。
 	clock.Advance(time.Hour)
 	receiveTask(t, runner.started, 2*time.Second, "a")
 	receiveTask(t, runner.finished, 2*time.Second, "a")
@@ -121,7 +120,7 @@ func TestPauseBlocksAutoTriggerAndEnqueue(t *testing.T) {
 }
 
 // TestPauseDoesNotInterruptRunningTask 验证运行中的任务继续完成，暂停只阻止
-// 新的入队；Resume 后手动入队恢复。
+// 新的入队；释放 owner 后手动入队恢复。
 func TestPauseDoesNotInterruptRunningTask(t *testing.T) {
 	clock := newFakeClock(at(2026, 12, 8, 10, 0))
 	store := newTestStore(t)
@@ -132,7 +131,7 @@ func TestPauseDoesNotInterruptRunningTask(t *testing.T) {
 	startScheduler(t, scheduler)
 
 	receiveTask(t, runner.started, 2*time.Second, "a")
-	scheduler.Pause()
+	scheduler.AcquirePause("manual")
 
 	if got := scheduler.Status("a"); got != statusRunning {
 		t.Fatalf("暂停后运行中任务状态 = %q，期望 running", got)
@@ -147,9 +146,9 @@ func TestPauseDoesNotInterruptRunningTask(t *testing.T) {
 		t.Fatal("暂停期间空闲任务也不应能手动入队")
 	}
 
-	scheduler.Resume()
+	scheduler.ReleasePause("manual")
 	if !scheduler.Enqueue("a") {
-		t.Fatal("Resume 后应能手动入队")
+		t.Fatal("ReleasePause(manual) 后应能手动入队")
 	}
 	if !scheduler.Cancel("a") {
 		t.Fatal("取消排队任务应返回 true")

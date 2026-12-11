@@ -4,13 +4,11 @@ import (
 	"archive/zip"
 	"compress/flate"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"time"
 
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
@@ -41,7 +39,8 @@ func (r *ctxReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-// writeZip 第二次遍历源目录，流式写入 .tmp，随后 Close + Sync + 原子改名。
+// writeZip 第二次遍历源目录，收集文件清单后并行压缩，再由单一 assembler
+// 按遍历顺序写入 .tmp；随后 Close + Sync + 原子改名。
 //
 // 返回成功写入的文件数与字节数。取消或失败时删除 .tmp，不影响已有 zip。
 func (e *Engine) writeZip(ctx context.Context, task config.Task, filters *filterSet, level int, source, outputPath, tmpPath string, rs *runState) (filesDone, bytesDone int64, err error) {
@@ -57,59 +56,26 @@ func (e *Engine) writeZip(ctx context.Context, task config.Task, filters *filter
 	}()
 
 	zw := zip.NewWriter(file)
-	// 参考实现固定 deflate 级别 6；本项目按任务配置设置 1-9。
+	// 只有大文件的顺序路径会用到 zip 自带的压缩器；并行条目已预压缩。
 	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
 		return flate.NewWriter(out, level)
 	})
 
-	buf := make([]byte, copyBufferSize)
-	lastLog := e.now()
-
-	walkErr := e.walk(ctx, source, task.Depth, filters, rs, walkHooks{
-		onDir: func(absDir string) error {
-			now := e.now()
-			if now.Sub(lastLog) >= time.Second {
-				e.info("[遍历] %s", absDir)
-				lastLog = now
-			}
-			return nil
-		},
-		onFile: func(absPath, relPath string, info fs.FileInfo) error {
-			n, err := addFileToZip(zw, absPath, relPath, info, buf, ctx)
-			if err != nil {
-				var openErr *openFileError
-				if errors.As(err, &openErr) {
-					rs.addWarning(fmt.Sprintf("跳过文件 %s: %v", relPath, openErr.err))
-					return nil
-				}
-				return err
-			}
-
-			filesDone++
-			bytesDone += n
-			now := e.now()
-			rs.update("compressing", filesDone, bytesDone, relPath)
-
-			// [压缩] 进度日志与 [遍历] 共用 3s/1s 节流计时，避免日志过密。
-			if now.Sub(lastLog) >= 3*time.Second {
-				pct := 0.0
-				if rs.bytesTotal > 0 {
-					pct = float64(bytesDone) / float64(rs.bytesTotal) * 100
-				}
-				e.info("[压缩] %d/%d 文件, %.1f%%, %s", filesDone, rs.filesTotal, pct, relPath)
-				lastLog = now
-			}
-			return nil
-		},
-	})
-
-	if walkErr != nil {
+	entries, err := e.collectEntries(ctx, source, task.Depth, filters, rs)
+	if err != nil {
 		_ = zw.Close()
 		_ = file.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return filesDone, bytesDone, ctxErr
+			return 0, 0, ctxErr
 		}
-		return filesDone, bytesDone, walkErr
+		return 0, 0, err
+	}
+
+	filesDone, bytesDone, err = e.writeEntries(ctx, zw, entries, level, rs)
+	if err != nil {
+		_ = zw.Close()
+		_ = file.Close()
+		return filesDone, bytesDone, err
 	}
 
 	if err := zw.Close(); err != nil {

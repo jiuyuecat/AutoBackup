@@ -30,10 +30,9 @@ type BlockWriter struct {
 	blocks []core.BlockRef
 	seen   map[string]struct{}
 
-	sealed   bool
-	aborted  bool
-	err      error
-	finalVol *SealedVolume
+	sealed  bool
+	aborted bool
+	err     error
 }
 
 // NewBlockWriter 创建临时数据卷文件。临时文件位于 {target}/.tmp/，成功
@@ -73,7 +72,20 @@ func NewBlockWriter(opts BlockWriterOptions) (*BlockWriter, error) {
 
 // Add 写入一个块。hash 必须等于块的 base64url(SHA256)，否则立即报错；
 // 同一卷内重复写入相同块同样报错，避免 zip 中出现重名条目。
+//
+// 该入口会重新计算 SHA256，适合 repair/compact 等外部来源的数据。
 func (w *BlockWriter) Add(hash string, data []byte) error {
+	return w.add(hash, data, true)
+}
+
+// AddPrehashed 写入一个调用方已经计算过 SHA256 的块，跳过块哈希重算。
+// 只允许 pipeline 在 chunk.Stream 回调中使用，避免对每个上传块重复哈希。
+// 空块、超大块与同卷重复块的校验仍然保留。
+func (w *BlockWriter) AddPrehashed(hash string, data []byte) error {
+	return w.add(hash, data, false)
+}
+
+func (w *BlockWriter) add(hash string, data []byte, verifyHash bool) error {
 	switch {
 	case w.sealed:
 		return errors.New("块卷已封卷，不能继续写入块")
@@ -85,11 +97,16 @@ func (w *BlockWriter) Add(hash string, data []byte) error {
 	if len(data) == 0 {
 		return errors.New("不能写入空块")
 	}
+	if hash == "" {
+		return errors.New("块哈希不能为空")
+	}
 	if int64(len(data)) > w.opts.Blocksize {
 		return fmt.Errorf("块大小 %d 超过配置的块大小 %d", len(data), w.opts.Blocksize)
 	}
-	if actual := core.HashBase64(data); actual != hash {
-		return fmt.Errorf("块哈希不匹配：期望 %s，实际 %s", hash, actual)
+	if verifyHash {
+		if actual := core.HashBase64(data); actual != hash {
+			return fmt.Errorf("块哈希不匹配：期望 %s，实际 %s", hash, actual)
+		}
 	}
 	if _, ok := w.seen[hash]; ok {
 		return fmt.Errorf("块 %s 在本卷中重复写入", hash)
@@ -109,24 +126,6 @@ func (w *BlockWriter) Blocks() []core.BlockRef {
 	out := make([]core.BlockRef, len(w.blocks))
 	copy(out, w.blocks)
 	return out
-}
-
-// Size 返回当前 zip 的压缩后大小。封卷后返回正式卷大小。
-func (w *BlockWriter) Size() int64 {
-	if w.sealed {
-		if w.finalVol != nil {
-			return w.finalVol.Size
-		}
-		return w.sink.size
-	}
-	if w.aborted || w.err != nil {
-		return 0
-	}
-	size, err := w.sink.currentSize()
-	if err != nil {
-		return 0
-	}
-	return size
 }
 
 // ShouldSeal 按“压缩后大小 >= dblock_size - blocksize”判断是否需要封卷。
@@ -175,7 +174,6 @@ func (w *BlockWriter) Seal() (*SealedVolume, error) {
 	vol, err := w.sink.finalize(name)
 	if vol != nil {
 		w.sealed = true
-		w.finalVol = vol
 		return vol, err
 	}
 	if err != nil {

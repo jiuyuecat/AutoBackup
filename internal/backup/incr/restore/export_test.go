@@ -340,6 +340,26 @@ func TestExportZipUnknownType(t *testing.T) {
 	}
 }
 
+// TestExportZipMissingBlockset 大小非 0 但 blockset_id 为空属于索引损坏，
+// 导出必须失败，不能产出空文件。
+func TestExportZipMissingBlockset(t *testing.T) {
+	f := restoreNewFixture(t)
+	f.addFile("ok.txt", []byte("ok"))
+	f.addFileNoBlockset("anomaly.txt", []byte("not stored"))
+	f.build()
+
+	var buf bytes.Buffer
+	_, err := ExportZip(context.Background(), ExportOptions{
+		IndexDir:  f.indexDir,
+		TaskID:    f.task.ID,
+		TargetDir: f.volumeDir,
+		VersionID: f.filesetID,
+	}, &buf)
+	if err == nil || !strings.Contains(err.Error(), "缺少块序列") {
+		t.Fatalf("错误 = %v，期望缺少块序列", err)
+	}
+}
+
 // TestExportZipPreflightErrors 覆盖参数校验、缺失索引库/目录与版本不存在。
 func TestExportZipPreflightErrors(t *testing.T) {
 	std := restoreBuildStandard(t)
@@ -469,7 +489,7 @@ func TestExportZipConcurrent(t *testing.T) {
 func TestExportZipInvalidEntryNames(t *testing.T) {
 	// Windows 与 Unix 对路径分隔符的处理不同；这里只验证与平台无关的
 	// 结构规则，避免测试依赖当前系统的文件名校验。
-	for _, path := range []string{"../evil", "/abs", `C:\evil`, "a//b", "a/../b", "a/./b"} {
+	for _, path := range []string{"../evil", "/abs", "a//b", "a/../b", "a/./b"} {
 		if _, err := normalizeExportPath(path); err == nil {
 			t.Errorf("路径 %q 应被拒绝", path)
 		}

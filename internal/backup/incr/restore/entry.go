@@ -132,9 +132,10 @@ func (r *restoreRun) restoreFile(ctx context.Context, rel, dest string, entry in
 func (r *restoreRun) writeFileContent(ctx context.Context, entry index.FileLookup, w io.Writer) (int64, error) {
 	if entry.BlocksetID == 0 {
 		// 空文件在索引库中没有 blockset（blockset_id=NULL），属于正常情况；
-		// 只有“大小非 0 却没有 blockset”才是数据异常。
+		// 大小非 0 却没有 blockset 说明索引数据已损坏，不能静默创建空文件，
+		// 否则用户会拿到“恢复成功”的 0 字节文件。
 		if entry.Size > 0 {
-			r.warnf("文件 %s 的大小为 %d 但缺少块序列，已创建空文件", entry.Path, entry.Size)
+			return 0, fmt.Errorf("文件大小为 %d 但缺少块序列，无法恢复", entry.Size)
 		}
 		return 0, nil
 	}
@@ -343,7 +344,7 @@ func (r *restoreRun) applyDirMetas() {
 		return di > dj
 	})
 	for _, item := range r.dirMetas {
-		for _, warning := range fsutil.ApplyMeta(item.path, item.meta) {
+		for _, warning := range fsutil.ApplyMetaWithSource(item.path, item.meta, r.fileSet.SourceOS) {
 			r.warnf("恢复目录元数据失败: %v", warning)
 		}
 	}
@@ -356,7 +357,7 @@ func (r *restoreRun) applyFileMeta(dest string, entry index.FileLookup) {
 		r.warnf("解析文件 %s 的元数据失败: %v", entry.Path, err)
 		return
 	}
-	for _, warning := range fsutil.ApplyMeta(dest, meta) {
+	for _, warning := range fsutil.ApplyMetaWithSource(dest, meta, r.fileSet.SourceOS) {
 		r.warnf("恢复元数据失败: %v", warning)
 	}
 }

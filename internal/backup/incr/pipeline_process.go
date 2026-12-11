@@ -26,10 +26,13 @@ func (r *run) processChanges(ctx context.Context) error {
 	sortEntriesByPath(entries)
 
 	r.procTotal = int64(len(entries))
+	r.procBytes = sumFileBytes(entries)
 	r.procDone = 0
 	r.bytesDone = 0
+	r.activeDone = 0
+	lastPath := ""
 	if r.procTotal > 0 {
-		r.setActive("")
+		r.setActive("", true)
 	}
 
 	for _, entry := range entries {
@@ -60,20 +63,15 @@ func (r *run) processChanges(ctx context.Context) error {
 		}
 
 		if pf != nil {
-			if previous, ok := r.previousByPath[entry.Path]; ok {
-				prev := previous
-				pf.previous = &prev
-			}
 			r.staged[entry.Path] = pf
 			r.processed = append(r.processed, pf)
-			if r.added[entry.Path] {
-				r.stagedAdded++
-			} else if r.changed[entry.Path] {
-				r.stagedChanged++
-			}
 		}
 
-		r.setActive(entry.Path)
+		lastPath = entry.Path
+		r.setActive(entry.Path, false)
+	}
+	if r.procTotal > 0 {
+		r.setActive(lastPath, true)
 	}
 	return nil
 }
@@ -156,11 +154,16 @@ func (r *run) writeBlock(ctx context.Context, ref core.BlockRef, data []byte, li
 
 	existing, err := r.db.FindBlock(ctx, ref.Hash, ref.Size)
 	if err == nil {
-		r.blocks[key] = &pendingBlock{id: existing.ID}
-		r.reusedBlocks++
-		return nil
-	}
-	if !errors.Is(err, index.ErrNotFound) {
+		if r.usableBlockVolumes[existing.VolumeID] {
+			r.blocks[key] = &pendingBlock{id: existing.ID}
+			r.reusedBlocks++
+			return nil
+		}
+		// 块记录所在卷文件已不在磁盘上（目标目录被清空/卷丢失）：不能复用，
+		// 记为待迁移，下面按新块写入本次 dblock，封卷时把块记录指到新卷。
+		// 旧 blockset 引用的是同一个块 ID，因此迁移后旧版本也能继续读取。
+		r.repointBlocks[key] = existing.ID
+	} else if !errors.Is(err, index.ErrNotFound) {
 		return fmt.Errorf("查询块 %s 失败: %w", ref.Hash, err)
 	}
 
@@ -179,7 +182,8 @@ func (r *run) writeBlock(ctx context.Context, ref core.BlockRef, data []byte, li
 		r.writer = writer
 	}
 
-	if err := r.writer.Add(ref.Hash, data); err != nil {
+	// 块哈希已由 chunk.Stream 计算；这里跳过 writer 的重复 SHA256。
+	if err := r.writer.AddPrehashed(ref.Hash, data); err != nil {
 		return fmt.Errorf("写入块 %s 到数据卷失败: %w", ref.Hash, err)
 	}
 
@@ -326,6 +330,15 @@ func (r *run) recordVolumes(ctx context.Context, sealed, indexVol *volume.Sealed
 
 	blockIDs := make([]int64, len(blocks))
 	for i, ref := range blocks {
+		// 卷缺失但块记录仍在：复用原块 ID，只把 volume_id 迁到本次新卷，
+		// 避免 (hash,size) 唯一约束冲突，同时修正旧 blockset 的块位置。
+		if existingID, ok := r.repointBlocks[blockKey{hash: ref.Hash, size: ref.Size}]; ok {
+			if err := tx.UpdateBlockVolume(ctx, existingID, blockVolume.ID); err != nil {
+				return nil, err
+			}
+			blockIDs[i] = existingID
+			continue
+		}
 		block := &index.Block{Hash: ref.Hash, Size: ref.Size, VolumeID: blockVolume.ID}
 		if err := tx.InsertBlock(ctx, block); err != nil {
 			return nil, err
@@ -343,11 +356,11 @@ func (r *run) recordVolumes(ctx context.Context, sealed, indexVol *volume.Sealed
 
 	r.createdVolumes = append(r.createdVolumes,
 		createdVolume{
-			dbID:     blockVolume.ID,
-			name:     blockVolume.Name,
-			path:     sealed.Path,
-			kind:     "blocks",
-			blockIDs: blockIDs,
+			dbID:    blockVolume.ID,
+			name:    blockVolume.Name,
+			path:    sealed.Path,
+			kind:    "blocks",
+			indexID: indexVolume.ID,
 		},
 		createdVolume{
 			dbID: indexVolume.ID,
@@ -360,6 +373,7 @@ func (r *run) recordVolumes(ctx context.Context, sealed, indexVol *volume.Sealed
 }
 
 // removeVolumeFile 删除本次写出的卷文件；不存在视为成功，其他错误记 warning。
+// 仍被旧版本引用的卷由 cleanupBlocksVolume 判定后跳过，不会走到这里。
 func (r *run) removeVolumeFile(path string) {
 	if path == "" {
 		return

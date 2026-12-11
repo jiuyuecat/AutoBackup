@@ -39,7 +39,7 @@
 | 6 | 日志保留 `logs/YYYY.M.D_HHMM.log` 与 `[HH:MM:SS] [LEVEL] msg` 格式 |
 | 7 | v1 只备份本地磁盘；不做加密、远端、VSS、USN |
 | 8 | SQLite 驱动固定 `modernc.org/sqlite`；全项目禁止 cgo |
-| 9 | 双端支持 Windows amd64 与 Linux amd64；纯 Go 交叉编译，产出两个可执行文件 |
+| 9 | 双端支持 Windows 与 Linux，覆盖 amd64/arm64/386，另附 Linux ARMv7（`GOARM=7`）；纯 Go 交叉编译，默认构建脚本产出 amd64 两个，其余架构按需单独构建 |
 | 10 | 跨系统恢复双向尽力支持：Windows 备份可在 Linux 恢复，反之亦然；权限/属性按目标系统映射，非法文件名/大小写冲突跳过并汇总报告 |
 | 11 | Linux 保存 mode + uid/gid；root 运行时恢复属主与权限，非 root 只恢复 mode 并告警 |
 | 12 | 备份任务默认无上限并发：到点/手动任务各自独立执行；不提供串行/并行上限设置；同一任务不得并发 |
@@ -50,7 +50,7 @@
 
 | 层 | 选型 | 说明 |
 |---|---|---|
-| 语言 | Go 1.26+ | Windows amd64 + Linux amd64 |
+| 语言 | Go 1.26+ | Windows / Linux：amd64、arm64、386；Linux 另有 ARMv7（`GOARM=7`） |
 | SQLite | `modernc.org/sqlite` | 纯 Go，无 cgo |
 | 压缩 | 标准库 `archive/zip` + `compress/flate` | zip deflate，级别 6 默认 |
 | 哈希 | 标准库 `crypto/sha256` | 块哈希、文件哈希 |
@@ -92,7 +92,7 @@ internal/
       compact.go           compact
       rebuild.go           从卷重建索引
       reconcile/           启动对账
-      verify/              卷与索引一致性校验
+      verifytest/          仅测试用的卷/索引一致性校验参考实现（生产校验走 repair）
       restore/             增量恢复
   logfile/                 文件日志、内存环形缓冲
   state/                   共享状态、SSE 广播
@@ -148,7 +148,8 @@ scripts/                   构建与交叉编译脚本
   {taskid}_{YYYYMMDD_HHMMSS}.dlist.zip     增量版本清单（根目录）
   dblock/{taskid}_b{32hex}.dblock.zip      增量数据卷
   dindex/{taskid}_i{32hex}.dindex.zip      增量索引卷
-  .tmp/                                    增量临时卷（运行时）
+  tmp/                                     增量临时卷（运行时）
+  corrupt-YYYYMMDD_HHMMSS/                 修复时替换下来的坏卷文件（运行时产生）
   orphan-YYYYMMDD_HHMMSS/                  用户显式隔离的未记录卷（运行时产生）
 ```
 
@@ -240,8 +241,9 @@ CREATE TABLE run_history (
 |---|---|---|
 | `web.host` | `0.0.0.0` | 监听地址（默认所有网卡） |
 | `web.port` | `8234` | 端口 |
-| `web.open_browser` | `true` | 保留兼容；v1 不自动打开浏览器，启动日志输出 WebUI 访问地址 |
 | `log.level` | `info` | trace/debug/info/warn/error |
+
+`web.open_browser` 已移除：不再存默认值、不出现在设置 GET/PUT；旧库遗留键在读取层过滤，PUT 传该键返回 400。v1 不自动打开浏览器，启动日志输出 WebUI 访问地址。
 
 时间统一存 RFC3339 UTC 字符串；展示时转本地时间。
 
@@ -351,13 +353,15 @@ CREATE TABLE indexblocklink (
 - 块是全局去重单位；`block(hash,size)` 唯一。
 - blocklist 块也是普通块，存在 `block` 表里；`blocklisthash` 只记录文件 blockset 与 blocklist 块的顺序关系。
 - 不设引用计数字段；删除时按“是否仍被 `blocksetentry` 或 `blocklisthash` 引用”判断存活。
+- migration v2 创建 6 个二级索引：`ix_block_volume(block.volume_id)`、`ix_blocksetentry_block(blocksetentry.block_id)`、`ix_blocklisthash_hash(blocklisthash.hash)`、`ix_filesetentry_file(filesetentry.file_id)`、`ix_filelookup_blockset(filelookup.blockset_id)`、`ix_deletedblock_volume(deletedblock.volume_id)`，避免对账/删除时的 correlated SCAN。
 
 ## 7. 备份格式
 
 ### 7.1 全量任务
 
-- 文件名：`{taskid}_{YYYYMMDD_HHMMSS}.zip`（本地时间）。
+- 文件名：`{taskid}_{YYYYMMDD_HHMMSS}.zip`（本地时间）；严格正则 `^{taskid}_\d{8}_\d{6}(?:_\d+)?\.zip$`，任务 ID 前缀重叠的其他任务 zip 与 `*_notes.zip` 不作为本任务版本。
 - 同秒冲突：已存在时追加 `_2`、`_3`，如 `dfk_20261208_030000_2.zip`。
+- 任务锁：`Run` 在预检前获取 `{data-dir}/locks/{taskid}.lock`，持有到保留清理结束；启动清理与独立维护同样取锁，取不到则跳过并告警。
 - 临时文件：`{zipname}.tmp`，写完 `fsync` 后原子改名为正式文件（Windows 失败重试/退避）。
 - zip 内容：文件条目使用相对路径、`/` 分隔；目录条目不写（保持原项目行为）；文件 mtime 保留；通过 `zip.FileHeader.SetMode` 写入权限位（Linux 恢复时应用，Windows 忽略）。
 - 符号链接：跟随（与原项目一致）；必须记录已访问目录的 inode/文件 ID，避免循环和重复遍历。
@@ -374,7 +378,7 @@ CREATE TABLE indexblocklink (
 | 索引卷 | `{taskid}_i{32位小写hex}.dindex.zip` | `{target}/dindex/` | `manifest.json` + `vol/<dblock名>.json` + `list/<hash>` |
 | 清单卷 | `{taskid}_{YYYYMMDD_HHMMSS}.dlist.zip` | `{target}/` | `manifest.json` + `fileset.json` + `filelist.json` |
 
-临时目录：`{target}/.tmp/`；卷写入顺序为“临时文件 → fsync → 原子改名到类型子目录 → 索引库提交”。成功运行结束后删除空 `.tmp/`。
+临时目录：`{target}/tmp/`；卷写入顺序为“临时文件 → fsync → 原子改名到类型子目录 → 索引库提交”。运行结束（成功、无变化、失败、取消）及修复作业结束后尝试删除空 `tmp/`，非空目录保留。旧版本遗留的 `.tmp/` 会在启动对账或下次运行时优先改名为 `tmp/`；两者同时存在时只删除空的旧目录。
 
 #### manifest.json
 
@@ -492,11 +496,13 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 
 1. **预检**：源目录存在；目标目录不存在时创建（0755），存在时必须可写；任务未在运行；获取任务锁。
 2. **扫描**：递归遍历源目录，应用深度、include/exclude 文件正则与 exclude_dir 文件夹规则；命中 exclude_dir 的目录整棵子树不扫描；统计文件数、总字节数；读取失败的文件记 warning 并跳过。
-3. **压缩**：再次遍历，按相同规则流式写入 `.tmp` zip；每写一个文件更新进度；文件被占用/无权限时跳过并 warning。
+3. **压缩**：再次遍历收集文件清单，按文件并行压缩（单个任务内 worker 数 = CPU 核数，多任务并发时各自使用全部核）；压缩结果由单一写线程按遍历顺序写入 `.tmp` zip。单任务并行压缩缓冲上限 128 MiB，原始大小超过 64 MiB 的文件改为由写线程流式顺序压缩。每写一个文件更新进度；文件被占用/无权限时跳过并 warning。
 4. **落盘**：关闭 zip、`fsync`、原子改名为正式文件。
 5. **清理**：`auto_delete` 开启时按 mtime 保留最新 `keep_count` 个；记录本次运行到 `run_history`。
 6. **取消**：任意阶段收到取消 → 关闭 zip、删除 `.tmp`、状态 `cancelled`；不影响已有备份。
 7. **启动清理**：删除 `<target>/{taskid}_*.zip.tmp`；执行一次 keep_count 清理。
+
+并行压缩使用预压缩条目写回（`zip.Writer.CreateRaw`），条目内容、名称、mtime、权限位、压缩级别与顺序压缩一致；每个任务独立使用 128 MiB 缓冲上限，内存峰值不随单个备份的总大小增长（多个全量任务并发时各自独立计数）。
 
 日志节奏（与原项目一致）：
 
@@ -517,9 +523,12 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 ### 9.1 预检
 
 - 打开/创建索引库；校验 `blocksize`、`hash_algorithm`、`format_version` 与库中记录一致；不一致直接报错，不猜测。
-- 校验源目录存在、目标目录可写、任务锁可用。
+- 校验源目录存在、目标目录可写、任务锁可用。目标目录不存在时：索引库没有版本则创建；索引库已有版本则视为备份盘未挂载或路径错误，直接报错并清理刚创建的空目录。
 - 读取上一个 `fileset`（最新版本）及其 `filesetentry`，建立 `path → filelookup` 映射。
-- 清理 `<target>/.tmp` 下本任务的残留临时卷（单实例前提下）。
+- 核对上一版本引用的 dblock 卷是否仍在目标目录：
+  - 全部存在 → 复用旧版本，按正常增量流程；
+  - 任一缺失 → 本次重新基线：忽略上一版本的 `filelookup`/`blockset` 复用，所有文件重新读取切块；块查重只复用所属卷文件仍存在的块，缺失卷里的块重新上传并把 `block.volume_id` 改挂到新卷；成功后生成完整新版本，并在 warning 中记录缺少的卷数与示例。旧版本记录保留，但恢复会因缺卷失败。
+- 清理 `<target>/tmp` 下本任务的残留临时卷（单实例前提下）。
 
 ### 9.2 扫描与变化检测
 
@@ -540,13 +549,14 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 
 1. 打开文件，按 `blocksize` 顺序切块；同时计算完整文件 SHA256。
 2. 对每块计算 SHA256；查 `block(hash,size)`：
-   - 命中 → 复用 `block.id`，不写数据。
+   - 命中且块所属 dblock 卷文件仍存在 → 复用 `block.id`，不写数据。
+   - 命中但所属卷文件已缺失（重新基线场景）→ 重新上传，提交时用 `UpdateBlockVolume` 把该块记录改挂到新卷。
    - 未命中 → 写入当前 dblock writer；记录待提交的块。
 3. 多块文件：生成 blocklist 流，按 `blocksize` 切分，将每个 blocklist 块按普通块处理（查重/写入），并在 `blocklisthash` 记录顺序。
 4. 文件级去重：查 `blockset(full_hash,length)`；命中则复用 `blockset.id`（即使路径/元数据不同）。
 5. 写入/复用 `filelookup`，加入本次 fileset 的待写列表。
 
-并发：文件读取/哈希/压缩用 worker pool（默认 `min(4, GOMAXPROCS/2)`），但 dblock 写入、索引库写入、fileset 组装保持单写者。
+增量文件处理为串行（当前没有 worker pool），dblock 写入、索引库写入、fileset 组装保持单写者；Chunker 复用读取缓冲避免逐文件分配。
 
 ### 9.4 封卷
 
@@ -595,18 +605,18 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 
 ### 10.3 compact
 
-触发条件（满足任一）：
+触发条件（按优先级，命中前两项时本次不混用小卷合并）：
 
-- 某个 dblock 的存活块数为 0；
-- 总浪费空间比例 ≥ `threshold`（默认 25%），且至少 2 个 dblock 有浪费；
-- 小卷（压缩后 < `dblock_size/5`）总大小 > `dblock_size`，或数量 > 20（v1 暂未实现，留待后续版本）。
+1. 某个 dblock 的存活块数为 0；
+2. 总浪费空间比例 ≥ `threshold`（默认 25%），且至少 2 个 dblock 有浪费；
+3. 小卷合并：卷内块原始总大小 < `dblock_size/10` 且有存活块的 dblock 至少 50 个。
 
-执行：
+执行（浪费重写与小卷合并共用同一顺序）：
 
-1. 读取有浪费的 dblock 中仍被 `block` 表引用的块，写入新 dblock（按原块大小与 dblock 策略）。
-2. 写新 dindex；事务插入新卷与块记录，更新 `block.volume_id`。
-3. 删除旧的 dblock/dindex 文件与 `remotevolume` 行、`indexblocklink`、`deletedblock` 中对应记录。
-4. 全程使用临时文件 + 原子改名；中断后旧卷仍完整，下次对账可继续。
+1. 读取待处理 dblock 中仍被 `block` 表引用的块，写入新 dblock（按当前 `dblock_size` 封卷，块 hash/size 不变）；小卷合并允许把多个旧卷的块装入同一个新卷。
+2. 写新 dindex；单个事务登记新卷与 `indexblocklink`，用 `UpdateBlockVolumes` 批量迁移 `block.volume_id`，并删除旧卷记录、`deletedblock` 记录。
+3. 事务提交后才删除旧的 dblock/dindex 文件；提交前失败或取消只清理本次新卷，旧卷与索引保持不变。
+4. 全程使用临时文件 + 原子改名；删除旧文件前先释放读句柄，避免 Windows 上文件被占用。
 
 v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions` + `keep_time`。
 
@@ -638,13 +648,14 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 程序启动时对每个增量任务执行：
 
-1. 删除 `<target>/.tmp` 下本任务的残留临时卷。
+1. 删除 `<target>/tmp` 下本任务的残留临时卷。
 2. 扫描目标目录中的卷文件，与 `remotevolume` 对比：
-   - DB 有记录、磁盘缺失 → 标记 `state=missing`，日志 error；该任务下次备份前提示。
+   - DB 有记录、磁盘缺失 → 标记 `state=missing`，日志 error；磁盘文件重新出现且大小匹配（或记录 size=0）时在同一事务里批量改回 `uploaded`。
    - 磁盘有文件、DB 无记录 → 记录 warning，不自动删除（可能来自中断的运行）；提供后续 `verify` 命令处理。
-3. 清理逻辑孤儿：`block` 行若既不被 `blocksetentry` 引用，也不匹配任何 `blocklisthash.hash` → 移到 `deletedblock`。
+3. 清理逻辑孤儿：`block` 行若既不被 `blocksetentry` 引用，也不匹配任何 `blocklisthash.hash` → 按 500 个一批移到 `deletedblock`。
 4. `remotevolume.state=temporary` 的行：删除对应记录与临时文件。
-5. 全量任务：删除 `{taskid}_*.zip.tmp`，执行 keep_count 清理；目标目录不存在时跳过。
+5. 全部处理结束后尝试删除空的 `<target>/tmp`（`os.Remove`，非空忽略），用于 pending 清单清空后的收尾。
+6. 全量任务：删除 `{taskid}_*.zip.tmp`，执行 keep_count 清理；目标目录不存在时跳过。
 
 ## 13. 日志规范
 
@@ -698,9 +709,12 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 ### 14.3 API
 
 统一前缀 `/api`，JSON，`Cache-Control: no-store`。成功 `{"ok":true,...}`，失败 `{"ok":false,"error":"..."}`。
+所有非 GET/HEAD/OPTIONS 的 `/api` 请求做同源校验：`Sec-Fetch-Site: cross-site` 或 Origin/Referer 的 host 与请求 Host 不一致时返回 403；无 Origin/Referer 的 curl/脚本请求保留可用（自用/内网部署场景）。
+内部错误统一返回 500 + 通用中文提示，原始错误只写日志；校验/冲突/未找到分别返回 400/409/404。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
+| GET | `/api/version` | 版本信息 |
 | GET | `/api/state` | 全量状态快照 |
 | GET | `/api/events` | SSE 状态流（0.5s 或事件触发） |
 | GET | `/api/system` | 进程与机器资源信息（启动时间、uptime、数据目录、监听地址、Go 运行时、CPU/内存、网络收发速率、任务/警告计数） |
@@ -714,11 +728,12 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | POST | `/api/tasks/run` | 批量运行 |
 | POST | `/api/tasks/cancel` | 批量取消 |
 | GET | `/api/tasks/{id}/versions` | 增量版本列表 |
-| GET | `/api/tasks/{id}/files` | 版本文件树（`version`、`path`） |
+| GET | `/api/tasks/{id}/files` | 版本文件树（`version`、`path`）；按当前目录的直接子项分页，`total` 为子项数、`records_total` 为含所有层级的记录数 |
 | GET | `/api/tasks/{id}/export` | 导出单个版本为 zip（全量 `version` / 增量 `version_id`） |
 | POST | `/api/tasks/{id}/restore` | 启动恢复任务 |
 | POST | `/api/restore/scan` | 扫描自定义备份目录，返回可继续使用的恢复源 |
 | GET | `/api/restore/{jobid}` | 恢复进度 |
+| POST | `/api/restore/{jobid}/cancel` | 取消恢复/导出作业 |
 | POST | `/api/repair/{jobid}/cancel` | 取消校验/修复作业 |
 | GET | `/api/repair/{jobid}` | 校验/修复作业进度与报告 |
 | POST | `/api/tasks/{id}/repair` | 启动增量任务校验/修复（`mode=verify|repair`） |
@@ -746,9 +761,10 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 主页任务详情里的“校验与修复”只对 incremental 任务开放。作业串行执行，开始前暂停调度器、等待运行中的备份并获取任务锁。
 任务正在备份或排队时拒绝开启校验修复（HTTP 409），前端对应按钮同时禁用；校验修复也不会与恢复作业并发执行同一任务。
 
-- `mode=verify`：只读校验，不改任何卷或索引库。
-- `mode=repair`：先校验，再重建缺失/损坏的 dindex 与 dlist；对坏 dblock，保留仍可读的块，并从源目录重新切块补回哈希匹配的块，写入新 dblock/dindex，更新索引库映射。
-- 报告列出坏卷、受影响文件/版本、已恢复块、未恢复块和不可恢复文件；无法从源目录找回的历史块不会被伪造为成功。
+- `mode=verify`：只读校验，不改任何卷或索引库；索引库不存在时返回不可用错误，绝不新建空库。
+- `mode=repair`：先校验，再重建缺失/损坏的 dindex 与 dlist；校验 dblock 时同时检查 manifest 与整体大小/哈希，块可读但索引记录陈旧时重算并更新 `remotevolume`；对坏 dblock，汇总所有坏卷的缺失块后只扫一次源目录，按哈希补回并写入新卷。
+- 报告列出坏卷、受影响文件/版本、已恢复块、未恢复块和不可恢复文件；无法从源目录找回的历史块不会被伪造为成功。manifest 缺失/损坏且无法自动修复的卷单列在 `unrepairable_volumes` 并写入 Errors，不再反复报坏。Warnings/Errors 最多保留 500 条并附截断计数。被替换下来的坏/陈旧卷文件移动到 `{target}/corrupt-YYYYMMDD_HHMMSS/` 保留，不再留在 dblock/dindex 布局中；历史遗留的 `*.corrupt-*` 文件在未记录卷分析中忽略。
+- `internal/backup/incr/verifytest` 是仅测试使用的参考校验实现；生产校验统一走 repair 引擎。
 
 作业状态与报告通过 `/api/repair/{jobid}` 轮询；取消只终止后续处理，已提交的卷和索引事务保持原子一致。
 
@@ -756,12 +772,18 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 写卷顺序是“卷文件原子改名 → 索引库事务提交”，进程被强杀、索引库被重建或旧任务残留都可能在目标目录留下索引库没有记录的卷。处理规则：
 
-- 启动对账不再逐文件刷 WARN，改为每个任务一条汇总（数量、dlist/dblock/dindex 分布、总大小）。
-- 写卷前把“已落盘、尚未记账”的卷名写入 `{target}/.tmp/{taskid}.pending.json`；正常提交后移除。启动对账读取该清单，删除仍未被索引库记录的残留（已记账或文件名不合法的条目跳过），并删除清单。该清单是唯一会被自动删除的未记录卷来源。
-- `GET /api/tasks/{id}/orphans` 只读分析，返回 `items`、`by_type`、`total_size`、`recoverable`（未记录 dlist 数量）与 `blocked_reason`。
+- 启动对账不再逐文件刷 WARN，改为每个任务一条汇总（数量、dlist/dblock/dindex 分布、总大小）。对账处理结束（pending 清单清空后）会尝试删除空的 `{target}/tmp`；目录不存在、非空或不是目录时保留。旧版本遗留的 `.tmp` 会优先迁移为 `tmp`。
+- 写卷前把“已落盘、尚未记账”的卷名写入 `{target}/tmp/{taskid}.pending.json`；正常提交后移除。启动对账读取该清单，删除仍未被索引库记录的残留（已记账或文件名不合法的条目跳过），并删除清单。该清单是唯一会被自动删除的未记录卷来源。备份/修复运行结束时（成功、无变化、失败、取消）同样尝试删除空的 `tmp`，非空目录保留。
+- `GET /api/tasks/{id}/orphans` 只读分析，返回 `items`、`others`、`by_type`、`total_size`、`others_size`、`recoverable`（未记录 dlist 数量）与 `blocked_reason`。每个条目包含 `name`、`rel`、`type`、`size`，`rel` 始终是相对目标目录的路径（根文件就是文件名，dblock/dindex 形如 `dblock/x.dblock.zip`）。分类规则：
+  - 正式未记录卷（`items`）：文件名能被 `volume.Classify` 识别、匹配本任务前缀，且实际位于 `volume.SubdirForVolume` 给出的子目录（根目录只认 dlist，`dblock/` 只认 dblock，`dindex/` 只认 dindex），同时索引库未记录。
+  - 其他文件（`others`）：根目录、`dblock/`、`dindex/` 下其余全部普通文件，包括其他任务卷、命名不合法、放错子目录的卷和普通文件；`type` 能识别卷类型时保留 `dlist`/`dblock`/`dindex`，否则为 `other`。已记录名字出现在错误子目录时属于磁盘上的错位副本，也进入 `others`（不因名字已记录而忽略）。历史遗留的 `*.corrupt-*` 文件是修复隔离产物，分析时直接忽略。
+  - `by_type`、`total_size`、`recoverable`、`blocked_reason` 只统计 `items`；`others_size` 是 `others` 的总大小。
 - `POST /api/tasks/{id}/rebuild` 调用 `rebuild` 引擎：在 `index/.{taskid}.rebuild-{jobid}.db` 生成新库，成功后旧库（含 `-wal/-shm/-journal`）改名为 `{taskid}.db.bak-YYYYMMDD_HHMMSS`，再原子启用新库；失败或取消不动旧库。目标目录中的所有 dlist 版本都会被恢复。
-- `POST /api/tasks/{id}/orphans/cleanup`：`mode=quarantine` 把未记录卷移入 `{target}/orphan-YYYYMMDD_HHMMSS/`（可手动还原），`mode=delete` 彻底删除。请求体可带 `allow_dlist=true` 表示用户已确认连同未记录 dlist 一起处理；不带该字段且存在未记录 dlist 时返回 409。
-- 只存在未记录 dblock/dindex（没有 dlist）时无法重建索引，界面只提供隔离/删除；存在 dlist 时同时提供“尝试重建 / 仅移动到隔离目录 / 删除多余的”三个选项。
+- `POST /api/tasks/{id}/orphans/cleanup`：`mode=quarantine` 把目标移入 `{target}/orphan-YYYYMMDD_HHMMSS/`（可手动还原），`mode=delete` 彻底删除。隔离保留相对目录结构（`orphan-<时间戳>/dblock/x.dblock.zip`，根文件仍是 `orphan-<时间戳>/x.dlist.zip`），需要时创建父目录；删除模式删除 `rel` 指向的实际文件。请求体字段与选择语义：
+  - `names`：只处理点名的 `items`（卷名）；为空且 `others` 也为空时处理全部 `items`（受 dlist 保护约束）。
+  - `others`：只处理 `report.others` 中精确匹配的 `rel`；`names` 为空时只处理这些文件，绝不顺带处理 `items`；`names` 非空时可同时带 `others`。客户端传来的未知 `rel` 一律跳过（服务端只使用本次分析结果，防止路径穿越）。
+  - 两种选择都为空（或全部跳过）时返回 409（`ErrNothingToClean`）。`allow_dlist=true` 表示用户已确认连同未记录 dlist 一起处理；本次会处理 `items`（点了 `names`，或两者都为空）且存在未记录 dlist 时，不带该字段返回 409；只处理 `others` 时不受 dlist 保护约束。
+- 只存在未记录 dblock/dindex（没有 dlist）时无法重建索引，界面只提供隔离/删除；存在 dlist 时同时提供“尝试重建 / 仅移动到隔离目录 / 删除”三个选项。
 - 卷名严格校验：dblock `_b{32 位小写 hex}`、dindex `_i{32 位小写 hex}`、dlist `_YYYYMMDD_HHMMSS[_N]`。对账、重建、未记录卷分析、pending 清理统一使用 `volume.MatchTaskName`；同秒冲突的 `_N` dlist 必须被识别。
 - 三个接口都要求 incremental 任务空闲：任务运行/排队时分别返回 409；重建与清理作业与校验/修复共用串行队列、调度器暂停和任务锁。
 
@@ -779,6 +801,8 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 }
 ```
 
+`read_speed` / `write_speed` 由 `state.Bus.UpdateActive` 按两次进度采样的 `bytes_done` / `bytes_written` 增量计算，带指数平滑；阶段变化时归零。全量写速按 zip 压缩后字节、增量写速按上传到 dblock 的块字节统计，恢复任务读写按已恢复字节统计；系统状态页的“源读取”直接汇总当前运行任务的 `read_speed`。
+
 ## 15. 恢复
 
 提交恢复前必须确认：
@@ -791,7 +815,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 - 列出 `<target>/{taskid}_*.zip`，按 mtime 倒序。
 - 选择 zip → 解压到目标目录；冲突策略：`overwrite` / `skip` / `rename`。
-- 路径安全：拒绝绝对路径、`..`、Windows 盘符、UNC；转换成本机路径后用 `filepath.IsLocal` 校验，解压后路径必须位于目标目录内。
+- 路径安全：**归档条目名**拒绝绝对路径、`..`、Windows 盘符、UNC；由 `fsutil.NormalizeArchiveName` 按平台规范化（Windows 把 `\` 视为分隔符，Linux 保留 `\` 作为文件名字符）后，再转本机路径并用 `filepath.IsLocal` 校验，解压后路径必须位于目标目录内。恢复**目标目录**本身在 Windows 可为盘符/UNC/长路径，由前端按绝对路径规则校验。
 - 恢复文件 mtime；目录按需创建。
 
 ### 15.2 增量恢复
@@ -808,8 +832,8 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 7. 恢复任务进入队列且优先于备份；进度通过 `/api/events` 推送。
 
 ### 15.3 跨平台恢复规则
-- 路径：清单内 `/` 转本机分隔符，再用 `filepath.IsLocal` 校验；拒绝绝对路径、`..`、盘符、UNC。
-- Windows：额外检查保留名（`CON/NUL/COM1...`）、非法字符、结尾点/空格、260 字符长路径；对本次恢复涉及的文件检测大小写冲突（`strings.EqualFold`）。
+- 路径：清单内 `/` 转本机分隔符（Windows 把 `\` 视为分隔符，Linux 保留 `\` 作为文件名字符），再用 `filepath.IsLocal` 校验；拒绝绝对路径、`..`、UNC；盘符只在 Windows 拒绝，Linux 允许 `C:foo` 形式的合法文件名。
+- Windows：额外检查保留名（`CON/NUL/COM1...`）、非法字符、结尾点/空格、260 字符长路径；对本次恢复涉及的文件检测大小写冲突（`strings.EqualFold`），祖先目录大小写冲突同样跳过并告警。
 - Linux：检查单段文件名长度、非 UTF-8 字节；非法项跳过并写入恢复报告。
 - 元数据映射：
 
@@ -962,22 +986,29 @@ npm run build
 
 # Windows amd64
 $env:GOOS="windows"; $env:GOARCH="amd64"
-go build -trimpath -ldflags "-s -w" -o bin/autobackup_windows_amd64.exe ./cmd/autobackup
+go build -trimpath -ldflags "-s -w" -o bin/autobackup_win_x64.exe ./cmd/autobackup
 
 # Linux amd64
 $env:GOOS="linux"; $env:GOARCH="amd64"
-go build -trimpath -ldflags "-s -w" -o bin/autobackup_linux_amd64 ./cmd/autobackup
+go build -trimpath -ldflags "-s -w" -o bin/autobackup_linux_x64 ./cmd/autobackup
 ```
 
 ```bash
 # Linux / Git Bash 等价命令
-GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/autobackup_windows_amd64.exe ./cmd/autobackup
-GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/autobackup_linux_amd64 ./cmd/autobackup
+GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/autobackup_win_x64.exe ./cmd/autobackup
+GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/autobackup_linux_x64 ./cmd/autobackup
+
+# 按需交叉编译的其它架构（CGO_ENABLED=0）
+CGO_ENABLED=0 GOOS=windows GOARCH=arm64       go build -trimpath -o bin/autobackup_win_arm64.exe ./cmd/autobackup
+CGO_ENABLED=0 GOOS=linux   GOARCH=arm64       go build -trimpath -o bin/autobackup_linux_arm64 ./cmd/autobackup
+CGO_ENABLED=0 GOOS=windows GOARCH=386         go build -trimpath -o bin/autobackup_win_x86.exe ./cmd/autobackup
+CGO_ENABLED=0 GOOS=linux   GOARCH=386         go build -trimpath -o bin/autobackup_linux_x86 ./cmd/autobackup
+CGO_ENABLED=0 GOOS=linux   GOARCH=arm GOARM=7 go build -trimpath -o bin/autobackup_linux_arm32v7 ./cmd/autobackup
 ```
 
 - `internal/version` 由 ldflags 注入：`Version`、`Commit`、`BuildDate`。
 - `web/dist` 提交到仓库，保证 `go build` 不依赖 npm。
-- 发布产物：`bin/autobackup_windows_amd64.exe`、`bin/autobackup_linux_amd64`，附 `deploy/` 下的 systemd unit 与 Windows 服务安装说明。
+- 发布产物：`bin/` 下上述七个平台单文件，附 `deploy/` 下的 systemd unit 与 Windows 服务安装说明。
 - 后续需要 Linux arm64 时，只需增加 `GOOS=linux GOARCH=arm64` 构建目标，不改代码。
 
 ## 19. 编码约定
@@ -988,7 +1019,7 @@ GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/autobackup_
 - 文件写入统一 `writeTemp + fsync + rename`；路径用 `filepath`，zip/清单内用 `/`。
 - 平台差异只允许出现在 `internal/fsutil` 的 build tag 文件中；业务包不得 import `syscall` 或直接判断 `runtime.GOOS`。
 - 时间统一 `mtime_ns`（int64）；内部时区 UTC，展示用本地时间。
-- 路径进入清单前必须校验：相对路径、`/` 分隔、无 `..`、无盘符/UNC、无 NUL。
+- 路径进入清单前必须校验：相对路径、`/` 分隔、无 `..`、无盘符/UNC、无 NUL；盘符检查只在 Windows 生效（`fsutil.HasDriveLetter`），Linux 允许 `C:foo` 这类合法文件名。
 - SQLite 查询参数化；事务边界清晰；禁止在事务中做磁盘 IO。
 - 日志不要打印敏感信息（v1 无凭据）。
 - 测试不依赖真实时钟：注入 clock 或使用可配置的 now 函数；平台相关测试用 build tag 分开。

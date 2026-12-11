@@ -39,11 +39,11 @@ func TestOpenCreatesParentDirectoryAndSchema(t *testing.T) {
 
 	ctx := context.Background()
 	var version int
-	if err := d.db.QueryRowContext(ctx, `SELECT version FROM schema_migrations`).Scan(&version); err != nil {
+	if err := d.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("读取 schema_migrations 失败: %v", err)
 	}
-	if version != 1 {
-		t.Fatalf("迁移版本 = %d，期望 1", version)
+	if version != 2 {
+		t.Fatalf("迁移版本 = %d，期望 2", version)
 	}
 
 	wantTables := []string{
@@ -106,20 +106,20 @@ func TestOpenIsIdempotentAndKeepsConfig(t *testing.T) {
 	}
 	defer func() { _ = d2.Close() }()
 
-	value, err := d2.GetConfig(ctx, "blocksize")
+	values, err := d2.GetConfigMap(ctx)
 	if err != nil {
 		t.Fatalf("重新打开后读取配置失败: %v", err)
 	}
-	if value != "1048576" {
-		t.Fatalf("blocksize = %q，期望 %q", value, "1048576")
+	if values["blocksize"] != "1048576" {
+		t.Fatalf("blocksize = %q，期望 %q", values["blocksize"], "1048576")
 	}
 
 	var count int
 	if err := d2.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("统计迁移记录失败: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("迁移记录数 = %d，期望 1（重复打开不得重复应用迁移）", count)
+	if count != 2 {
+		t.Fatalf("迁移记录数 = %d，期望 2（重复打开不得重复应用迁移）", count)
 	}
 }
 
@@ -205,8 +205,12 @@ func TestTransactionRollbackAndCommit(t *testing.T) {
 		t.Fatalf("回滚事务失败: %v", err)
 	}
 
-	if _, err := d.GetConfig(ctx, "rolled_back"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("回滚后配置仍存在，错误 = %v", err)
+	values, err := d.GetConfigMap(ctx)
+	if err != nil {
+		t.Fatalf("回滚后读取配置失败: %v", err)
+	}
+	if _, ok := values["rolled_back"]; ok {
+		t.Fatal("回滚后配置仍存在")
 	}
 	if _, err := d.GetVolume(ctx, volume.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("回滚后卷仍存在，错误 = %v", err)
@@ -222,12 +226,12 @@ func TestTransactionRollbackAndCommit(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("提交事务失败: %v", err)
 	}
-	value, err := d.GetConfig(ctx, "committed")
+	values, err = d.GetConfigMap(ctx)
 	if err != nil {
 		t.Fatalf("提交后读取配置失败: %v", err)
 	}
-	if value != "yes" {
-		t.Fatalf("配置值 = %q，期望 yes", value)
+	if values["committed"] != "yes" {
+		t.Fatalf("配置值 = %q，期望 yes", values["committed"])
 	}
 
 	if err := tx.Rollback(); err == nil {
@@ -237,19 +241,20 @@ func TestTransactionRollbackAndCommit(t *testing.T) {
 
 func TestAPIMethodsOnDBAndTx(t *testing.T) {
 	required := []string{
-		"GetConfig", "SetConfig", "GetConfigMap",
+		"SetConfig", "GetConfigMap",
 		"InsertVolume", "GetVolume", "GetVolumeByName", "ListVolumes",
 		"UpdateVolumeState", "DeleteVolume",
 		"InsertFileSet", "GetFileSet", "LatestFileSet", "ListFileSets", "DeleteFileSet",
 		"InsertFileLookup", "FindFileLookup", "ListFileLookupsByFileSet",
 		"DeleteOrphanFileLookups",
-		"InsertFileSetEntry", "ListFileSetEntries", "DeleteFileSetEntries",
-		"InsertBlockSet", "FindBlockSet", "GetBlockSet", "GetBlockSetContents", "DeleteBlockSet",
+		"InsertFileSetEntry", "DeleteFileSetEntries",
+		"InsertBlockSet", "FindBlockSet", "GetBlockSet", "GetBlockSetContents",
 		"InsertBlockSetEntry", "ListBlockSetEntries",
 		"InsertBlock", "FindBlock", "GetBlock", "ListBlocksByVolume",
-		"UpdateBlockVolume", "DeleteBlock", "ListUnreferencedBlocks",
+		"UpdateBlockVolume", "UpdateBlockVolumes", "DeleteBlock", "DeleteBlocksByIDs", "ListUnreferencedBlocks",
+		"ListBlockVolumeNamesByFileSet",
 		"InsertBlockListHash", "ListBlockListHashes",
-		"InsertDeletedBlock", "InsertIndexBlockLink", "ListIndexBlockLinks",
+		"InsertDeletedBlockIgnore", "InsertIndexBlockLink", "ListIndexBlockLinks",
 	}
 	for _, target := range []struct {
 		name string
@@ -324,4 +329,14 @@ func insertTestBlock(t *testing.T, d *DB, hash string, size, volumeID int64) *Bl
 		t.Fatalf("插入测试块 %q 失败: %v", hash, err)
 	}
 	return b
+}
+
+// testCountRows 执行 COUNT/标量查询，供已删除 DAO 的替代断言使用。
+func testCountRows(t *testing.T, d *DB, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := d.db.QueryRowContext(context.Background(), query, args...).Scan(&n); err != nil {
+		t.Fatalf("执行测试查询失败: %v", err)
+	}
+	return n
 }

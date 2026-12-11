@@ -13,8 +13,9 @@ import (
 
 // normalizeRelPath 按清单约定校验版本内的相对路径。
 //
-// 规则（DEVELOPMENT 15.2/15.3）：以 '/' 分隔、不得为空、绝对路径、盘符、
-// UNC、反斜杠、NUL、'.'/'..' 段；每段还要通过 fsutil.IsValidName（Windows
+// 先用 fsutil.NormalizeArchiveName 按平台规范化：Windows 上反斜杠视为
+// 分隔符，Linux 上反斜杠是合法文件名字符（与全量恢复一致）。随后校验
+// NUL、绝对路径、盘符、空段、'.'/'..' 与每段 fsutil.IsValidName（Windows
 // 保留名/非法字符/结尾点空格，Linux 非 UTF-8/超长）。返回规范化后的
 // '/'-分隔相对路径。
 func normalizeRelPath(path string) (string, error) {
@@ -24,13 +25,11 @@ func normalizeRelPath(path string) (string, error) {
 	if strings.ContainsRune(path, 0) {
 		return "", errors.New("路径包含 NUL 字符")
 	}
-	if strings.Contains(path, `\`) {
-		return "", errors.New(`路径包含反斜杠，清单必须使用 "/" 分隔`)
-	}
+	path = fsutil.NormalizeArchiveName(path)
 	if strings.HasPrefix(path, "/") {
 		return "", errors.New("路径不能是绝对路径")
 	}
-	if len(path) >= 2 && path[1] == ':' {
+	if fsutil.HasDriveLetter(path) {
 		return "", errors.New("路径不能包含盘符")
 	}
 
@@ -103,15 +102,43 @@ func (r *restoreRun) applyDirRemap(rel string) string {
 // caseConflict 在大小写不敏感的目标上检测同一批恢复条目内的路径冲突。
 // 先处理的条目保留，后来者报告冲突；Windows 的 EqualFold 与 ToLower 在
 // 文件名常用字符上等价。
+//
+// 冲突检测必须覆盖每一级祖先目录：Linux 备份可以同时包含 Dir/a 与 dir/b，
+// 目标为 Windows 时两者会落进同一个目录；只比较完整路径会把 dir/b 静默
+// 写进 Dir。任一前缀折叠后与已登记前缀不同即视为冲突。
 func (r *restoreRun) caseConflict(rel string) (string, bool) {
 	if !r.caseInsensitive {
 		return "", false
 	}
-	folded := strings.ToLower(rel)
-	if original, ok := r.seenFold[folded]; ok {
-		return original, true
+
+	segments := strings.Split(rel, "/")
+	prefixes := make([]string, len(segments))
+	prefix := ""
+	for i, segment := range segments {
+		if i == 0 {
+			prefix = segment
+		} else {
+			prefix += "/" + segment
+		}
+		prefixes[i] = prefix
 	}
-	r.seenFold[folded] = rel
+
+	for i, item := range prefixes {
+		original, ok := r.seenFold[strings.ToLower(item)]
+		if !ok {
+			continue
+		}
+		// 祖先目录同名（大小写完全一致）是正常路径；完整路径重复仍按冲突处理。
+		if original != item || i == len(prefixes)-1 {
+			return original, true
+		}
+	}
+	for _, item := range prefixes {
+		folded := strings.ToLower(item)
+		if _, ok := r.seenFold[folded]; !ok {
+			r.seenFold[folded] = item
+		}
+	}
 	return "", false
 }
 

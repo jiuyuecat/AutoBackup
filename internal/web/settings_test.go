@@ -32,7 +32,11 @@ func decodeSettings(t *testing.T, rec *httptest.ResponseRecorder) settingsBody {
 }
 
 func TestSettingsGetDefaults(t *testing.T) {
-	srv, _ := newStoreEnv(t)
+	srv, store := newStoreEnv(t)
+	// 模拟旧库遗留键：GET 不应把它返回给前端。
+	if err := store.SetSetting(t.Context(), "web.open_browser", "true"); err != nil {
+		t.Fatalf("写入遗留设置失败: %v", err)
+	}
 	rec := doRequest(srv, http.MethodGet, "/api/settings")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
@@ -46,15 +50,17 @@ func TestSettingsGetDefaults(t *testing.T) {
 		t.Fatal("ok 应为 true")
 	}
 	want := map[string]string{
-		"web.host":         "0.0.0.0",
-		"web.port":         "8234",
-		"web.open_browser": "true",
-		"log.level":        "info",
+		"web.host":  "0.0.0.0",
+		"web.port":  "8234",
+		"log.level": "info",
 	}
 	for key, value := range want {
 		if body.Settings[key] != value {
 			t.Errorf("设置 %s = %q，期望 %q", key, body.Settings[key], value)
 		}
+	}
+	if _, present := body.Settings["web.open_browser"]; present {
+		t.Fatalf("遗留设置 web.open_browser 不应出现在 GET 响应: %+v", body.Settings)
 	}
 }
 
@@ -92,9 +98,8 @@ func TestSettingsUpdateEnvelope(t *testing.T) {
 func TestSettingsUpdateBareMapAndNormalization(t *testing.T) {
 	srv, _ := newStoreEnv(t)
 	rec := doJSONRequest(t, srv, http.MethodPut, "/api/settings", map[string]any{
-		"web.port":         "8080",
-		"web.open_browser": false,
-		"log.level":        "WARN",
+		"web.port":  "8080",
+		"log.level": "WARN",
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
@@ -107,11 +112,52 @@ func TestSettingsUpdateBareMapAndNormalization(t *testing.T) {
 	if !body.RestartRequired {
 		t.Error("修改重启相关键后 restart_required 应为 true")
 	}
-	if body.Settings["web.open_browser"] != "false" {
-		t.Errorf("web.open_browser = %q", body.Settings["web.open_browser"])
-	}
 	if body.Settings["log.level"] != "warn" {
 		t.Errorf("未规范化为小写: %+v", body.Settings)
+	}
+}
+
+func TestSettingsRestartRequiredOnlyOnChange(t *testing.T) {
+	srv, _ := newStoreEnv(t)
+
+	cases := []struct {
+		name    string
+		payload map[string]any
+		want    bool
+	}{
+		{name: "未变化的端口", payload: map[string]any{"web.port": "8234"}, want: false},
+		{name: "未变化的日志级别", payload: map[string]any{"log.level": "info"}, want: false},
+		{name: "端口变化", payload: map[string]any{"web.port": "8235"}, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doJSONRequest(t, srv, http.MethodPut, "/api/settings", tc.payload)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+			}
+			var body settingsUpdateBody
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("解析响应失败: %v", err)
+			}
+			if body.RestartRequired != tc.want {
+				t.Fatalf("restart_required = %v，期望 %v", body.RestartRequired, tc.want)
+			}
+		})
+	}
+}
+
+func TestSettingsAcceptsIPv6Host(t *testing.T) {
+	srv, _ := newStoreEnv(t)
+	rec := doJSONRequest(t, srv, http.MethodPut, "/api/settings", map[string]any{"web.host": "::1"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("IPv6 监听地址状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	var body settingsUpdateBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("解析响应失败: %v", err)
+	}
+	if body.Settings["web.host"] != "::1" {
+		t.Fatalf("web.host = %q，期望 ::1", body.Settings["web.host"])
 	}
 }
 
@@ -127,14 +173,16 @@ func TestSettingsUpdateRejectsInvalid(t *testing.T) {
 		{"empty host", "web.host", "  "},
 		{"host with slash", "web.host", "127.0.0.1/24"},
 		{"host with space", "web.host", "127.0.0.1 24"},
+		{"host with port", "web.host", "127.0.0.1:9000"},
+		{"bracketed IPv6 host", "web.host", "[::1]"},
+		{"host with invalid chars", "web.host", "127.0.0.1?x"},
 		{"host not string", "web.host", true},
 		{"host null", "web.host", nil},
 		{"port zero", "web.port", 0},
 		{"port too large", "web.port", 65536},
 		{"port not integer", "web.port", "80.5"},
 		{"port null", "web.port", nil},
-		{"open browser invalid", "web.open_browser", "yes"},
-		{"open browser null", "web.open_browser", nil},
+		{"retired open browser", "web.open_browser", true},
 		{"level invalid", "log.level", "verbose"},
 		{"retired mode", "mode", "parallel"},
 		{"retired parallel", "parallel.max", 8},

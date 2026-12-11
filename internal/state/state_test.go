@@ -8,6 +8,15 @@ import (
 	"time"
 )
 
+// setActiveForTest 在测试中整体替换 active；生产代码请使用 UpdateActive/RemoveActive。
+func setActiveForTest(b *Bus, active []Active) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.active = cloneActive(active)
+	b.speedSamples = make(map[string]activeSpeedSample)
+	b.notifyLocked()
+}
+
 func TestLogRingBuffer(t *testing.T) {
 	b := New(3)
 	for i := 0; i < 5; i++ {
@@ -42,11 +51,9 @@ func TestLogRingBufferDefaultSize(t *testing.T) {
 func TestSnapshotDeepCopy(t *testing.T) {
 	b := New(10)
 	b.SetTasks([]TaskView{{ID: "a", Name: "A"}})
-	b.SetActive([]Active{{TaskID: "a", CurrentFile: "x"}})
+	setActiveForTest(b, []Active{{TaskID: "a", CurrentFile: "x"}})
 	b.AddLog("00:00:00", "info", "one")
-	b.AddWarning("warn-one")
-	b.SetMessage("hello")
-	b.SetCounts(1, 2)
+	b.PublishResult("hello", []string{"warn-one", "warn-two"}, 1)
 
 	snap := b.Snapshot()
 	snap.Tasks[0].Name = "changed"
@@ -88,13 +95,13 @@ func TestEmptySnapshotJSONIsArrays(t *testing.T) {
 
 	b := New(0)
 	b.SetTasks(nil)
-	b.SetActive(nil)
+	setActiveForTest(b, nil)
 	raw, err = json.Marshal(b.Snapshot())
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
 	if string(raw) != want {
-		t.Fatalf("SetTasks/SetActive(nil) 后 JSON\n期望: %s\n实际: %s", want, raw)
+		t.Fatalf("SetTasks/清空 active 后 JSON\n期望: %s\n实际: %s", want, raw)
 	}
 }
 
@@ -105,15 +112,13 @@ func TestSnapshotJSONFieldNames(t *testing.T) {
 		Source: `L:\mc\dfk`, NextRun: "2026.12.8 2:00", Status: "idle",
 		LastRun: "3:00:02", LastElapsed: "12.3m",
 	}})
-	b.SetActive([]Active{{
+	setActiveForTest(b, []Active{{
 		TaskID: "dfk", Phase: "processing", FilesTotal: 1000, FilesDone: 120,
 		BytesTotal: 123, BytesDone: 45, CurrentFile: "world/level.dat",
 		ReadSpeed: 1.5, WriteSpeed: 2.5, OutputPath: "out.zip",
 	}})
 	b.AddLog("03:00:00", "info", "msg")
-	b.AddWarning("w")
-	b.SetMessage("done")
-	b.SetCounts(1, 2)
+	b.PublishResult("done", []string{"w", "w2"}, 1)
 
 	raw, err := json.Marshal(b.Snapshot())
 	if err != nil {
@@ -163,9 +168,11 @@ func TestSnapshotJSONFieldNames(t *testing.T) {
 
 func TestWarningsCap(t *testing.T) {
 	b := New(10)
+	warnings := make([]string, 0, maxWarnings+5)
 	for i := 0; i < maxWarnings+5; i++ {
-		b.AddWarning(fmt.Sprintf("warn-%d", i))
+		warnings = append(warnings, fmt.Sprintf("warn-%d", i))
 	}
+	b.PublishResult("结束", warnings, 0)
 	snap := b.Snapshot()
 	if len(snap.Warnings) != maxWarnings {
 		t.Fatalf("警告条数 = %d, 期望 %d", len(snap.Warnings), maxWarnings)
@@ -178,19 +185,9 @@ func TestWarningsCap(t *testing.T) {
 	}
 }
 
-func TestSetCountsAndMessage(t *testing.T) {
-	b := New(10)
-	b.SetCounts(3, 4)
-	b.SetMessage("本次任务结束")
-	snap := b.Snapshot()
-	if snap.ErrorCount != 3 || snap.WarningCount != 4 || snap.Message != "本次任务结束" {
-		t.Fatalf("快照 = %+v", snap)
-	}
-}
-
 func TestUpdateActiveReplacesInPlace(t *testing.T) {
 	b := New(10)
-	b.SetActive([]Active{
+	setActiveForTest(b, []Active{
 		{TaskID: "a", Phase: "scanning", FilesDone: 1},
 		{TaskID: "b", Phase: "processing", FilesDone: 2},
 	})
@@ -211,7 +208,7 @@ func TestUpdateActiveReplacesInPlace(t *testing.T) {
 
 func TestUpdateActiveAppendsWithoutDuplicates(t *testing.T) {
 	b := New(10)
-	b.SetActive([]Active{{TaskID: "a", FilesDone: 1}})
+	setActiveForTest(b, []Active{{TaskID: "a", FilesDone: 1}})
 
 	b.UpdateActive(Active{TaskID: "b", FilesDone: 2})
 	b.UpdateActive(Active{TaskID: "b", FilesDone: 3})
@@ -230,7 +227,7 @@ func TestUpdateActiveAppendsWithoutDuplicates(t *testing.T) {
 
 func TestRemoveActiveOnlyRemovesTarget(t *testing.T) {
 	b := New(10)
-	b.SetActive([]Active{{TaskID: "a"}, {TaskID: "b", FilesDone: 2}})
+	setActiveForTest(b, []Active{{TaskID: "a"}, {TaskID: "b", FilesDone: 2}})
 
 	before := b.version
 	b.RemoveActive("a")
@@ -314,7 +311,7 @@ func TestSubscribeAndCancel(t *testing.T) {
 	ch2, cancel2 := b.Subscribe()
 	defer cancel2()
 
-	b.SetMessage("hello")
+	b.PublishResult("hello", nil, 0)
 	expectSignal(t, ch1, "订阅者1")
 	expectSignal(t, ch2, "订阅者2")
 
@@ -347,7 +344,7 @@ func TestSubscribeAndCancel(t *testing.T) {
 	}
 
 	// 取消后继续写不 panic，且另一个订阅者仍能收到。
-	b.AddWarning("after-cancel")
+	b.PublishResult("after-cancel", []string{"after-cancel"}, 0)
 	select {
 	case <-ch2:
 	case <-time.After(2 * time.Second):
@@ -375,12 +372,10 @@ func TestVersionIncrements(t *testing.T) {
 	before := b.version
 	b.AddLog("00:00:00", "info", "m")
 	b.SetTasks(nil)
-	b.SetActive(nil)
-	b.SetMessage("m")
-	b.AddWarning("w")
-	b.SetCounts(1, 1)
-	if got := b.version - before; got != 6 {
-		t.Fatalf("版本增量 = %d, 期望 6", got)
+	setActiveForTest(b, nil)
+	b.PublishResult("m", []string{"w"}, 1)
+	if got := b.version - before; got != 4 {
+		t.Fatalf("版本增量 = %d, 期望 4", got)
 	}
 }
 
@@ -403,13 +398,13 @@ func TestConcurrentMutations(t *testing.T) {
 				case 1:
 					b.SetTasks([]TaskView{{ID: fmt.Sprintf("task-%d-%d", g, i)}})
 				case 2:
-					b.SetActive([]Active{{TaskID: "t", FilesDone: int64(i)}})
+					setActiveForTest(b, []Active{{TaskID: "t", FilesDone: int64(i)}})
 				case 3:
-					b.AddWarning(fmt.Sprintf("warn-%d-%d", g, i))
+					b.PublishResult("m", []string{fmt.Sprintf("warn-%d-%d", g, i)}, i%3)
 				case 4:
-					b.SetMessage("m")
+					b.PublishResult("m", nil, 0)
 				case 5:
-					b.SetCounts(i, i)
+					b.PublishResult("", nil, i%100)
 				case 6:
 					snap := b.Snapshot()
 					if len(snap.Logs) > 100 {
@@ -437,5 +432,117 @@ func TestConcurrentMutations(t *testing.T) {
 	b.mu.Unlock()
 	if subs != 0 {
 		t.Fatalf("并发取消后仍有 %d 个订阅者", subs)
+	}
+}
+
+// TestUpdateActiveComputesSpeeds 验证读/写速率按进度增量计算并做平滑，
+// 阶段变化时重置采样。
+func TestUpdateActiveComputesSpeeds(t *testing.T) {
+	b := New(10)
+	now := time.Unix(1_700_000_000, 0)
+	b.now = func() time.Time { return now }
+
+	activeOf := func() Active {
+		for _, item := range b.Snapshot().Active {
+			if item.TaskID == "t" {
+				return item
+			}
+		}
+		t.Fatal("未找到 active")
+		return Active{}
+	}
+
+	b.UpdateActive(Active{TaskID: "t", Phase: "processing"})
+	if got := activeOf(); got.ReadSpeed != 0 || got.WriteSpeed != 0 {
+		t.Fatalf("首次采样速度应为 0: %+v", got)
+	}
+
+	now = now.Add(time.Second)
+	b.UpdateActive(Active{TaskID: "t", Phase: "processing", BytesDone: 1000, BytesWritten: 200})
+	got := activeOf()
+	if got.ReadSpeed != 1000 || got.WriteSpeed != 200 {
+		t.Fatalf("1 秒增量速度 = %.1f/%.1f, want 1000/200", got.ReadSpeed, got.WriteSpeed)
+	}
+
+	now = now.Add(time.Second)
+	b.UpdateActive(Active{TaskID: "t", Phase: "processing", BytesDone: 3000, BytesWritten: 600})
+	got = activeOf()
+	wantRead := 0.6*1000 + 0.4*2000
+	wantWrite := 0.6*200 + 0.4*400
+	if got.ReadSpeed != wantRead || got.WriteSpeed != wantWrite {
+		t.Fatalf("平滑速度 = %.1f/%.1f, want %.1f/%.1f",
+			got.ReadSpeed, got.WriteSpeed, wantRead, wantWrite)
+	}
+
+	// 间隔不足最小采样窗口时沿用上次速度。
+	now = now.Add(50 * time.Millisecond)
+	b.UpdateActive(Active{TaskID: "t", Phase: "processing", BytesDone: 5000, BytesWritten: 1000})
+	if got = activeOf(); got.ReadSpeed != wantRead {
+		t.Fatalf("短间隔后速度 = %.1f, want %.1f", got.ReadSpeed, wantRead)
+	}
+
+	// 阶段变化时速率归零。
+	now = now.Add(time.Second)
+	b.UpdateActive(Active{TaskID: "t", Phase: "finalizing"})
+	if got = activeOf(); got.ReadSpeed != 0 || got.WriteSpeed != 0 {
+		t.Fatalf("阶段变化后速度 = %.1f/%.1f, want 0/0", got.ReadSpeed, got.WriteSpeed)
+	}
+}
+
+// TestActiveByTask 验证按任务读取 active 不影响其他任务，且返回值是副本。
+func TestActiveByTask(t *testing.T) {
+	b := New(10)
+	setActiveForTest(b, []Active{
+		{TaskID: "a", Phase: "restoring", FilesDone: 3},
+		{TaskID: "b", Phase: "processing", FilesDone: 7},
+	})
+
+	got, ok := b.ActiveByTask("a")
+	if !ok || got.TaskID != "a" || got.Phase != "restoring" || got.FilesDone != 3 {
+		t.Fatalf("ActiveByTask(a) = %+v/%v", got, ok)
+	}
+	got.FilesDone = 99
+	if again, _ := b.ActiveByTask("a"); again.FilesDone != 3 {
+		t.Fatalf("ActiveByTask 返回值应隔离内部状态: %+v", again)
+	}
+	if _, ok := b.ActiveByTask("missing"); ok {
+		t.Fatal("不存在的任务应返回 false")
+	}
+	snap := b.Snapshot()
+	if len(snap.Active) != 2 || snap.Active[1].TaskID != "b" || snap.Active[1].FilesDone != 7 {
+		t.Fatalf("其他任务条目不应对被影响: %+v", snap.Active)
+	}
+}
+
+// TestPublishResult 验证结束摘要只写一次、警告去重并设置计数。
+func TestPublishResult(t *testing.T) {
+	b := New(10)
+	b.PublishResult("[task] 完成", []string{"w1", "w1", " ", "w2"}, 2)
+
+	snap := b.Snapshot()
+	if snap.Message != "[task] 完成" {
+		t.Fatalf("message = %q", snap.Message)
+	}
+	if snap.ErrorCount != 2 || snap.WarningCount != 2 {
+		t.Fatalf("counts = %d/%d, want 2/2", snap.ErrorCount, snap.WarningCount)
+	}
+	if len(snap.Warnings) != 2 || snap.Warnings[0] != "w1" || snap.Warnings[1] != "w2" {
+		t.Fatalf("warnings = %v", snap.Warnings)
+	}
+
+	// 单次调用内去重；不同调用可以追加同名警告。
+	b.PublishResult("[task] 失败", []string{"w1"}, 1)
+	snap = b.Snapshot()
+	if snap.WarningCount != 1 || snap.ErrorCount != 1 {
+		t.Fatalf("第二次 counts = %d/%d, want 1/1", snap.ErrorCount, snap.WarningCount)
+	}
+	if len(snap.Warnings) != 3 {
+		t.Fatalf("第二次应追加一条警告: %v", snap.Warnings)
+	}
+
+	b.PublishResult("no warnings", nil, -1)
+	snap = b.Snapshot()
+	if snap.WarningCount != 0 || snap.ErrorCount != 0 {
+		t.Fatalf("空结果 counts = %d/%d, want 0/0", snap.ErrorCount, snap.WarningCount)
 	}
 }

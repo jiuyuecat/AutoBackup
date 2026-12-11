@@ -1,4 +1,8 @@
-// Package verify 校验增量任务的卷文件与索引库是否一致。
+// Package verifytest 是增量卷/索引一致性的只读参考实现，仅供测试使用。
+//
+// 生产校验走 internal/backup/incr/repair（mode=verify/repair）；本包不再被
+// 非测试代码引用，保留它是为了在 rebuild/repair 测试中独立复核结果，避免
+// 用被测实现验证自己。
 //
 // 校验范围按 docs/DEVELOPMENT.md 第 6、7.2、12 节：
 //   - remotevolume 记录对应的 dblock/dindex/dlist 文件是否存在，大小与整体
@@ -12,7 +16,7 @@
 // 本包只读：不修改索引库，不删除、不修复任何卷。可修复的问题写入 Report，
 // 由调用方决定后续动作。IndexPath 与 IndexDir 二选一：IndexPath 非空时优先；
 // 否则使用 IndexDir/{taskid}.db。
-package verify
+package verifytest
 
 import (
 	"context"

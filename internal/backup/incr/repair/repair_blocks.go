@@ -24,8 +24,24 @@ type writtenVolume struct {
 	keys   []blockKey
 }
 
+// repairVolumePlan 是一个坏 dblock 的补块计划。多个卷的缺失块会合并成
+// 一次源目录扫描，再按卷分发恢复结果。
+type repairVolumePlan struct {
+	bv     *blockVolumeState
+	wanted map[blockKey]index.Block
+}
+
+// repairSourceScanHook 在 recoverFromSource 扫描源目录前调用；仅本包测试
+// 用于确认多坏卷只扫描一次。生产代码始终为 nil。
+var repairSourceScanHook func()
+
 // repairBlocks 尝试从源目录恢复坏 dblock 中缺失的块，并把可恢复块写入新卷。
+//
+// 所有坏卷的缺失块先汇总为一次源目录扫描，避免 N 个坏卷扫描 N 次；随后
+// 逐卷写新卷/提交，单卷失败不影响其他卷。
 func (r *runner) repairBlocks(ctx context.Context) error {
+	plans := make([]*repairVolumePlan, 0)
+	allWanted := make(map[blockKey]index.Block)
 	for _, bv := range r.blockVolumes {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -33,29 +49,48 @@ func (r *runner) repairBlocks(ctx context.Context) error {
 		if !bv.bad || len(bv.missing) == 0 {
 			continue
 		}
-		r.progress("扫描源目录", bv.vol.Name)
-		wanted := make(map[blockKey]index.Block, len(bv.missing))
+		plan := &repairVolumePlan{bv: bv, wanted: make(map[blockKey]index.Block, len(bv.missing))}
 		for _, block := range bv.missing {
-			wanted[keyOfBlock(block)] = block
-		}
-		recovered := make(map[blockKey][]byte)
-		if strings.TrimSpace(r.task.SourcePath) != "" {
-			var err error
-			recovered, err = r.recoverFromSource(ctx, wanted)
-			if err != nil {
-				r.report.Errors = append(r.report.Errors,
-					fmt.Sprintf("扫描源目录恢复数据卷 %s 失败: %v", bv.vol.Name, err))
+			key := keyOfBlock(block)
+			plan.wanted[key] = block
+			if _, ok := allWanted[key]; !ok {
+				allWanted[key] = block
 			}
 		}
+		plans = append(plans, plan)
+	}
 
-		data := make(map[blockKey][]byte, len(bv.good)+len(recovered))
+	var recovered map[blockKey][]byte
+	if len(plans) > 0 && len(allWanted) > 0 && strings.TrimSpace(r.task.SourcePath) != "" {
+		r.progress("扫描源目录", "")
+		var err error
+		recovered, err = r.recoverFromSource(ctx, allWanted)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			r.addError("扫描源目录恢复数据失败: %v", err)
+		}
+	}
+
+	for _, plan := range plans {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		bv := plan.bv
+
+		data := make(map[blockKey][]byte, len(bv.good)+len(plan.wanted))
 		for key, blob := range bv.good {
 			data[key] = blob
 		}
+		recoveredCount := 0
 		for key, blob := range recovered {
-			if expected, ok := wanted[key]; ok && int64(len(blob)) == expected.Size {
-				data[key] = blob
+			expected, ok := plan.wanted[key]
+			if !ok || int64(len(blob)) != expected.Size {
+				continue
 			}
+			data[key] = blob
+			recoveredCount++
 		}
 
 		// 同 hash 不同 size 的重复记录无法同时存在于卷中（zip 条目按 hash
@@ -64,40 +99,36 @@ func (r *runner) repairBlocks(ctx context.Context) error {
 		for key := range data {
 			covered[key.hash] = true
 		}
-		remaining := make([]index.Block, 0, len(wanted))
+		remaining := make([]index.Block, 0, len(plan.wanted))
 		for _, block := range bv.missing {
 			if !covered[block.Hash] {
 				remaining = append(remaining, block)
 			}
 		}
 
-		if len(recovered) > 0 {
-			r.report.RecoveredBlocks += len(recovered)
-			r.warn("数据卷 %s 从源目录恢复 %d 个块", bv.vol.Name, len(recovered))
+		if recoveredCount > 0 {
+			r.report.RecoveredBlocks += recoveredCount
+			r.warn("数据卷 %s 从源目录恢复 %d 个块", bv.vol.Name, recoveredCount)
 		}
 		if len(data) > 0 {
 			r.progress("写入新数据卷", bv.vol.Name)
 			written, err := r.writeVolumes(ctx, data)
 			if err != nil {
-				r.report.Errors = append(r.report.Errors,
-					fmt.Sprintf("写入数据卷 %s 的修复卷失败: %v", bv.vol.Name, err))
+				r.addError("写入数据卷 %s 的修复卷失败: %v", bv.vol.Name, err)
 				continue
 			}
 			if err := r.recordRepairedVolumes(ctx, bv, written); err != nil {
 				cleanupWritten(written)
-				r.report.Errors = append(r.report.Errors,
-					fmt.Sprintf("登记数据卷 %s 的修复卷失败: %v", bv.vol.Name, err))
+				r.addError("登记数据卷 %s 的修复卷失败: %v", bv.vol.Name, err)
 				continue
 			}
-			bv.repaired = true
 			r.report.RepairedMetadata = append(r.report.RepairedMetadata, bv.vol.Name)
 			r.cleanupOldVolume(ctx, bv, len(remaining) == 0)
 		}
 
 		if len(remaining) > 0 {
 			r.report.UnrecoveredBlocks += len(remaining)
-			msg := fmt.Sprintf("数据卷 %s 有 %d 个块无法从源目录恢复", bv.vol.Name, len(remaining))
-			r.report.Errors = append(r.report.Errors, msg)
+			r.addError("数据卷 %s 有 %d 个块无法从源目录恢复", bv.vol.Name, len(remaining))
 			for _, block := range remaining {
 				refs, err := r.db.ListFilesByBlock(ctx, block.ID)
 				if err != nil {
@@ -118,6 +149,9 @@ func (r *runner) repairBlocks(ctx context.Context) error {
 // recoverFromSource 扫描源目录，按原块大小重新切块，收集哈希匹配的块。
 // 结果按 (hash, size) 索引，避免同 hash 不同 size 的待恢复记录互相覆盖。
 func (r *runner) recoverFromSource(ctx context.Context, wanted map[blockKey]index.Block) (map[blockKey][]byte, error) {
+	if repairSourceScanHook != nil {
+		repairSourceScanHook()
+	}
 	entries, warnings, err := scan.Scan(ctx, scan.Options{
 		SourcePath: r.task.SourcePath,
 		Depth:      r.task.Depth,
@@ -343,6 +377,8 @@ func (r *runner) cleanupOldVolume(ctx context.Context, bv *blockVolumeState, com
 		r.warn("数据卷 %s 仍有未恢复的块，保留旧卷记录以便后续修复", bv.vol.Name)
 		return
 	}
+	// 旧卷整体被新卷替换后，它的 manifest 问题也随旧文件消失。
+	bv.oldRemoved = true
 	for _, iv := range bv.indexVolumes {
 		if err := r.removeIndexVolume(ctx, iv); err != nil {
 			r.warn("清理数据卷 %s 的旧索引卷 %s 失败: %v", bv.vol.Name, iv.Name, err)
@@ -352,8 +388,8 @@ func (r *runner) cleanupOldVolume(ctx context.Context, bv *blockVolumeState, com
 		r.warn("删除旧数据卷记录 %s 失败: %v", bv.vol.Name, err)
 	}
 	if bv.path != "" {
-		if err := quarantineFile(bv.path); err != nil {
-			r.warn("隔离旧数据卷 %s 失败: %v", bv.vol.Name, err)
+		if err := r.quarantineFile(bv.path); err != nil {
+			r.warn("归档旧数据卷 %s 失败: %v", bv.vol.Name, err)
 		}
 	}
 }

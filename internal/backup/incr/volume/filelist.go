@@ -76,8 +76,10 @@ func WriteFileList(opts WriteFileListOptions) (*SealedVolume, error) {
 	fileSet.Timestamp = ts.UTC().Format(time.RFC3339)
 
 	// 保证空列表编码为 [] 而不是 null，读取端无需额外分支。
-	files := make([]FileListRecord, len(opts.Files))
-	copy(files, opts.Files)
+	files := opts.Files
+	if files == nil {
+		files = []FileListRecord{}
+	}
 
 	manifest := newManifest(VolumeTypeFiles, opts.TaskID, opts.SourceOS, opts.Blocksize, now())
 	return writeSealedVolume(opts.TargetDir, name, manifest, func(sink *zipSink) error {

@@ -101,6 +101,13 @@ function goUp(): void {
   void navigate(parentPath.value)
 }
 
+function selectEntry(entry: FsEntry): void {
+  selectedPath.value = entry.path
+  // 单击选中后“选择当前目录”应选中这一项，而不是停留在父目录。
+  pathInput.value = entry.path
+  error.value = ''
+}
+
 function enterEntry(entry: FsEntry): void {
   void navigate(entry.path)
 }
@@ -199,6 +206,7 @@ watch(
             placeholder="输入目录路径，例如 D:\data"
             aria-label="目录路径"
             spellcheck="false"
+            @input="selectedPath = ''"
             @keydown.enter.prevent="commitPath"
           />
         </div>
@@ -217,8 +225,9 @@ watch(
               role="option"
               :aria-selected="selectedPath === entry.path"
               :class="{ selected: selectedPath === entry.path }"
-              @click="selectedPath = entry.path"
+              @click="selectEntry(entry)"
               @dblclick="enterEntry(entry)"
+              @keydown.enter.prevent="enterEntry(entry)"
             >
               <span class="fs-folder" aria-hidden="true"></span>
               <span class="fs-name">{{ entry.name }}</span>
@@ -360,7 +369,4 @@ watch(
   white-space: nowrap;
 }
 
-.fs-hint {
-  margin: 0;
-}
 </style>

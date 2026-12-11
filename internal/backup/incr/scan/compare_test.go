@@ -13,9 +13,9 @@ import (
 	"autobackup/internal/fsutil"
 )
 
-// scanPrev 构造上一版本条目。
+// scanPrev 构造上一版本条目；fileID 参数为历史签名保留，已不参与比较。
 func scanPrev(path, typ string, size int64, hash string, fileID int64) PreviousEntry {
-	return PreviousEntry{Path: path, Type: typ, Size: size, MetaHash: hash, FileID: fileID}
+	return PreviousEntry{Path: path, Type: typ, Size: size, MetaHash: hash}
 }
 
 // scanCur 构造本次扫描条目。

@@ -14,7 +14,7 @@ import (
 	"autobackup/internal/fsutil"
 )
 
-// zipSink 把一个 zip 卷写到 {target}/.tmp/ 下的随机临时文件，并在写 zip
+// zipSink 把一个 zip 卷写到 {target}/tmp/ 下的随机临时文件，并在写 zip
 // 字节流的同时计算整个卷文件的 SHA256。
 //
 // 不能等封卷后再读一遍文件算哈希：dblock 可达数十 MB，重复 IO 没有必要。
@@ -32,7 +32,7 @@ type zipSink struct {
 // newZipSink 创建临时目录与临时文件。临时文件名由 os.CreateTemp 追加随机
 // 后缀，多个卷并发写入时不会冲突。
 func newZipSink(targetDir, finalName string) (*zipSink, error) {
-	tmpDir := filepath.Join(targetDir, ".tmp")
+	tmpDir := TempDir(targetDir)
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
 		return nil, fmt.Errorf("创建临时卷目录失败 %s: %w", tmpDir, err)
 	}

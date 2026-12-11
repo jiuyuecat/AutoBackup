@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ApiError, createTask, getTask, updateTask } from '../api/client'
 import type { TaskDTO } from '../api/types'
@@ -16,10 +16,12 @@ import {
   formFromTask,
   formToCreatePayload,
   formToPayload,
+  hiddenFieldsForType,
+  liveErrorsFor,
   normalizeServerField,
+  sanitizeTypeSpecificFields,
   stepForField,
   validateForm,
-  validateLiveForm,
 } from './wizard/form'
 import type { FieldErrors, TaskForm } from './wizard/form'
 
@@ -36,29 +38,32 @@ const loading = ref(false)
 const loadError = ref('')
 const saving = ref(false)
 const errorText = ref('')
+let disposed = false
 
 const isEdit = computed(() => props.mode === 'edit')
 
 const steps = [
-  { key: 'general', label: '常规', desc: '名称与类型' },
-  { key: 'source', label: '数据源', desc: '目录与过滤' },
-  { key: 'destination', label: '目标', desc: '备份目录' },
-  { key: 'schedule_options', label: '计划与选项', desc: '触发与保留' },
+  { key: 'general', label: '常规' },
+  { key: 'source', label: '数据源' },
+  { key: 'destination', label: '目标' },
+  { key: 'schedule_options', label: '计划与选项' },
 ]
 
 const visitedSteps = ref<number[]>([])
 
+// 每次 form 变化只跑一次全量校验，实时错误与步骤状态都从同一份结果派生。
+const allErrors = computed<FieldErrors>(() => validateForm(form).errors)
+
 // 实时校验只报告“已填写但格式不合法”的错误；空字段留给下一步/保存提示。
-const liveErrors = computed<FieldErrors>(() => validateLiveForm(form).errors)
+const liveErrors = computed<FieldErrors>(() => liveErrorsFor(form, allErrors.value))
 
 // 服务端错误与实时错误合并展示，保证改错后红框能立即消失。
 const displayErrors = computed<FieldErrors>(() => ({ ...errors.value, ...liveErrors.value }))
 
 const stepStates = computed<('idle' | 'done' | 'error')[]>(() => {
-  const allErrors = validateForm(form).errors
   return steps.map((_, index) => {
     if (Object.keys(errorsForStep(liveErrors.value, index)).length > 0) return 'error'
-    if (Object.keys(errorsForStep(allErrors, index)).length > 0) return 'idle'
+    if (Object.keys(errorsForStep(allErrors.value, index)).length > 0) return 'idle'
     if (!visitedSteps.value.includes(index)) return 'idle'
     if (index === step.value) return 'idle'
     return 'done'
@@ -137,6 +142,22 @@ watch(
   { deep: true },
 )
 
+// 切换 full/incremental 后修正隐藏字段，并丢弃这些字段的旧错误，
+// 避免保存时被一个根本不可见的字段卡住。
+watch(
+  () => form.type,
+  () => {
+    sanitizeTypeSpecificFields(form)
+    const hidden = new Set(hiddenFieldsForType(form.type))
+    const next: FieldErrors = {}
+    for (const [field, message] of Object.entries(errors.value)) {
+      if (!hidden.has(field)) next[field] = message
+    }
+    errors.value = next
+    errorText.value = ''
+  },
+)
+
 function cancel(): void {
   if (saving.value) return
   void router.push('/')
@@ -149,6 +170,7 @@ async function load(): Promise<void> {
   try {
     const task: TaskDTO = await getTask(props.taskId ?? '')
     Object.assign(form, formFromTask(task))
+    sanitizeTypeSpecificFields(form)
     visitedSteps.value = steps.map((_, index) => index)
   } catch (err) {
     loadError.value = messageOf(err)
@@ -178,6 +200,7 @@ async function handleServerError(err: unknown): Promise<void> {
 
 async function save(): Promise<void> {
   if (saving.value || loading.value) return
+  sanitizeTypeSpecificFields(form)
   const result = validateForm(form)
   visitedSteps.value = steps.map((_, index) => index)
   errors.value = result.errors
@@ -195,18 +218,23 @@ async function save(): Promise<void> {
     const task = isEdit.value
       ? await updateTask(props.taskId ?? '', { ...formToPayload(form), id: props.taskId ?? form.id })
       : await createTask(formToCreatePayload(form))
+    if (disposed) return
     setBanner('success', `任务「${task.name}」已保存`)
     void refreshTasks()
     await router.push('/')
   } catch (err) {
-    await handleServerError(err)
+    if (!disposed) await handleServerError(err)
   } finally {
-    saving.value = false
+    if (!disposed) saving.value = false
   }
 }
 
 onMounted(() => {
   void load()
+})
+
+onBeforeUnmount(() => {
+  disposed = true
 })
 </script>
 

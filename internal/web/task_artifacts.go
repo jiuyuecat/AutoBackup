@@ -200,6 +200,31 @@ func isAncestor(parent, child string) bool {
 	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// isTaskIndexFile 判断 index 目录中的文件名是否属于 taskID。
+//
+// 只接受索引库本身、SQLite 的 -wal/-shm/-journal 附属文件和本任务的时间戳
+// 备份；不能用简单前缀匹配，否则删除任务 foo 会误删任务 foo.db2 的
+// foo.db2.db，或误删 foo.dbx 等相邻名字。
+func isTaskIndexFile(name, taskID string) bool {
+	base := taskID + ".db"
+	switch name {
+	case base, base + "-wal", base + "-shm", base + "-journal":
+		return true
+	}
+	if strings.HasPrefix(name, base+".bak-") {
+		return true
+	}
+	hiddenPrefix := "." + taskID + ".rebuild-"
+	if !strings.HasPrefix(name, hiddenPrefix) || !strings.HasSuffix(name, ".db") {
+		return false
+	}
+	// 重建临时库名是 .{taskid}.rebuild-{jobid}.db；jobid 由十六进制或
+	// "job-<时间戳>" 组成，不含点。要求剩余部分只有一个扩展名，避免把
+	// 名字形如 .foo.rebuild-.rebuild-x.db 的其他任务文件算进来。
+	core := strings.TrimSuffix(name[len(hiddenPrefix):], ".db")
+	return core != "" && !strings.Contains(core, ".")
+}
+
 // removeTaskData 删除任务的整个备份目录与索引库；失败项只记 warning。
 // target 必须是 validateTaskDataRemoval 返回的真实路径。
 func removeTaskData(target, taskID, dataDir string) []string {
@@ -221,11 +246,9 @@ func removeTaskData(target, taskID, dataDir string) []string {
 		}
 		return warnings
 	}
-	base := taskID + ".db"
-	hiddenPrefix := "." + taskID + ".rebuild-"
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasPrefix(name, base) && !strings.HasPrefix(name, hiddenPrefix) {
+		if !isTaskIndexFile(name, taskID) {
 			continue
 		}
 		if !entry.Type().IsRegular() {

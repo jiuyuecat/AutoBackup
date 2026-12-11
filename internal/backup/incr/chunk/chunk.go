@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"autobackup/internal/backup/incr/core"
 )
@@ -23,10 +24,11 @@ const chunkHashSize = sha256.Size
 
 // Chunker 按固定块大小顺序切分文件。
 //
-// 块大小来自任务配置；NewChunker 会校验参数，Chunk/Stream 还会再次
-// 校验字段，避免直接构造出零块大小的 Chunker 后陷入读循环。
+// 块大小来自任务配置；NewChunker 会校验参数，Stream 还会再次校验字段，
+// 避免直接构造出零块大小的 Chunker 后陷入读循环。
 type Chunker struct {
 	Blocksize int64
+	bufs      sync.Pool // 复用 blocksize 大小的读缓冲，避免每个文件重新分配/清零
 }
 
 // NewChunker 创建切块器。blocksize 必须大于 0，否则返回错误。
@@ -37,20 +39,26 @@ func NewChunker(blocksize int64) (*Chunker, error) {
 	return &Chunker{Blocksize: blocksize}, nil
 }
 
-// Chunk 读取 path 并按块大小切分，返回块哈希/大小与 blocklist。
-// 不返回块内容，也不写任何文件；需要块内容时用 Stream。
-//
-// 空文件返回 Length=0、FullHash=SHA256(空)、Blocks 为空、BlockLists 为 nil；
-// 单块文件 Blocks 只有一个元素、BlockLists 为 nil。
-func (c *Chunker) Chunk(ctx context.Context, path string) (core.FileContent, error) {
-	return c.read(ctx, path, nil)
+// getBuf 从池中取一个容量足够当前 blocksize 的缓冲。
+func (c *Chunker) getBuf() []byte {
+	if value := c.bufs.Get(); value != nil {
+		buf, ok := value.([]byte)
+		if ok && int64(cap(buf)) >= c.Blocksize {
+			return buf[:c.Blocksize]
+		}
+	}
+	return make([]byte, c.Blocksize)
+}
+
+// putBuf 把缓冲放回池中；保留完整容量，便于 blocksize 变化后继续复用。
+func (c *Chunker) putBuf(buf []byte) {
+	c.bufs.Put(buf[:cap(buf)])
 }
 
 // Stream 单遍读取文件：每读满一块调用一次 fn(块哈希/大小, 块原始字节)，
-// 同时计算完整文件 SHA256，返回与 Chunk 相同的结果。
+// 同时计算完整文件 SHA256，返回块哈希/大小与 blocklist。
 //
-// fn 可以为 nil，此时行为等同 Chunk。调用方可在 fn 中写入 dblock；
-// fn 返回错误时终止读取并原样返回该错误（包括 context.Canceled）。
+// fn 可以为 nil，用于只读切块场景；需要块内容时由调用方在 fn 中写入目标。
 //
 // data 复用同一个内部缓冲，只在本次回调期间有效；fn 不得保存该切片
 // 或修改其内容，需要保留时自行复制。
@@ -58,7 +66,7 @@ func (c *Chunker) Stream(ctx context.Context, path string, fn func(core.BlockRef
 	return c.read(ctx, path, fn)
 }
 
-// read 是 Chunk 与 Stream 的共同实现，保证两者结果一致。
+// read 是 Stream 的实际实现。
 func (c *Chunker) read(ctx context.Context, path string, fn func(core.BlockRef, []byte) error) (core.FileContent, error) {
 	if ctx == nil {
 		return core.FileContent{}, errors.New("context 不能为 nil")
@@ -80,8 +88,10 @@ func (c *Chunker) read(ctx context.Context, path string, fn func(core.BlockRef, 
 	}
 	defer f.Close()
 
-	// 单块缓冲 + 读循环：无论文件多大，固定只占一个块大小的内存。
-	buf := make([]byte, c.Blocksize)
+	// 单块缓冲 + 读循环：无论文件多大，固定只占一个块大小的内存。缓冲从
+	// 池中复用，避免大量小文件反复分配并清零 1 MiB。
+	buf := c.getBuf()
+	defer c.putBuf(buf)
 	full := sha256.New()
 	var blocks []core.BlockRef
 	var total int64

@@ -18,13 +18,14 @@ import (
 	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
 	"autobackup/internal/scheduler"
+	"autobackup/internal/state"
 )
 
 const (
 	// maxJobs 是内存中保留的作业数（含排队/运行中的作业）。
 	maxJobs = 100
 	// backupPollInterval 是等待运行中备份结束的轮询间隔。
-	backupPollInterval = 200 * time.Millisecond
+	backupPollInterval = time.Second
 )
 
 // 提交阶段的错误分类；Web 层用 errors.Is 映射 HTTP 状态码。
@@ -37,7 +38,24 @@ var (
 	ErrDuplicateJob = errors.New("该任务已有校验/修复作业在排队或运行中")
 	// ErrTaskBusy 表示任务正在备份或已在备份队列中。
 	ErrTaskBusy = errors.New("任务正在备份，暂不能校验修复")
+	// ErrRestoreJobActive 表示同一任务有恢复/导出作业在排队或运行中。
+	ErrRestoreJobActive = errors.New("该任务有恢复/导出作业在排队或运行中，暂不能校验修复")
 )
+
+// restoreJobActiveError 是校验修复提交与恢复作业冲突时的错误。Web 层只把
+// ErrTaskBusy 映射为 409；这里同时匹配 ErrRestoreJobActive 与 ErrTaskBusy，
+// 保留准确文案且不需要扩大 web 层改动。
+type restoreJobActiveError struct {
+	taskID string
+}
+
+func (e *restoreJobActiveError) Error() string {
+	return fmt.Sprintf("任务 %s 有恢复/导出作业正在排队或运行，暂不能校验修复", e.taskID)
+}
+
+func (e *restoreJobActiveError) Is(target error) bool {
+	return target == ErrRestoreJobActive || target == ErrTaskBusy
+}
 
 // RunFunc 是校验/修复引擎入口，默认使用 repair.Run；测试可注入替身。
 type RunFunc func(context.Context, repair.Options) (repair.Report, error)
@@ -54,6 +72,7 @@ type Options struct {
 	Store   *config.Store
 	Sched   *scheduler.Scheduler
 	Log     *logfile.Logger
+	Bus     *state.Bus
 	Now     func() time.Time
 	// Run 可替换校验/修复引擎；为 nil 时使用 repair.Run。
 	Run RunFunc
@@ -61,6 +80,9 @@ type Options struct {
 	RunRebuild RebuildFunc
 	// RunCleanup 可替换未记录卷清理入口；为 nil 时使用 orphan.Cleanup。
 	RunCleanup CleanupFunc
+	// RestoreActive 返回任务是否有排队/运行中的恢复/导出作业；由 app 层
+	// 注入 restorejob.Manager.ActiveTask，避免包之间循环依赖。
+	RestoreActive func(taskID string) bool
 }
 
 // jobEntry 是队列中的作业及其执行所需的私有字段；字段由 Manager.mu 保护。
@@ -68,6 +90,7 @@ type jobEntry struct {
 	job         Job
 	task        config.Task
 	names       []string
+	others      []string
 	cleanupMode orphan.CleanupMode
 	allowDList  bool
 	cancel      context.CancelFunc
@@ -80,10 +103,13 @@ type Manager struct {
 	store      *config.Store
 	sched      *scheduler.Scheduler
 	log        *logfile.Logger
+	bus        *state.Bus
 	now        func() time.Time
 	run        RunFunc
 	runRebuild RebuildFunc
 	runCleanup CleanupFunc
+	// restoreActive 由 app 注入；nil 表示未接线。
+	restoreActive func(taskID string) bool
 
 	startMu sync.Mutex
 	wg      sync.WaitGroup
@@ -120,16 +146,18 @@ func New(opts Options) *Manager {
 		runCleanup = orphan.Cleanup
 	}
 	return &Manager{
-		dataDir:    opts.DataDir,
-		store:      opts.Store,
-		sched:      opts.Sched,
-		log:        opts.Log,
-		now:        now,
-		run:        run,
-		runRebuild: runRebuild,
-		runCleanup: runCleanup,
-		jobs:       make(map[string]*jobEntry),
-		notify:     make(chan struct{}, 1),
+		dataDir:       opts.DataDir,
+		store:         opts.Store,
+		sched:         opts.Sched,
+		log:           opts.Log,
+		bus:           opts.Bus,
+		now:           now,
+		run:           run,
+		runRebuild:    runRebuild,
+		runCleanup:    runCleanup,
+		restoreActive: opts.RestoreActive,
+		jobs:          make(map[string]*jobEntry),
+		notify:        make(chan struct{}, 1),
 	}
 }
 
@@ -176,17 +204,21 @@ func (m *Manager) Wait() {
 
 // SubmitRequest 是一次维护作业提交请求。
 type SubmitRequest struct {
-	TaskID      string
-	Mode        Mode
-	Names       []string
+	TaskID string
+	Mode   Mode
+	// Names 是待处理的未记录卷文件名；为空且 Others 也为空时处理全部。
+	Names []string
+	// Others 是未记录卷分析结果中 Report.Others 的相对路径，精确匹配；
+	// 与 Names 的选择语义见 orphan.CleanupOptions。
+	Others      []string
 	CleanupMode orphan.CleanupMode
 	// AllowDList 表示用户已确认可以把未记录的 dlist 一起隔离或删除；
 	// 为 false 时存在未记录 dlist 直接拒绝清理。
 	AllowDList bool
 }
 
-// Submit 以任务 ID 与模式提交作业；等价于只填 TaskID/Mode 的 SubmitRequest，
-// 保留给兼容调用与测试。
+// Submit 以任务 ID 与模式提交作业；等价于只填 TaskID/Mode 的 SubmitRequest。
+// Web 的校验/修复接口使用该入口；清理/重建走 SubmitRequest。
 func (m *Manager) Submit(taskID string, mode Mode) (*Job, error) {
 	return m.SubmitRequest(SubmitRequest{TaskID: taskID, Mode: mode})
 }
@@ -211,25 +243,41 @@ func (m *Manager) SubmitRequest(req SubmitRequest) (*Job, error) {
 		}
 	}
 
-	entry, err := m.buildEntry(taskID, mode, req.Names, cleanupMode)
+	entry, err := m.buildEntry(taskID, mode, req.Names, req.Others, cleanupMode)
 	if err != nil {
 		return nil, err
 	}
 	entry.allowDList = req.AllowDList
+	if m.restoreActive != nil && m.restoreActive(entry.job.TaskID) {
+		return nil, &restoreJobActiveError{taskID: entry.job.TaskID}
+	}
 
 	if mode == ModeCleanup {
 		report, err := m.AnalyzeOrphans(context.Background(), taskID)
 		if err != nil {
 			return nil, err
 		}
-		if report.Recoverable > 0 && !req.AllowDList {
+		// 先用本次分析结果过滤客户端的 Names/Others，避免先接受作业、执行时
+		// 才发现全部无效。两种选择都为空时仍按原语义处理全部 Items。
+		selectAll := len(req.Names) == 0 && len(req.Others) == 0
+		names, others := filterCleanupSelection(report, req.Names, req.Others)
+		if selectAll {
+			if len(report.Items) == 0 {
+				return nil, orphan.ErrNothingToClean
+			}
+		} else if len(names) == 0 && len(others) == 0 {
+			return nil, orphan.ErrNothingToClean
+		}
+		// 与 orphan.Cleanup 的选择语义保持一致：只有本次会处理 Items 才受
+		// dlist 保护约束；只处理 Others 时不受影响。
+		processItems := selectAll || len(names) > 0
+		if processItems && report.Recoverable > 0 && !req.AllowDList {
 			// BlockedReason 与 ErrProtected 语义一致，避免把两句近似文案拼接
 			// 成重复的错误消息。用户显式允许后可以连同 dlist 一起处理。
 			return nil, fmt.Errorf("%w", orphan.ErrProtected)
 		}
-		if len(report.Items) == 0 {
-			return nil, orphan.ErrNothingToClean
-		}
+		entry.names = names
+		entry.others = others
 	} else if err := m.ensureTaskIdle(taskID); err != nil {
 		return nil, err
 	}
@@ -310,7 +358,7 @@ func (m *Manager) Cancel(jobID string) bool {
 }
 
 // buildEntry 读取并校验任务，构造待入队作业。
-func (m *Manager) buildEntry(taskID string, mode Mode, names []string, cleanupMode orphan.CleanupMode) (*jobEntry, error) {
+func (m *Manager) buildEntry(taskID string, mode Mode, names, others []string, cleanupMode orphan.CleanupMode) (*jobEntry, error) {
 	if strings.TrimSpace(m.dataDir) == "" {
 		return nil, errors.New("校验/修复管理器缺少数据目录")
 	}
@@ -337,6 +385,7 @@ func (m *Manager) buildEntry(taskID string, mode Mode, names []string, cleanupMo
 	return &jobEntry{
 		task:        task,
 		names:       append([]string{}, names...),
+		others:      append([]string{}, others...),
 		cleanupMode: cleanupMode,
 		done:        make(chan struct{}),
 		job: Job{
@@ -349,6 +398,47 @@ func (m *Manager) buildEntry(taskID string, mode Mode, names []string, cleanupMo
 			CreatedAt: formatTime(m.now()),
 		},
 	}, nil
+}
+
+// filterCleanupSelection 用本次 Analyze 结果过滤清理选择：只保留真实存在于
+// Report.Items 的卷名和 Report.Others 的相对路径，并保持请求顺序、去重。
+// 客户端传入的未知名称/路径不会进入作业，避免执行阶段才发现全部跳过。
+func filterCleanupSelection(report orphan.Report, names, others []string) ([]string, []string) {
+	itemNames := make(map[string]struct{}, len(report.Items))
+	for _, item := range report.Items {
+		itemNames[item.Name] = struct{}{}
+	}
+	otherRels := make(map[string]struct{}, len(report.Others))
+	for _, item := range report.Others {
+		otherRels[item.Rel] = struct{}{}
+	}
+
+	validNames := make([]string, 0, len(names))
+	seenNames := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if _, ok := itemNames[name]; !ok {
+			continue
+		}
+		if _, ok := seenNames[name]; ok {
+			continue
+		}
+		seenNames[name] = struct{}{}
+		validNames = append(validNames, name)
+	}
+
+	validOthers := make([]string, 0, len(others))
+	seenOthers := make(map[string]struct{}, len(others))
+	for _, rel := range others {
+		if _, ok := otherRels[rel]; !ok {
+			continue
+		}
+		if _, ok := seenOthers[rel]; ok {
+			continue
+		}
+		seenOthers[rel] = struct{}{}
+		validOthers = append(validOthers, rel)
+	}
+	return validNames, validOthers
 }
 
 // normalizeMode 校验请求模式；空值按 repair 处理。
@@ -574,38 +664,91 @@ func (m *Manager) finish(ctx context.Context, entry *jobEntry, outcome jobOutcom
 	job.Phase = string(status)
 	job.Error = errText
 	job.FinishedAt = formatTime(m.now())
+	snapshot := cloneJob(*job)
 	close(entry.done)
 	entry.cancel = nil
 	m.resumeIfIdleLocked()
 	m.trimLocked()
 	m.mu.Unlock()
 
+	errorCount := 0
+	if status == StatusError {
+		errorCount = len(outcome.report.Errors)
+		if errorCount == 0 {
+			errorCount = 1
+		}
+	}
+	m.publishOutcome(snapshot, status, errText, errorCount)
 	switch status {
 	case StatusDone:
-		switch entry.job.Mode {
+		switch snapshot.Mode {
+		case ModeRebuild:
+			versions := 0
+			if snapshot.Rebuild != nil {
+				versions = snapshot.Rebuild.Versions
+			}
+			m.logInfo("[修复] 作业 %s 完成 — 重建 %d 个版本", snapshot.ID, versions)
+		case ModeCleanup:
+			quarantined, deleted := 0, 0
+			if snapshot.Cleanup != nil {
+				quarantined = snapshot.Cleanup.Quarantined
+				deleted = snapshot.Cleanup.Deleted
+			}
+			m.logInfo("[修复] 作业 %s 完成 — 隔离 %d 个、删除 %d 个未记录卷",
+				snapshot.ID, quarantined, deleted)
+		default:
+			m.logInfo("[修复] 作业 %s 完成 — 校验 %d 个卷，恢复 %d 个块",
+				snapshot.ID, snapshot.VolumesChecked, snapshot.BlocksRecovered)
+		}
+	case StatusCancelled:
+		m.logWarn("[修复] 作业 %s 已取消", snapshot.ID)
+	default:
+		m.logError("[修复] 作业 %s 失败: %s", snapshot.ID, errText)
+	}
+}
+
+// publishOutcome 把维护作业的结束摘要、警告与计数写入共享状态；finish 只在
+// 作业首次进入终态时调用，因此这里只发布一次。
+func (m *Manager) publishOutcome(job Job, status Status, errText string, errorCount int) {
+	if m.bus == nil {
+		return
+	}
+	prefixed := make([]string, 0, len(job.Warnings))
+	for _, warning := range job.Warnings {
+		if strings.TrimSpace(warning) == "" {
+			continue
+		}
+		prefixed = append(prefixed, fmt.Sprintf("[修复] %s", warning))
+	}
+
+	message := fmt.Sprintf("[修复] 作业 %s 完成", job.ID)
+	switch status {
+	case StatusDone:
+		switch job.Mode {
 		case ModeRebuild:
 			versions := 0
 			if job.Rebuild != nil {
 				versions = job.Rebuild.Versions
 			}
-			m.logInfo("[修复] 作业 %s 完成 — 重建 %d 个版本", job.ID, versions)
+			message = fmt.Sprintf("[修复] 作业 %s 完成 — 重建 %d 个版本", job.ID, versions)
 		case ModeCleanup:
 			quarantined, deleted := 0, 0
 			if job.Cleanup != nil {
 				quarantined = job.Cleanup.Quarantined
 				deleted = job.Cleanup.Deleted
 			}
-			m.logInfo("[修复] 作业 %s 完成 — 隔离 %d 个、删除 %d 个未记录卷",
+			message = fmt.Sprintf("[修复] 作业 %s 完成 — 隔离 %d 个、删除 %d 个未记录卷",
 				job.ID, quarantined, deleted)
 		default:
-			m.logInfo("[修复] 作业 %s 完成 — 校验 %d 个卷，恢复 %d 个块",
+			message = fmt.Sprintf("[修复] 作业 %s 完成 — 校验 %d 个卷，恢复 %d 个块",
 				job.ID, job.VolumesChecked, job.BlocksRecovered)
 		}
 	case StatusCancelled:
-		m.logWarn("[修复] 作业 %s 已取消", job.ID)
-	default:
-		m.logError("[修复] 作业 %s 失败: %s", job.ID, errText)
+		message = fmt.Sprintf("[修复] 作业 %s 已取消", job.ID)
+	case StatusError:
+		message = fmt.Sprintf("[修复] 作业 %s 失败: %s", job.ID, errText)
 	}
+	m.bus.PublishResult(message, prefixed, errorCount)
 }
 
 // setPhase 更新运行中作业的阶段。

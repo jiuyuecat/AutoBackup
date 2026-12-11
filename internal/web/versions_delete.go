@@ -122,5 +122,6 @@ func (s *Server) taskVersionDelete(w http.ResponseWriter, r *http.Request, id, v
 		return
 	}
 
+	s.filesCache.invalidateTask(task.ID)
 	writeJSON(w, r, http.StatusOK, okBody{OK: true})
 }

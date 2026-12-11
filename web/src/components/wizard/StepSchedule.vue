@@ -107,12 +107,5 @@ function selectWorkdays(form: TaskForm): void {
       </div>
       <div v-if="errors.schedule_days" class="field-error">{{ errors.schedule_days }}</div>
     </div>
-
-    <div class="field">
-      <label class="check-row">
-        <input type="checkbox" checked disabled />
-        <span>启用计划</span>
-      </label>
-    </div>
   </div>
 </template>

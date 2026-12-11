@@ -6,7 +6,11 @@
 // 的 JSON 输出稳定为 [] 而不是 null。
 package state
 
-import "sync"
+import (
+	"strings"
+	"sync"
+	"time"
+)
 
 // LogEntry 是内存环形缓冲中的一条日志，时间格式为 HH:MM:SS。
 type LogEntry struct {
@@ -27,6 +31,24 @@ type Active struct {
 	ReadSpeed   float64 `json:"read_speed"`
 	WriteSpeed  float64 `json:"write_speed"`
 	OutputPath  string  `json:"output_path"`
+
+	// BytesWritten 是已写入目标（压缩后的卷/zip）的字节数，仅用于在
+	// UpdateActive 内计算 WriteSpeed，不进入 JSON。
+	BytesWritten int64 `json:"-"`
+}
+
+// speedMinInterval 是两次速率采样之间的最小间隔；进度回调可能按文件高频
+// 触发，间隔太短时沿用上次速度，避免数值剧烈抖动。
+const speedMinInterval = 200 * time.Millisecond
+
+// activeSpeedSample 记录一个任务的速率采样。
+type activeSpeedSample struct {
+	at           time.Time
+	phase        string
+	bytesDone    int64
+	bytesWritten int64
+	readSpeed    float64
+	writeSpeed   float64
 }
 
 // TaskView 是任务列表中的一行。
@@ -81,6 +103,10 @@ type Bus struct {
 	// subs 的每个 channel 缓冲 1；发送在锁内非阻塞，慢消费者只会丢通知，
 	// 不会阻塞写侧。取消订阅在锁内移出并关闭，避免向已关闭 channel 发送。
 	subs map[chan struct{}]struct{}
+
+	// now 可注入时钟；speedSamples 按任务保存上一次速率采样。
+	now          func() time.Time
+	speedSamples map[string]activeSpeedSample
 }
 
 // New 创建 Bus；maxLogs<=0 时使用 500。
@@ -89,12 +115,14 @@ func New(maxLogs int) *Bus {
 		maxLogs = defaultMaxLogs
 	}
 	return &Bus{
-		maxLogs:  maxLogs,
-		logs:     []LogEntry{},
-		tasks:    []TaskView{},
-		active:   []Active{},
-		warnings: []string{},
-		subs:     make(map[chan struct{}]struct{}),
+		maxLogs:      maxLogs,
+		logs:         []LogEntry{},
+		tasks:        []TaskView{},
+		active:       []Active{},
+		warnings:     []string{},
+		subs:         make(map[chan struct{}]struct{}),
+		now:          time.Now,
+		speedSamples: make(map[string]activeSpeedSample),
 	}
 }
 
@@ -121,25 +149,57 @@ func (b *Bus) SetTasks(tasks []TaskView) {
 	b.notifyLocked()
 }
 
-// SetActive 整体替换运行中进度。
-//
-// 按任务增量更新请用 UpdateActive/RemoveActive：那两者在锁内原地修改，
-// 不会覆盖并发任务的条目。
-func (b *Bus) SetActive(active []Active) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.active = cloneActive(active)
-	b.notifyLocked()
-}
-
 // UpdateActive 按 TaskID 原位替换 active 中的条目；不存在时追加到末尾。
 //
 // 整个操作在 b.mu 内完成，其他任务的条目保持不变且顺序不变。调用方只需
-// 构造本任务的快照，不必先 Snapshot 再 SetActive，因此也不会深拷贝日志、
-// 任务列表与警告。Active 全是值字段，写入后调用方无法再影响内部状态。
+// 构造本任务的快照，因此也不会深拷贝日志、任务列表与警告。Active 全是
+// 值字段，写入后调用方无法再影响内部状态。
+//
+// 读/写速度在这里按 BytesDone/BytesWritten 的增量计算（带指数平滑）；
+// 阶段变化或间隔不足 speedMinInterval 时沿用上次值或重置为 0。
 func (b *Bus) UpdateActive(active Active) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	now := b.now()
+	prev, ok := b.speedSamples[active.TaskID]
+	switch {
+	case !ok || prev.phase != active.Phase:
+		active.ReadSpeed = 0
+		active.WriteSpeed = 0
+		b.speedSamples[active.TaskID] = activeSpeedSample{
+			at:           now,
+			phase:        active.Phase,
+			bytesDone:    active.BytesDone,
+			bytesWritten: active.BytesWritten,
+		}
+	default:
+		elapsed := now.Sub(prev.at)
+		if elapsed >= speedMinInterval {
+			read := float64(active.BytesDone-prev.bytesDone) / elapsed.Seconds()
+			write := float64(active.BytesWritten-prev.bytesWritten) / elapsed.Seconds()
+			if read < 0 {
+				read = 0
+			}
+			if write < 0 {
+				write = 0
+			}
+			active.ReadSpeed = smoothSpeed(prev.readSpeed, read)
+			active.WriteSpeed = smoothSpeed(prev.writeSpeed, write)
+			b.speedSamples[active.TaskID] = activeSpeedSample{
+				at:           now,
+				phase:        active.Phase,
+				bytesDone:    active.BytesDone,
+				bytesWritten: active.BytesWritten,
+				readSpeed:    active.ReadSpeed,
+				writeSpeed:   active.WriteSpeed,
+			}
+		} else {
+			// 间隔太短，沿用上次速度并保留原采样时间，让下次覆盖更长窗口。
+			active.ReadSpeed = prev.readSpeed
+			active.WriteSpeed = prev.writeSpeed
+		}
+	}
 
 	for i := range b.active {
 		if b.active[i].TaskID == active.TaskID {
@@ -152,6 +212,29 @@ func (b *Bus) UpdateActive(active Active) {
 	b.notifyLocked()
 }
 
+// smoothSpeed 对新旧速率做指数平滑；首次有值时直接采用新值。
+func smoothSpeed(prev, next float64) float64 {
+	if prev <= 0 {
+		return next
+	}
+	return prev*0.6 + next*0.4
+}
+
+// ActiveByTask 返回指定任务当前的 active 进度副本；不存在时返回 false。
+//
+// 只读访问器供按任务轮询进度的作业管理器使用，避免为一条记录深拷贝整个
+// Snapshot（日志环形缓冲、任务列表与警告）。
+func (b *Bus) ActiveByTask(taskID string) (Active, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := range b.active {
+		if b.active[i].TaskID == taskID {
+			return b.active[i], true
+		}
+	}
+	return Active{}, false
+}
+
 // RemoveActive 删除指定任务的 active 条目；不存在时 no-op。
 //
 // 只影响目标 TaskID，其他任务的条目保持不变。
@@ -159,6 +242,7 @@ func (b *Bus) RemoveActive(taskID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	delete(b.speedSamples, taskID)
 	for i := range b.active {
 		if b.active[i].TaskID != taskID {
 			continue
@@ -172,34 +256,45 @@ func (b *Bus) RemoveActive(taskID string) {
 	}
 }
 
-// SetMessage 设置界面底部消息（任务结束摘要等）。
-func (b *Bus) SetMessage(msg string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.message = msg
-	b.notifyLocked()
-}
-
-// AddWarning 追加一条警告，超过上限时保留最近 200 条。
-func (b *Bus) AddWarning(msg string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
+// appendWarningLocked 追加一条警告；调用方必须持有 b.mu。
+func (b *Bus) appendWarningLocked(msg string) {
 	if len(b.warnings) < maxWarnings {
 		b.warnings = append(b.warnings, msg)
-	} else {
-		copy(b.warnings, b.warnings[1:])
-		b.warnings[len(b.warnings)-1] = msg
+		return
 	}
-	b.notifyLocked()
+	copy(b.warnings, b.warnings[1:])
+	b.warnings[len(b.warnings)-1] = msg
 }
 
-// SetCounts 设置本次运行的错误数与警告数。
-func (b *Bus) SetCounts(errors, warnings int) {
+// PublishResult 记录一次备份/恢复/维护作业结束的界面摘要。
+//
+// message 覆盖当前提示消息；warnings 中非空且本次调用内重复的条目只追加
+// 一次；warning_count 是本调用写入的去重后警告数；error_count 由调用方
+// 根据本次结果给出。生产路径应在任务/作业结束时调用一次，避免重复写。
+func (b *Bus) PublishResult(message string, warnings []string, errorCount int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.errorCount = errors
-	b.warningCount = warnings
+
+	seen := make(map[string]struct{}, len(warnings))
+	written := 0
+	for _, warning := range warnings {
+		warning = strings.TrimSpace(warning)
+		if warning == "" {
+			continue
+		}
+		if _, ok := seen[warning]; ok {
+			continue
+		}
+		seen[warning] = struct{}{}
+		b.appendWarningLocked(warning)
+		written++
+	}
+	if errorCount < 0 {
+		errorCount = 0
+	}
+	b.message = message
+	b.errorCount = errorCount
+	b.warningCount = written
 	b.notifyLocked()
 }
 

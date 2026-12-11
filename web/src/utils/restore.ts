@@ -2,8 +2,14 @@
 import type { RestoreConflict, RestoreEntryType, RestoreVersion } from '../api/types'
 import { formatBytes, formatDateTime } from './format'
 
-/** Windows 盘符或 Unix 根目录开头；恢复目标不允许相对路径。 */
-export const RESTORE_ABSOLUTE_PATH_PATTERN = /^(?:[A-Za-z]:[\\/]|\/)/
+/**
+ * 恢复目标的绝对路径判定，与备份向导的 ABSOLUTE_PATH_PATTERN 保持一致：
+ * - Windows：盘符（C:\ / C:/）、UNC（\\server\share）、\\?\ 长路径/设备路径；
+ *   UNC 分支会同时覆盖 \\?\C:\... 与 \\?\UNC\server\share\...
+ * - Unix：只认 / 开头，不接受任何反斜杠形式。
+ */
+export const RESTORE_ABSOLUTE_PATH_PATTERN =
+  /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+|\/)/
 
 export function isAbsoluteRestorePath(value: string): boolean {
   return RESTORE_ABSOLUTE_PATH_PATTERN.test(value.trim())

@@ -7,9 +7,14 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
+	"log"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,16 +57,17 @@ type Options struct {
 
 // Server 持有状态总线、前端资源、版本信息与任务访问入口。
 type Server struct {
-	bus       *state.Bus
-	assets    fs.FS
-	version   string
-	store     *config.Store
-	sched     *scheduler.Scheduler
-	restore   *restorejob.Manager
-	repair    *repairjob.Manager
-	dataDir   string
-	listen    string
-	startedAt time.Time
+	bus        *state.Bus
+	assets     fs.FS
+	version    string
+	store      *config.Store
+	sched      *scheduler.Scheduler
+	restore    *restorejob.Manager
+	repair     *repairjob.Manager
+	dataDir    string
+	listen     string
+	startedAt  time.Time
+	filesCache *filesCache
 
 	metricsMu           sync.Mutex
 	lastMetrics         fsutil.SystemCounters
@@ -89,16 +95,17 @@ func New(opts Options) *Server {
 		assets = webassets.Dist()
 	}
 	return &Server{
-		bus:       bus,
-		assets:    assets,
-		version:   opts.Version,
-		store:     opts.Store,
-		sched:     opts.Sched,
-		restore:   opts.Restore,
-		repair:    opts.Repair,
-		dataDir:   opts.DataDir,
-		listen:    opts.Listen,
-		startedAt: opts.StartedAt,
+		bus:        bus,
+		assets:     assets,
+		version:    opts.Version,
+		store:      opts.Store,
+		sched:      opts.Sched,
+		restore:    opts.Restore,
+		repair:     opts.Repair,
+		dataDir:    opts.DataDir,
+		listen:     opts.Listen,
+		startedAt:  opts.StartedAt,
+		filesCache: newFilesCache(nil),
 	}
 }
 
@@ -108,6 +115,11 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {
+	if isMutatingAPIPath(r) && !sameOriginRequest(r) {
+		writeError(w, r, http.StatusForbidden, "拒绝跨站请求")
+		return
+	}
+
 	switch {
 	case r.URL.Path == "/api/state":
 		s.handleState(w, r)
@@ -142,6 +154,93 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	default:
 		s.handleStatic(w, r)
 	}
+}
+
+// isMutatingAPIPath 判断请求是否是会改变状态的 API 调用；GET/HEAD/OPTIONS
+// 保持只读，不参与同源校验，避免影响正常页面加载与 SSE。
+func isMutatingAPIPath(r *http.Request) bool {
+	if r.URL.Path != "/api" && !strings.HasPrefix(r.URL.Path, "/api/") {
+		return false
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	default:
+		return true
+	}
+}
+
+// sameOriginRequest 用浏览器提供的同源信息阻止跨站写入请求。
+//
+// 判定顺序：Sec-Fetch-Site=cross-site 直接拒绝；Origin 优先，其次 Referer；
+// 两者都不存在时视为非浏览器客户端（curl/脚本），保留可用。Origin/Referer
+// 的 host 必须与请求 Host 完全一致。
+func sameOriginRequest(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
+
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		origin = strings.TrimSpace(r.Header.Get("Referer"))
+	}
+	if origin == "" {
+		return true
+	}
+	if strings.EqualFold(origin, "null") {
+		return false
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	return strings.EqualFold(parsed.Host, r.Host)
+}
+
+// logWebError 把 Web 层捕获的内部错误写入标准日志；Web 层没有注入 logger，
+// 与历史日志读取失败的处理方式保持一致。
+func logWebError(scope string, err error) {
+	if err == nil {
+		return
+	}
+	log.Printf("web: %s: %v", scope, err)
+}
+
+// isInternalError 判断错误是否更像服务端内部故障而不是客户端参数错误。
+// 只用于决定响应状态与是否隐藏原始错误；无法识别的错误仍按客户端错误处理，
+// 以保留恢复/修复引擎现有的中文校验提示。
+func isInternalError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	message := err.Error()
+	for _, marker := range []string{
+		"缺少数据目录",
+		"任务存储未配置",
+		"读取任务",
+		"检查备份状态失败",
+		"管理器已停止",
+		"打开索引库",
+		"写入索引库",
+		"读取索引库",
+		"检查索引库",
+		"读取版本",
+		"读取备份目标目录失败",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		// 用户提供的路径不存在/无权限仍按参数错误处理；其余文件系统错误
+		//（磁盘 IO、句柄异常等）按内部错误处理，不把原始路径细节回给客户端。
+		return !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission)
+	}
+	return false
 }
 
 type errorBody struct {

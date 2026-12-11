@@ -32,14 +32,7 @@ func TestPipelineFileLevelDedupe(t *testing.T) {
 	if !result.NewVersion {
 		t.Fatal("应创建新版本")
 	}
-	if result.UploadedBlocks != 2 {
-		// a.bin 与 c.bin 各 1 块；b.bin 与 a.bin 内容相同，完全复用。
-		t.Fatalf("UploadedBlocks = %d, want 2", result.UploadedBlocks)
-	}
-	if result.ReusedBlocks != 1 {
-		t.Fatalf("ReusedBlocks = %d, want 1", result.ReusedBlocks)
-	}
-
+	// 内容去重由下面共享 blockset 的索引断言验证，不再依赖 Result 计数。
 	db := h.openIndex(task.ID)
 	ctx := context.Background()
 	filesets, err := db.ListFileSets(ctx)
@@ -229,9 +222,9 @@ func TestPipelineTmpCleanup(t *testing.T) {
 	task := h.task("tmpclean")
 	h.write("a.txt", []byte("alpha"))
 
-	tmpDir := filepath.Join(h.target, ".tmp")
+	tmpDir := volume.TempDir(h.target)
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-		t.Fatalf("创建 .tmp 失败: %v", err)
+		t.Fatalf("创建 tmp 失败: %v", err)
 	}
 	taskFiles := []string{
 		"tmpclean_dblock.tmp-123",
@@ -262,6 +255,91 @@ func TestPipelineTmpCleanup(t *testing.T) {
 	}
 	if !pipelineContainsSubstring(result.Warnings, "跳过临时目录") {
 		t.Fatalf("应记录跳过目录的 warning，实际: %v", result.Warnings)
+	}
+	if info, err := os.Stat(tmpDir); err != nil || !info.IsDir() {
+		t.Fatalf("非空 tmp 应保留，stat 错误 = %v", err)
+	}
+}
+
+// TestPipelineRemovesEmptyTmpDir 验证成功运行后空的 tmp 目录被删除。
+func TestPipelineRemovesEmptyTmpDir(t *testing.T) {
+	h := pipelineNewHarness(t)
+	task := h.task("tmpempty")
+	h.write("a.txt", []byte("alpha"))
+
+	if result := h.mustRun(task); !result.NewVersion {
+		t.Fatal("应创建新版本")
+	}
+	if _, err := os.Stat(volume.TempDir(h.target)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("空的 tmp 应删除，stat 错误 = %v", err)
+	}
+}
+
+// TestPipelineRemovesEmptyTmpDirOnNoChanges 验证“无变化”返回路径也会删除空的 tmp。
+func TestPipelineRemovesEmptyTmpDirOnNoChanges(t *testing.T) {
+	h := pipelineNewHarness(t)
+	task := h.task("tmpnochange")
+	h.write("a.txt", []byte("alpha"))
+	h.mustRun(task)
+
+	result, err := h.run(task)
+	if err != nil {
+		t.Fatalf("第二次 Run 失败: %v", err)
+	}
+	if result.NewVersion {
+		t.Fatal("无变化时不应创建新版本")
+	}
+	if _, err := os.Stat(volume.TempDir(h.target)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("无变化返回后空的 tmp 应删除，stat 错误 = %v", err)
+	}
+}
+
+// TestPipelineMigratesLegacyTmpDir 验证旧版 .tmp 中的 pending 清单与临时文件
+// 会在下次运行开始时迁移到 tmp，并按新目录清理。
+func TestPipelineMigratesLegacyTmpDir(t *testing.T) {
+	h := pipelineNewHarness(t)
+	task := h.task("legacytmp")
+	h.write("a.txt", []byte("alpha"))
+
+	legacy := filepath.Join(h.target, volume.LegacyDirTemp)
+	if err := os.MkdirAll(legacy, 0o755); err != nil {
+		t.Fatalf("创建旧临时目录失败: %v", err)
+	}
+	journalPath := filepath.Join(legacy, task.ID+".pending.json")
+	journalData := []byte(`{"task_id":"legacytmp","volumes":[]}`)
+	if err := os.WriteFile(journalPath, journalData, 0o644); err != nil {
+		t.Fatalf("写入旧 pending 清单失败: %v", err)
+	}
+	stale := filepath.Join(legacy, task.ID+"_dblock.tmp-1")
+	if err := os.WriteFile(stale, []byte("stale"), 0o644); err != nil {
+		t.Fatalf("写入旧临时文件失败: %v", err)
+	}
+
+	if result := h.mustRun(task); !result.NewVersion {
+		t.Fatal("应创建新版本")
+	}
+	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("旧 .tmp 应迁移后删除，stat 错误 = %v", err)
+	}
+	if _, err := os.Stat(volume.TempDir(h.target)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("迁移后可清理的 tmp 应删除，stat 错误 = %v", err)
+	}
+}
+
+// TestPipelineKeepsTmpPathThatIsFile 验证 tmp 被普通文件占用时不会被删掉，
+// 备份按读取临时目录失败返回错误。
+func TestPipelineKeepsTmpPathThatIsFile(t *testing.T) {
+	h := pipelineNewHarness(t)
+	task := h.task("tmpfile")
+	h.write("a.txt", []byte("alpha"))
+
+	tmpPath := volume.TempDir(h.target)
+	pipelineWriteFile(t, h.target, volume.DirTemp, []byte("not-a-dir"))
+	if _, err := h.run(task); err == nil {
+		t.Fatal("tmp 是普通文件时应返回错误")
+	}
+	if got, err := os.ReadFile(tmpPath); err != nil || string(got) != "not-a-dir" {
+		t.Fatalf("tmp 普通文件不应被删除: %q, %v", got, err)
 	}
 }
 
@@ -295,8 +373,8 @@ func TestPipelinePrecheckFailureCleanup(t *testing.T) {
 	if statErr != nil || info.IsDir() {
 		t.Fatalf("目标文件不应被修改")
 	}
-	if _, statErr := os.Stat(filepath.Join(h.target, ".tmp")); statErr == nil {
-		t.Fatal("失败后不应在目标文件下创建 .tmp")
+	if _, statErr := os.Stat(volume.TempDir(h.target)); statErr == nil {
+		t.Fatal("失败后不应在目标文件下创建 tmp")
 	}
 }
 
@@ -456,6 +534,7 @@ func TestPipelineCancellation(t *testing.T) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cancelDone := make(chan struct{})
+	var canceledAtFiles int64
 	go func() {
 		defer close(cancelDone)
 		deadline := time.After(20 * time.Second)
@@ -469,6 +548,7 @@ func TestPipelineCancellation(t *testing.T) {
 				for _, active := range h.bus.Snapshot().Active {
 					// 处理到 80 个文件时至少已封存过几个小卷。
 					if active.TaskID == task.ID && active.Phase == "processing" && active.FilesDone >= 80 {
+						canceledAtFiles = active.FilesDone
 						cancel()
 						return
 					}
@@ -486,8 +566,8 @@ func TestPipelineCancellation(t *testing.T) {
 	if result.NewVersion {
 		t.Fatal("取消的运行不应创建新版本")
 	}
-	if result.UploadedBlocks < 80 {
-		t.Fatalf("取消前应已处理至少 80 个块，实际 %d", result.UploadedBlocks)
+	if canceledAtFiles < 80 {
+		t.Fatalf("取消前已处理文件数 = %d，期望至少 80", canceledAtFiles)
 	}
 
 	afterFilesets, err := db.ListFileSets(ctx)

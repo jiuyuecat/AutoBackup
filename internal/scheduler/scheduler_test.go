@@ -337,11 +337,85 @@ func newQueueTestScheduler(ids ...string) *Scheduler {
 		tasks:     make(map[string]*taskEntry, len(ids)),
 		lifecycle: context.Background(),
 		started:   true,
+		now:       time.Now,
 	}
 	for _, id := range ids {
 		s.tasks[id] = &taskEntry{task: config.Task{ID: id}, status: statusIdle}
 	}
 	return s
+}
+
+// TestQueuedCancelRecomputesNext 验证排队中取消后按当前计划重算下次运行
+// 时间，而不是留下零值导致永久停摆。
+func TestQueuedCancelRecomputesNext(t *testing.T) {
+	now := at(2026, 12, 8, 10, 0)
+	clock := newFakeClock(now)
+	tests := []struct {
+		name     string
+		schedule string
+		want     time.Time
+	}{
+		{name: "间隔任务", schedule: "1h", want: now.Add(time.Hour)},
+		{name: "固定任务", schedule: "12:00", want: at(2026, 12, 8, 12, 0)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheduler := newQueueTestScheduler("a")
+			scheduler.now = clock.Now
+			scheduler.tasks["a"].task = config.Task{
+				ID:           "a",
+				Schedule:     tt.schedule,
+				ScheduleDays: "all",
+			}
+			if !scheduler.Enqueue("a") {
+				t.Fatal("空闲任务应能入队")
+			}
+			if n, ok := scheduler.NextRun("a"); ok {
+				t.Fatalf("入队后 next 应为零值，实际 %v", n)
+			}
+			if !scheduler.Cancel("a") {
+				t.Fatal("取消排队任务应返回 true")
+			}
+			next, ok := scheduler.NextRun("a")
+			if !ok {
+				t.Fatal("取消排队后应重算 next")
+			}
+			if !next.Equal(tt.want) {
+				t.Fatalf("取消后 next = %v, 期望 %v", next, tt.want)
+			}
+		})
+	}
+}
+
+// TestQueuedCancelKeepsScheduling 验证取消排队任务后，到达重算的 next 时
+// 调度循环仍会自动触发，而不是永久停在 idle。
+func TestQueuedCancelKeepsScheduling(t *testing.T) {
+	now := at(2026, 12, 8, 10, 0)
+	clock := newFakeClock(now)
+	store := newTestStore(t)
+	createTestTask(t, store, "a", true, "1h")
+	setTestState(t, store, config.TaskState{
+		TaskID:  "a",
+		LastRun: now.UTC().Format(time.RFC3339),
+	})
+
+	runner := newChannelRunner()
+	scheduler := New(testOptions(store, clock, runner))
+	startScheduler(t, scheduler)
+
+	if !scheduler.Enqueue("a") {
+		t.Fatal("手动入队失败")
+	}
+	if !scheduler.Cancel("a") {
+		t.Fatal("取消排队任务失败")
+	}
+	next, ok := scheduler.NextRun("a")
+	if !ok || !next.Equal(now.Add(time.Hour)) {
+		t.Fatalf("取消后 next = %v/%v, 期望 %v", next, ok, now.Add(time.Hour))
+	}
+
+	clock.Advance(time.Hour)
+	receiveTask(t, runner.started, 2*time.Second, "a")
 }
 
 func TestQueueDuplicateAndCancel(t *testing.T) {
@@ -424,13 +498,14 @@ func TestCancelRunningTask(t *testing.T) {
 // ---------- 固定时间补跑 ----------
 
 func TestFixedScheduleCatchUp(t *testing.T) {
-	now := at(2026, 12, 8, 10, 0)
+	// 12:03 启动，存储的 next_run 是计划内的 12:00，处于 10 分钟补跑窗口。
+	now := at(2026, 12, 8, 12, 3)
 	clock := newFakeClock(now)
 	store := newTestStore(t)
 	createTestTask(t, store, "a", true, "12:00")
 	setTestState(t, store, config.TaskState{
 		TaskID:  "a",
-		NextRun: now.Add(-3 * time.Minute).UTC().Format(time.RFC3339),
+		NextRun: at(2026, 12, 8, 12, 0).UTC().Format(time.RFC3339),
 	})
 
 	runner := newChannelRunner()
@@ -458,13 +533,14 @@ func TestFixedScheduleCatchUp(t *testing.T) {
 }
 
 func TestFixedScheduleStaleNextRunNotCaughtUp(t *testing.T) {
-	now := at(2026, 12, 8, 10, 0)
+	// 12:30 启动，计划内的 12:00 已过去 30 分钟，超过 10 分钟补跑窗口。
+	now := at(2026, 12, 8, 12, 30)
 	clock := newFakeClock(now)
 	store := newTestStore(t)
 	createTestTask(t, store, "a", true, "12:00")
 	setTestState(t, store, config.TaskState{
 		TaskID:  "a",
-		NextRun: now.Add(-30 * time.Minute).UTC().Format(time.RFC3339),
+		NextRun: at(2026, 12, 8, 12, 0).UTC().Format(time.RFC3339),
 	})
 
 	runner := newChannelRunner()
@@ -475,7 +551,7 @@ func TestFixedScheduleStaleNextRunNotCaughtUp(t *testing.T) {
 	if !ok {
 		t.Fatal("应计算出顺延后的下次运行时间")
 	}
-	if want := at(2026, 12, 8, 12, 0); !next.Equal(want) {
+	if want := at(2026, 12, 9, 12, 0); !next.Equal(want) {
 		t.Fatalf("下次运行时间 = %v, 期望 %v", next, want)
 	}
 
@@ -483,6 +559,57 @@ func TestFixedScheduleStaleNextRunNotCaughtUp(t *testing.T) {
 	case id := <-runner.started:
 		t.Fatalf("超过 10 分钟的任务不应补跑，实际执行 %s", id)
 	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+// TestFixedScheduleIgnoresStaleStoredNextRun 验证修改固定时间计划后，数据库里
+// 未来但不再匹配当前计划的 next_run 不会覆盖新计划。
+func TestFixedScheduleIgnoresStaleStoredNextRun(t *testing.T) {
+	now := at(2026, 12, 8, 10, 0)
+	clock := newFakeClock(now)
+	store := newTestStore(t)
+	createTestTask(t, store, "a", true, "15:00")
+	setTestState(t, store, config.TaskState{
+		TaskID:  "a",
+		NextRun: at(2026, 12, 9, 9, 0).UTC().Format(time.RFC3339),
+	})
+
+	scheduler := New(testOptions(store, clock, newChannelRunner()))
+	startScheduler(t, scheduler)
+
+	next, ok := scheduler.NextRun("a")
+	if !ok {
+		t.Fatal("应计算出新计划的下次运行时间")
+	}
+	if want := at(2026, 12, 8, 15, 0); !next.Equal(want) {
+		t.Fatalf("下次运行时间 = %v, 期望 %v", next, want)
+	}
+}
+
+// TestCancelRunningOverdueIntervalKeepsSchedule 验证间隔任务运行超过一个间隔
+// 后被取消，不会把 next 永久置零，而是从取消时刻起算下一个间隔。
+func TestCancelRunningOverdueIntervalKeepsSchedule(t *testing.T) {
+	now := at(2026, 12, 8, 10, 0)
+	clock := newFakeClock(now)
+	store := newTestStore(t)
+	createTestTask(t, store, "a", true, "1m")
+
+	runner := newCtxRunner()
+	scheduler := New(testOptions(store, clock, runner))
+	startScheduler(t, scheduler)
+	receiveTask(t, runner.started, 2*time.Second, "a")
+
+	clock.Advance(3 * time.Minute)
+	if !scheduler.Cancel("a") {
+		t.Fatal("取消运行中任务应返回 true")
+	}
+
+	next, ok := scheduler.NextRun("a")
+	if !ok {
+		t.Fatal("取消超时间隔任务后应保留下次运行时间")
+	}
+	if want := clock.Now().Add(time.Minute); !next.Equal(want) {
+		t.Fatalf("下次运行时间 = %v, 期望 %v", next, want)
 	}
 }
 

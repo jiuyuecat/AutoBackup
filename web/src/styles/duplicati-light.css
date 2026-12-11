@@ -118,10 +118,6 @@ html[data-theme="light"] .sidebar-title {
   color: var(--sidebar-text, #17181a);
 }
 
-html[data-theme="light"] .sidebar-subtitle {
-  color: var(--sidebar-muted, var(--muted));
-}
-
 html[data-theme="light"] .sidebar-theme {
   border-color: var(--sidebar-border, var(--border));
   background: transparent;
@@ -146,10 +142,6 @@ html[data-theme="light"] .sidebar-nav {
   color: var(--sidebar-text, var(--text));
 }
 
-html[data-theme="light"] .sidebar-group-label {
-  color: #6b7280;
-}
-
 html[data-theme="light"] .nav-item {
   color: var(--sidebar-muted, #4b5563);
 }
@@ -172,39 +164,6 @@ html[data-theme="light"] .nav-item.active .app-icon {
 html[data-theme="light"] .sidebar-foot {
   background: transparent;
   color: var(--sidebar-muted, var(--muted));
-}
-
-html[data-theme="light"] .sidebar-about {
-  color: var(--sidebar-text, #4b5563);
-}
-
-html[data-theme="light"] .sidebar-about:hover {
-  background: var(--sidebar-hover, #f2f4f7);
-  color: var(--sidebar-text, #17181a);
-}
-
-html[data-theme="light"] .sidebar-about[aria-current="page"] {
-  background: var(--sidebar-active, #eceef1);
-}
-
-html[data-theme="light"] .sidebar-divider {
-  background: var(--sidebar-border, var(--border-soft));
-}
-
-html[data-theme="light"] .sidebar-connection {
-  color: var(--muted);
-}
-
-html[data-theme="light"] .sidebar-connection.tone-ok {
-  color: #1e7b34;
-}
-
-html[data-theme="light"] .sidebar-connection.tone-warn {
-  color: #8a5300;
-}
-
-html[data-theme="light"] .sidebar-connection.tone-err {
-  color: #b42318;
 }
 
 html[data-theme="light"] .sidebar-build {
@@ -251,12 +210,6 @@ html[data-theme="light"] .badge {
   color: var(--muted);
 }
 
-html[data-theme="light"] .badge-count {
-  border-color: #bfd3f6;
-  background: #eff6ff;
-  color: #1d4ed8;
-}
-
 html[data-theme="light"] .badge-ok {
   border-color: #b9dfc4;
   background: #edf8f0;
@@ -280,10 +233,6 @@ html[data-theme="light"] .badge-idle {
 }
 
 /* ===== 页面与卡片 ===== */
-html[data-theme="light"] .page-title {
-  color: var(--text);
-}
-
 html[data-theme="light"] .hint {
   color: var(--muted);
 }
@@ -463,10 +412,6 @@ html[data-theme="light"] .tbl tbody tr:hover td {
   background: #f7f8fa;
 }
 
-html[data-theme="light"] .empty-cell {
-  color: var(--muted);
-}
-
 html[data-theme="light"] .tag {
   border-color: var(--border);
 }
@@ -490,14 +435,6 @@ html[data-theme="light"] .type-incremental {
   border-color: #dcc8ee;
   background: #f7f2fc;
   color: #6b21a8;
-}
-
-html[data-theme="light"] .cell-mono {
-  color: var(--text);
-}
-
-html[data-theme="light"] .src-cell {
-  color: var(--muted);
 }
 
 html[data-theme="light"] .status-pill {
@@ -631,8 +568,7 @@ html[data-theme="light"] .log-msg {
   color: inherit;
 }
 
-html[data-theme="light"] .log-empty,
-html[data-theme="light"] .log-more-hint {
+html[data-theme="light"] .log-empty {
   color: var(--muted);
 }
 
@@ -705,10 +641,6 @@ html[data-theme="light"] .step-track li.active .step-label {
 
 html[data-theme="light"] .step-track li.done .step-label {
   color: #2e7d32;
-}
-
-html[data-theme="light"] .step-desc {
-  color: #6b7280;
 }
 
 /* ===== 表单 ===== */
@@ -832,27 +764,6 @@ html[data-theme="light"] .chip-remove {
 html[data-theme="light"] .chip-remove:hover {
   background: #fdecec;
   color: #b42318;
-}
-
-html[data-theme="light"] .segmented {
-  border-color: var(--border);
-  background: #ffffff;
-}
-
-html[data-theme="light"] .segmented button {
-  border-right-color: var(--border-soft);
-  background: transparent;
-  color: var(--muted);
-}
-
-html[data-theme="light"] .segmented button:hover {
-  background: var(--panel-2);
-  color: var(--text);
-}
-
-html[data-theme="light"] .segmented button.active {
-  background: #eff6ff;
-  color: var(--accent-2);
 }
 
 html[data-theme="light"] .day-btn {
@@ -1042,27 +953,6 @@ html[data-theme="light"] .restore-warnings-title {
 }
 
 /* ===== 任务列表 ===== */
-html[data-theme="light"] .task-card {
-  background: var(--panel);
-}
-
-html[data-theme="light"] .task-card-bar {
-  border-bottom-color: var(--border-soft);
-  background: #f7f8fa;
-}
-
-html[data-theme="light"] .select-all {
-  color: var(--muted);
-}
-
-html[data-theme="light"] .selection-note {
-  color: var(--accent-2);
-}
-
-html[data-theme="light"] .selection-note.muted {
-  color: var(--muted);
-}
-
 html[data-theme="light"] .empty-state {
   color: var(--text);
 }
@@ -1204,41 +1094,7 @@ html[data-theme="light"] .task-progress-waiting {
   color: var(--warn);
 }
 
-/* ===== 折叠卡片 ===== */
-html[data-theme="light"] .fold-card {
-  background: var(--panel);
-}
-
-html[data-theme="light"] .fold-head {
-  background: transparent;
-  color: inherit;
-}
-
-html[data-theme="light"] .fold-head:hover {
-  background: #f5f7f9;
-}
-
-html[data-theme="light"] .fold-title {
-  color: #3f4650;
-}
-
-html[data-theme="light"] .fold-hint {
-  color: var(--muted);
-}
-
-html[data-theme="light"] .fold-chevron {
-  color: var(--muted);
-}
-
 /* ===== 设置页 ===== */
-html[data-theme="light"] .settings-head {
-  border-bottom-color: var(--border-soft);
-}
-
-html[data-theme="light"] .settings-intro {
-  color: var(--muted);
-}
-
 html[data-theme="light"] .settings-sections {
   color: var(--text);
 }
@@ -1250,10 +1106,6 @@ html[data-theme="light"] .settings-card {
 html[data-theme="light"] .yaml-text {
   background: #ffffff;
   color: var(--text);
-}
-
-html[data-theme="light"] .import-block {
-  border-top-color: var(--border);
 }
 
 html[data-theme="light"] .import-report {
@@ -1271,18 +1123,6 @@ html[data-theme="light"] .import-errors {
 }
 
 /* ===== 日志页 ===== */
-html[data-theme="light"] .logs-toolbar {
-  border-bottom-color: var(--border-soft);
-}
-
-html[data-theme="light"] .logs-title {
-  color: #3f4650;
-}
-
-html[data-theme="light"] .logs-status {
-  color: var(--muted);
-}
-
 html[data-theme="light"] .logs-filter-label {
   color: var(--muted);
 }

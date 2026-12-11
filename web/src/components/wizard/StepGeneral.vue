@@ -21,7 +21,7 @@ defineProps<{
         type="text"
         class="text-input"
         maxlength="100"
-        placeholder="你的备份名称"
+        placeholder="你的任务名称，例如：任务1"
         :aria-invalid="Boolean(errors.name)"
       />
       <div v-if="errors.name" class="field-error">{{ errors.name }}</div>
@@ -38,7 +38,7 @@ defineProps<{
         class="text-input"
         :disabled="isEdit"
         maxlength="64"
-        placeholder="例如：任务1"
+        placeholder="你的任务ID，例如：server"
         :aria-invalid="Boolean(errors.id)"
       />
       <div v-if="errors.id" class="field-error">{{ errors.id }}</div>

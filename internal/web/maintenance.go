@@ -18,6 +18,9 @@ type orphanBody struct {
 type orphanCleanupBody struct {
 	Mode  string   `json:"mode"`
 	Names []string `json:"names"`
+	// Others 是分析结果中 Report.Others 的相对路径，精确匹配；与 Names
+	// 都为空时清理全部未记录卷，只带 Others 时只清理这些文件。
+	Others []string `json:"others"`
 	// AllowDList 表示用户已确认连同未记录的 dlist 一起处理。
 	AllowDList bool `json:"allow_dlist"`
 }
@@ -98,6 +101,7 @@ func (s *Server) taskOrphanCleanup(w http.ResponseWriter, r *http.Request, id st
 		TaskID:      id,
 		Mode:        repairjob.ModeCleanup,
 		Names:       body.Names,
+		Others:      body.Others,
 		CleanupMode: mode,
 		AllowDList:  body.AllowDList,
 	})

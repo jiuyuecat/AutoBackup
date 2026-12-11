@@ -64,7 +64,10 @@ type fileDTO struct {
 type filesBody struct {
 	OK    bool      `json:"ok"`
 	Files []fileDTO `json:"files"`
-	Total int       `json:"total"`
+	// Total 是当前目录直接子项总数；RecordsTotal 是当前目录（含所有层级）
+	// 的文件记录总数，供界面显示“本版本共 N 条记录”。
+	Total        int `json:"total"`
+	RecordsTotal int `json:"records_total"`
 }
 
 type restoreSubmitBody struct {
@@ -103,6 +106,11 @@ func (s *Server) restoreScan(w http.ResponseWriter, r *http.Request) {
 	}
 	source, err := s.restore.ScanCustomSource(r.Context(), req.Path)
 	if err != nil {
+		if isInternalError(err) {
+			logWebError("扫描恢复目录失败", err)
+			writeError(w, r, http.StatusInternalServerError, "扫描恢复目录失败")
+			return
+		}
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("扫描恢复目录失败: %v", err))
 		return
 	}
@@ -283,12 +291,21 @@ func (s *Server) taskFiles(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	prefix := normalizePathPrefix(query.Get("path"))
 
+	cacheSource := strings.TrimSpace(id)
+	cacheVersion := version
 	var files []fileDTO
+	generation := ""
 	switch task.Type {
 	case config.TaskTypeFull:
-		files, err = s.fullFiles(task.TargetPath, task.ID, version, prefix)
+		files, generation, err = s.fullFiles(task.TargetPath, task.ID, version, cacheSource)
 	case config.TaskTypeIncremental:
-		files, err = s.incrementalFiles(r, indexDir, task.ID, version, prefix)
+		// version=0 必须先解析为具体 fileset ID，否则新版本提交后旧缓存仍
+		// 会以 "0" 为 key 返回过期内容。解析只需读最新版本元数据，不会
+		// 重复读取整版本记录。
+		cacheVersion, err = s.resolveIncrementalVersionForFiles(r, indexDir, task.ID, version)
+		if err == nil {
+			files, err = s.incrementalFiles(r, indexDir, task.ID, cacheVersion, cacheSource)
+		}
 	default:
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("任务 %s 的类型 %q 不受支持", task.ID, task.Type))
 		return
@@ -303,11 +320,18 @@ func (s *Server) taskFiles(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 
-	total := len(files)
+	// 目录列表按“直接子项”分页：嵌套路径折叠成目录节点，total 不再是
+	// 文件记录数，否则界面上的“加载更多根条目”会按记录翻页。
+	children, recordsTotal, ok := s.filesCache.getChildren(cacheSource, cacheVersion, generation, prefix)
+	if !ok {
+		children, recordsTotal = immediateChildren(prefix, files)
+		s.filesCache.putChildren(cacheSource, cacheVersion, generation, prefix, children, recordsTotal)
+	}
 	writeJSON(w, r, http.StatusOK, filesBody{
-		OK:    true,
-		Files: paginateFiles(files, offset, limit),
-		Total: total,
+		OK:           true,
+		Files:        paginateFiles(children, offset, limit),
+		Total:        len(children),
+		RecordsTotal: recordsTotal,
 	})
 }
 
@@ -328,6 +352,21 @@ func (s *Server) taskExport(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 
+	if message := s.taskExportBlockedMessage(task.ID); message != "" {
+		writeError(w, r, http.StatusConflict, message)
+		return
+	}
+	// 导出与删除版本/任务、compact 等写作业共用任务锁：导出期间不能让卷或
+	// 索引库被删除，否则下载会中途失败。
+	lock, err := s.lockTaskForActivity(task.ID)
+	if err != nil {
+		writeError(w, r, http.StatusConflict, err.Error())
+		return
+	}
+	if lock != nil {
+		defer s.unlockTaskForActivity(lock)
+	}
+
 	switch task.Type {
 	case config.TaskTypeFull:
 		s.exportFull(w, r, task.TargetPath, task.ID)
@@ -340,6 +379,24 @@ func (s *Server) taskExport(w http.ResponseWriter, r *http.Request, id string) {
 	default:
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("任务 %s 的类型 %q 不受支持", task.ID, task.Type))
 	}
+}
+
+// taskExportBlockedMessage 返回导出被拒绝的原因；任务空闲时返回空串。
+func (s *Server) taskExportBlockedMessage(taskID string) string {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return ""
+	}
+	if s.runningOrQueued(taskID) {
+		return "任务正在运行或排队中，无法导出"
+	}
+	if s.repair != nil && s.repair.ActiveTask(taskID) {
+		return "任务有校验/修复作业在排队或运行中，无法导出"
+	}
+	if s.restore != nil && s.restore.ActiveTask(taskID) {
+		return "任务有恢复/导出作业在排队或运行中，无法导出"
+	}
+	return ""
 }
 
 // exportFull 直接流式下载全量任务的目标 zip，不重新打包。
@@ -569,28 +626,83 @@ func normalizePathPrefix(value string) string {
 	return value
 }
 
-// matchPathPrefix 按字面前缀过滤；空前缀表示全部。
-func matchPathPrefix(path, prefix string) bool {
-	return prefix == "" || strings.HasPrefix(path, prefix)
+// immediateChildren 把匹配 prefix 的文件记录折叠成当前目录的直接子项，并
+// 返回匹配 prefix 的完整记录数（recordsTotal）。由更深路径推断出来的目录
+// 使用 type=dir；如果同一路径还有显式记录，则以显式记录为准。结果按路径
+// 升序，便于稳定分页。
+func immediateChildren(prefix string, files []fileDTO) ([]fileDTO, int) {
+	prefix = strings.Trim(prefix, "/")
+	base := prefix
+	if base != "" {
+		base += "/"
+	}
+	byPath := make(map[string]fileDTO)
+	recordsTotal := 0
+	for _, file := range files {
+		if prefix != "" {
+			if file.Path == prefix {
+				recordsTotal++
+				continue
+			}
+			if !strings.HasPrefix(file.Path, base) {
+				continue
+			}
+		}
+		recordsTotal++
+		rel := file.Path
+		if base != "" {
+			rel = file.Path[len(base):]
+		}
+		if rel == "" {
+			continue
+		}
+		if slash := strings.IndexByte(rel, '/'); slash >= 0 {
+			child := base + rel[:slash]
+			if _, ok := byPath[child]; !ok {
+				byPath[child] = fileDTO{Path: child, Type: "dir"}
+			}
+			continue
+		}
+		byPath[file.Path] = file
+	}
+	children := make([]fileDTO, 0, len(byPath))
+	for _, child := range byPath {
+		children = append(children, child)
+	}
+	sort.Slice(children, func(i, j int) bool { return children[i].Path < children[j].Path })
+	return children, recordsTotal
 }
 
-// fullFiles 打开全量 zip 并列出条目。
-func (s *Server) fullFiles(targetDir, taskID, version, prefix string) ([]fileDTO, error) {
-	zipPath, err := fullVersionPath(targetDir, taskID, version)
+// zipCacheGeneration 返回全量 zip 的缓存指纹：路径 + 字节数 + mtime。
+// 内容 hash 需要读取整个备份文件，成本过高；该指纹能覆盖正常的原子替换
+// （文件名、大小或修改时间变化），但同一路径下同 size 且同 mtime 的原位
+// 覆盖在 TTL 内不会被识别，这是已接受的缓存限制。
+func zipCacheGeneration(path string, info os.FileInfo) string {
+	return fmt.Sprintf("%s\x00%d\x00%d", path, info.Size(), info.ModTime().UnixNano())
+}
+
+// fullFiles 返回全量 zip 的全部条目，并返回用于缓存失效的签名。中央目录
+// 解析结果按 zip 路径 + size + mtime 缓存，翻页时不再重复打开 zip。
+func (s *Server) fullFiles(targetDir, taskID, version, cacheSource string) ([]fileDTO, string, error) {
+	zipPath, info, err := fullVersionFile(targetDir, taskID, version)
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	generation := zipCacheGeneration(zipPath, info)
+	if files, ok := s.filesCache.getRecords(cacheSource, version, generation); ok {
+		return files, generation, nil
 	}
 
 	reader, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return nil, statusError(http.StatusInternalServerError, "打开 zip 文件失败: %v", err)
+		return nil, "", statusError(http.StatusInternalServerError, "打开 zip 文件失败: %v", err)
 	}
 	defer func() { _ = reader.Close() }()
 
 	files := make([]fileDTO, 0, len(reader.File))
 	for _, file := range reader.File {
 		name, ok := normalizeZipEntryName(file.Name)
-		if !ok || !matchPathPrefix(name, prefix) {
+		if !ok {
 			continue
 		}
 		kind := "file"
@@ -609,26 +721,33 @@ func (s *Server) fullFiles(targetDir, taskID, version, prefix string) ([]fileDTO
 		})
 	}
 	sort.SliceStable(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-	return files, nil
+	s.filesCache.putRecords(cacheSource, version, generation, files)
+	return files, generation, nil
 }
 
 // fullVersionPath 校验版本名并返回 zip 路径；不合法返回 400，不存在返回 404。
 func fullVersionPath(targetDir, taskID, version string) (string, error) {
+	path, _, err := fullVersionFile(targetDir, taskID, version)
+	return path, err
+}
+
+// fullVersionFile 与 fullVersionPath 相同，额外返回 stat 结果，供缓存签名使用。
+func fullVersionFile(targetDir, taskID, version string) (string, os.FileInfo, error) {
 	if !restorejob.ValidFullVersionName(version, taskID) {
-		return "", statusError(http.StatusBadRequest, "备份文件名无效：必须是任务 %s 的 {taskid}_*.zip 文件名", taskID)
+		return "", nil, statusError(http.StatusBadRequest, "备份文件名无效：必须是任务 %s 的 {taskid}_*.zip 文件名", taskID)
 	}
 	path := filepath.Join(targetDir, version)
 	info, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return "", statusError(http.StatusNotFound, "全量备份文件不存在: %s", version)
+			return "", nil, statusError(http.StatusNotFound, "全量备份文件不存在: %s", version)
 		}
-		return "", statusError(http.StatusInternalServerError, "读取备份文件失败: %v", err)
+		return "", nil, statusError(http.StatusInternalServerError, "读取备份文件失败: %v", err)
 	}
 	if !info.Mode().IsRegular() {
-		return "", statusError(http.StatusBadRequest, "备份路径不是普通文件: %s", version)
+		return "", nil, statusError(http.StatusBadRequest, "备份路径不是普通文件: %s", version)
 	}
-	return path, nil
+	return path, info, nil
 }
 
 // normalizeZipEntryName 把条目名统一为 "/" 相对路径；目录去掉末尾 "/"。
@@ -659,11 +778,54 @@ func zipEntryTime(file *zip.File) time.Time {
 	return modified
 }
 
-// incrementalFiles 从索引库读取版本条目；versionID=0 表示最新版本。
-func (s *Server) incrementalFiles(r *http.Request, indexDir, taskID, version, prefix string) ([]fileDTO, error) {
+// resolveIncrementalVersionForFiles 把 version=0 解析为当前 fileset ID，
+// 供文件树缓存作为 key；显式版本 ID 原样返回。这样备份提交新版本后，latest
+// 的缓存 key 会自然改变，不必等待 TTL。
+func (s *Server) resolveIncrementalVersionForFiles(r *http.Request, indexDir, taskID, version string) (string, error) {
+	versionID, err := strconv.ParseInt(strings.TrimSpace(version), 10, 64)
+	if err != nil || versionID < 0 {
+		return "", statusError(http.StatusBadRequest, "version 参数必须是增量版本 ID")
+	}
+	if versionID > 0 {
+		return strconv.FormatInt(versionID, 10), nil
+	}
+
+	dbPath := filepath.Join(indexDir, taskID+".db")
+	if _, err := os.Stat(dbPath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", statusError(http.StatusNotFound, "任务 %s 的索引库不存在", taskID)
+		}
+		return "", statusError(http.StatusInternalServerError, "检查索引库失败: %v", err)
+	}
+	db, err := index.Open(dbPath)
+	if err != nil {
+		return "", statusError(http.StatusInternalServerError, "打开索引库失败: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	fileSet, err := db.LatestFileSet(r.Context())
+	if errors.Is(err, index.ErrNotFound) {
+		return "", statusError(http.StatusNotFound, "任务没有可恢复的版本")
+	}
+	if err != nil {
+		return "", statusError(http.StatusInternalServerError, "读取最新版本失败: %v", err)
+	}
+	return strconv.FormatInt(fileSet.ID, 10), nil
+}
+
+// incrementalFiles 从索引库读取版本的全部文件记录；versionID=0 表示最新
+// 版本。记录切片按任务/恢复源 + version 缓存，翻页不再打开索引库或解析
+// meta_json；缓存记录重新加载时会清掉同版本的目录折叠结果。
+func (s *Server) incrementalFiles(r *http.Request, indexDir, taskID, version, cacheSource string) ([]fileDTO, error) {
 	versionID, err := strconv.ParseInt(version, 10, 64)
 	if err != nil || versionID < 0 {
 		return nil, statusError(http.StatusBadRequest, "version 参数必须是增量版本 ID")
+	}
+
+	// generation 为空串：增量记录按请求的 version 缓存，删除版本/任务时主动
+	// 失效，其他变化依赖 45s TTL。
+	if files, ok := s.filesCache.getRecords(cacheSource, version, ""); ok {
+		return files, nil
 	}
 
 	dbPath := filepath.Join(indexDir, taskID+".db")
@@ -690,9 +852,6 @@ func (s *Server) incrementalFiles(r *http.Request, indexDir, taskID, version, pr
 
 	files := make([]fileDTO, 0, len(lookups))
 	for _, lookup := range lookups {
-		if !matchPathPrefix(lookup.Path, prefix) {
-			continue
-		}
 		file := fileDTO{
 			Path:       lookup.Path,
 			Type:       lookup.Type,
@@ -711,6 +870,8 @@ func (s *Server) incrementalFiles(r *http.Request, indexDir, taskID, version, pr
 		}
 		files = append(files, file)
 	}
+	s.filesCache.invalidateChildren(cacheSource, version)
+	s.filesCache.putRecords(cacheSource, version, "", files)
 	return files, nil
 }
 
@@ -758,12 +919,17 @@ func (s *Server) taskRestore(w http.ResponseWriter, r *http.Request, id string) 
 	// URL 中的任务是唯一来源，忽略请求体中的同名字段；custom: 前缀改为
 	// 使用已扫描的自定义恢复源。普通任务必须清空请求体里的 source_id，
 	// 防止用其他恢复源的索引库伪造任务来源。
-	if token, custom := restorejob.CustomSourceToken(id); custom {
-		req.SourceID = token
-		req.TaskID = ""
-	} else {
+	token, custom := restorejob.CustomSourceToken(id)
+	if !custom {
+		if _, err := s.store.GetTask(r.Context(), id); err != nil {
+			s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+			return
+		}
 		req.SourceID = ""
 		req.TaskID = id
+	} else {
+		req.SourceID = token
+		req.TaskID = ""
 	}
 
 	job, message, err := s.restore.Submit(req)
@@ -772,11 +938,17 @@ func (s *Server) taskRestore(w http.ResponseWriter, r *http.Request, id string) 
 		if message == "" {
 			message = err.Error()
 		}
-		status := http.StatusBadRequest
-		if errors.Is(err, restorejob.ErrBackupRunning) {
-			status = http.StatusConflict
+		switch {
+		case errors.Is(err, restorejob.ErrBackupRunning):
+			writeError(w, r, http.StatusConflict, message)
+		case errors.Is(err, config.ErrNotFound):
+			writeError(w, r, http.StatusNotFound, message)
+		case isInternalError(err):
+			logWebError("提交恢复作业失败", err)
+			writeError(w, r, http.StatusInternalServerError, "恢复任务提交失败")
+		default:
+			writeError(w, r, http.StatusBadRequest, message)
 		}
-		writeError(w, r, status, message)
 		return
 	}
 	writeJSON(w, r, http.StatusAccepted, restoreSubmitBody{OK: true, JobID: job.ID})

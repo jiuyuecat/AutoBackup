@@ -112,7 +112,7 @@ const conflictText = computed(() => conflictLabel(props.conflict))
       </label>
     </div>
 
-    <p v-if="backupBusy" class="inline-banner" role="alert">
+    <p v-if="backupBusy && !browserDownload" class="inline-banner" role="alert">
       有备份正在运行或排队，暂不能开始恢复。
     </p>
 
@@ -130,10 +130,11 @@ const conflictText = computed(() => conflictLabel(props.conflict))
 }
 
 .summary-target-row {
-  grid-column: 1 / -1;
-  display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
-  gap: 10px;
+  display: contents;
+}
+
+.summary-target-row > .summary-item:first-child {
+  grid-column: span 2;
 }
 
 @media (max-width: 900px) {
@@ -141,8 +142,8 @@ const conflictText = computed(() => conflictLabel(props.conflict))
     grid-template-columns: 1fr;
   }
 
-  .summary-target-row {
-    grid-template-columns: 1fr;
+  .summary-target-row > .summary-item:first-child {
+    grid-column: auto;
   }
 }
 </style>

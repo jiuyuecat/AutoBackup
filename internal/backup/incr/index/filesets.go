@@ -131,29 +131,6 @@ func (q *Queries) InsertFileSetEntry(ctx context.Context, filesetID, fileID int6
 	return nil
 }
 
-// ListFileSetEntries 返回版本内的全部条目，按 file_id 升序。
-func (q *Queries) ListFileSetEntries(ctx context.Context, filesetID int64) ([]FileSetEntry, error) {
-	rows, err := q.q.QueryContext(ctx, `SELECT fileset_id, file_id FROM filesetentry
-		WHERE fileset_id = ? ORDER BY file_id`, filesetID)
-	if err != nil {
-		return nil, fmt.Errorf("查询版本 %d 的条目失败: %w", filesetID, err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	entries := make([]FileSetEntry, 0)
-	for rows.Next() {
-		var e FileSetEntry
-		if err := rows.Scan(&e.FileSetID, &e.FileID); err != nil {
-			return nil, fmt.Errorf("读取版本 %d 的条目失败: %w", filesetID, err)
-		}
-		entries = append(entries, e)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("读取版本 %d 的条目失败: %w", filesetID, err)
-	}
-	return entries, nil
-}
-
 // DeleteFileSetEntries 删除版本内的全部条目（不删除版本本身）。
 func (q *Queries) DeleteFileSetEntries(ctx context.Context, filesetID int64) error {
 	if _, err := q.q.ExecContext(ctx, `DELETE FROM filesetentry WHERE fileset_id = ?`, filesetID); err != nil {

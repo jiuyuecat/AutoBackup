@@ -304,9 +304,52 @@ func TestMetaJSONFieldOrder(t *testing.T) {
 	}
 }
 
+func TestCaseInsensitiveFSIsStableAndCleansProbe(t *testing.T) {
+	dir := t.TempDir()
+	first := CaseInsensitiveFS(dir)
+	second := CaseInsensitiveFS(dir)
+	if first != second {
+		t.Fatalf("连续探测结果不一致: %v / %v", first, second)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("读取探测目录失败: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("探测后目录中残留文件: %v", entries)
+	}
+}
+
 func TestIsValidNameErrorMessages(t *testing.T) {
 	err := IsValidName("..")
 	if err == nil || !strings.Contains(err.Error(), "..") {
 		t.Fatalf("错误信息应包含原因, got %v", err)
+	}
+}
+
+func TestCaseSensitivityKeyIncludesDirectory(t *testing.T) {
+	root := t.TempDir()
+	first := filepath.Join(root, "first")
+	second := filepath.Join(root, "second")
+	for _, dir := range []string{first, second} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("创建目录失败: %v", err)
+		}
+	}
+
+	key1, ok := caseSensitivityKey(first)
+	if !ok || key1 == "" {
+		t.Fatalf("首个目录未得到缓存键: %q, ok=%v", key1, ok)
+	}
+	key2, ok := caseSensitivityKey(second)
+	if !ok || key2 == "" {
+		t.Fatalf("第二个目录未得到缓存键: %q, ok=%v", key2, ok)
+	}
+	if key1 == key2 {
+		t.Fatalf("不同目录不应共享缓存键: %q", key1)
+	}
+	again, ok := caseSensitivityKey(first)
+	if !ok || again != key1 {
+		t.Fatalf("同一目录缓存键不稳定: %q -> %q", key1, again)
 	}
 }

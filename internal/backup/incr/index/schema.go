@@ -16,6 +16,7 @@ type migration struct {
 
 var migrations = []migration{
 	{version: 1, apply: migrateV1},
+	{version: 2, apply: migrateV2},
 }
 
 // schemaV1 是 DEVELOPMENT.md 第 6 节定义的索引库结构。
@@ -105,6 +106,27 @@ func migrateV1(ctx context.Context, tx *sql.Tx) error {
 	for i, stmt := range schemaV1 {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("执行第 %d 条索引库 schema 语句失败: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+// schemaIndexesV2 是查询热路径依赖的二级索引。对账/保留/校验会按
+// block_id、hash、file_id、volume_id 做 NOT EXISTS、JOIN 或按卷过滤；
+// 没有这些索引时相关查询会退化为全表扫描的嵌套循环。
+var schemaIndexesV2 = []string{
+	`CREATE INDEX IF NOT EXISTS ix_block_volume ON block(volume_id)`,
+	`CREATE INDEX IF NOT EXISTS ix_blocksetentry_block ON blocksetentry(block_id)`,
+	`CREATE INDEX IF NOT EXISTS ix_blocklisthash_hash ON blocklisthash(hash)`,
+	`CREATE INDEX IF NOT EXISTS ix_filesetentry_file ON filesetentry(file_id)`,
+	`CREATE INDEX IF NOT EXISTS ix_filelookup_blockset ON filelookup(blockset_id)`,
+	`CREATE INDEX IF NOT EXISTS ix_deletedblock_volume ON deletedblock(volume_id)`,
+}
+
+func migrateV2(ctx context.Context, tx *sql.Tx) error {
+	for i, stmt := range schemaIndexesV2 {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("执行第 %d 条索引库索引语句失败: %w", i+1, err)
 		}
 	}
 	return nil

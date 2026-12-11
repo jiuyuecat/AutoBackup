@@ -44,6 +44,12 @@ func (r *runner) writeVolumeRows() error {
 		r.blockVolumeIDs[block.name] = volume.ID
 	}
 	for _, idx := range r.scan.indexes {
+		// 不可读或 manifest task_id 不匹配的索引卷不登记进新库：把文件留在
+		// 磁盘上作为未记录卷，交给孤儿分析/清理，避免新库出现无法校验、
+		// 也没有 indexblocklink 的 uploaded 记录。
+		if idx.data == nil {
+			continue
+		}
 		volume := &index.RemoteVolume{
 			Name:      idx.name,
 			Type:      "index",

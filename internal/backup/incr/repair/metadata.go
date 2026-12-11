@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"autobackup/internal/backup/incr/core"
@@ -12,6 +13,61 @@ import (
 	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/fsutil"
 )
+
+const (
+	// quarantineArchivePrefix 是修复时归档旧卷的目录前缀。归档目录位于目标
+	// 根目录，但不属于根/dblock/dindex 的卷扫描范围，不会出现在“未记录卷”
+	// 或“其他文件”列表中。
+	quarantineArchivePrefix = "corrupt-"
+	// quarantineArchiveLayout 固定使用 UTC，便于跨时区排查。
+	quarantineArchiveLayout = "20060102_150405"
+)
+
+// repairVolumeRecords 修正“块全部可读、但 remotevolume 大小/哈希与磁盘
+// 不一致”的 dblock 记录。只对已经判定异常且没有缺失块的卷做一次额外
+// 整体哈希读取；更新成功后清掉 bad 标记，使后续运行不再重复报告。
+func (r *runner) repairVolumeRecords(ctx context.Context) error {
+	for _, bv := range r.blockVolumes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !bv.bad || !bv.exists || len(bv.missing) > 0 {
+			continue
+		}
+		if bv.manifestBad && bv.vol.Size == bv.actual {
+			// manifest 缺失/损坏已无法原地修复；大小与记录一致时不再为了
+			// 复核哈希整读一遍卷，避免每次修复都重复付出 IO。
+			continue
+		}
+		hash, err := hashFile(ctx, bv.path)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			r.addError("重新计算数据卷 %s 的整体 SHA256 失败: %v", bv.vol.Name, err)
+			continue
+		}
+		size := bv.actual
+		if bv.vol.Size == size && bv.vol.Hash == hash {
+			continue
+		}
+		oldSize, oldHash := bv.vol.Size, bv.vol.Hash
+		if err := r.db.UpdateVolumeSizeHash(ctx, bv.vol.ID, size, hash); err != nil {
+			r.addError("更新数据卷 %s 的卷记录失败: %v", bv.vol.Name, err)
+			continue
+		}
+		bv.vol.Size = size
+		bv.vol.Hash = hash
+		r.report.RepairedMetadata = append(r.report.RepairedMetadata, bv.vol.Name)
+		r.warn("数据卷 %s 的卷记录已按磁盘内容更新：大小 %d→%d，哈希 %s→%s",
+			bv.vol.Name, oldSize, size, oldHash, hash)
+		if !bv.manifestBad {
+			bv.bad = false
+			bv.problem = ""
+		}
+	}
+	return nil
+}
 
 // repairMetadata 为校验通过、但 dindex 缺失或损坏的 dblock 重写索引卷。
 func (r *runner) repairMetadata(ctx context.Context) error {
@@ -42,8 +98,7 @@ func (r *runner) repairMetadata(ctx context.Context) error {
 		}
 
 		if err := r.writeDIndex(ctx, bv); err != nil {
-			r.report.Errors = append(r.report.Errors,
-				fmt.Sprintf("重建数据卷 %s 的索引卷失败: %v", bv.vol.Name, err))
+			r.addError("重建数据卷 %s 的索引卷失败: %v", bv.vol.Name, err)
 			continue
 		}
 		for _, iv := range bad {
@@ -135,14 +190,19 @@ func (r *runner) removeIndexVolume(ctx context.Context, iv index.RemoteVolume) e
 	if err := r.db.DeleteVolume(ctx, iv.ID); err != nil && !errors.Is(err, index.ErrNotFound) {
 		return err
 	}
-	if path, err := volumePath(r.task.TargetPath, iv.Name); err == nil {
-		_ = quarantineFile(path)
+	if path, err := volumePath(r.task.TargetPath, iv.Name); err != nil {
+		r.warn("无法定位索引卷 %s 的文件: %v", iv.Name, err)
+	} else if err := r.quarantineFile(path); err != nil {
+		r.warn("归档旧索引卷 %s 失败: %v", iv.Name, err)
 	}
 	return nil
 }
 
-// quarantineFile 把坏卷重命名为 .corrupt-时间戳，便于人工保留与排查。
-func quarantineFile(path string) error {
+// quarantineFile 把坏卷移动到 {target}/corrupt-时间戳/ 下归档，保留原文件名。
+//
+// 归档目录惰性创建；同一秒内目录已存在时追加 _2、_3…。文件不存在视为成功；
+// 移动失败返回错误，由调用方记 warning，不中断修复。
+func (r *runner) quarantineFile(path string) error {
 	if path == "" {
 		return nil
 	}
@@ -152,6 +212,31 @@ func quarantineFile(path string) error {
 		}
 		return err
 	}
-	stamp := time.Now().UTC().Format("20060102_150405.000000000")
-	return os.Rename(path, path+".corrupt-"+stamp)
+	dir, err := r.ensureQuarantineDir()
+	if err != nil {
+		return err
+	}
+	return os.Rename(path, filepath.Join(dir, filepath.Base(path)))
+}
+
+// ensureQuarantineDir 惰性创建本次运行的归档目录，返回已存在的缓存目录。
+func (r *runner) ensureQuarantineDir() (string, error) {
+	if r.quarantineDir != "" {
+		return r.quarantineDir, nil
+	}
+	base := filepath.Join(r.task.TargetPath, quarantineArchivePrefix+r.now().UTC().Format(quarantineArchiveLayout))
+	for i := 1; ; i++ {
+		dir := base
+		if i > 1 {
+			dir = fmt.Sprintf("%s_%d", base, i)
+		}
+		err := os.Mkdir(dir, 0o755)
+		if err == nil {
+			r.quarantineDir = dir
+			return dir, nil
+		}
+		if !os.IsExist(err) {
+			return "", fmt.Errorf("创建坏卷归档目录 %s 失败: %w", dir, err)
+		}
+	}
 }

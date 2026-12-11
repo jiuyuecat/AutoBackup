@@ -239,6 +239,25 @@ func TestCustomFullSource(t *testing.T) {
 	}
 }
 
+// TestCustomFullSourceSameSecondSuffix 验证只存在同秒冲突 `_2` 全量文件时
+// 自定义目录仍能识别为合法备份。
+func TestCustomFullSourceSameSecondSuffix(t *testing.T) {
+	h := restorejobNewHarness(t)
+	dir := filepath.Join(h.root, "custom-full-suffix")
+	name := "full_20260101_010101_2.zip"
+	restorejobWriteZip(t, filepath.Join(dir, name), map[string][]byte{"hello.txt": []byte("world")})
+
+	m := h.manager(Options{})
+	restorejobStartManager(t, m)
+	info, err := m.ScanCustomSource(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("扫描含 _2 后缀的全量目录失败: %v", err)
+	}
+	if info.Kind != config.TaskTypeFull || info.TaskID != "full" {
+		t.Fatalf("扫描结果 = %+v", info)
+	}
+}
+
 // TestManagerRepeatStartKeepsCustomCache 重复 Start 失败时不能清理已有缓存。
 func TestManagerRepeatStartKeepsCustomCache(t *testing.T) {
 	h := restorejobNewHarness(t)

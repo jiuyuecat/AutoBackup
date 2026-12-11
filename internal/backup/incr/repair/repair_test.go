@@ -1,6 +1,7 @@
 package repair
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -13,8 +14,9 @@ import (
 
 	"autobackup/internal/backup/incr"
 	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/incr/orphan"
 	incrrestore "autobackup/internal/backup/incr/restore"
-	"autobackup/internal/backup/incr/verify"
+	"autobackup/internal/backup/incr/verifytest"
 	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
 )
@@ -208,7 +210,7 @@ func TestRepairMissingDList(t *testing.T) {
 	if len(report.Errors) > 0 {
 		t.Fatalf("重建清单卷后不应有错误: %v", report.Errors)
 	}
-	ver, err := verify.Run(context.Background(), verify.Options{Task: task, IndexPath: indexPath})
+	ver, err := verifytest.Run(context.Background(), verifytest.Options{Task: task, IndexPath: indexPath})
 	if err != nil {
 		t.Fatalf("校验重建后的清单卷失败: %v", err)
 	}
@@ -384,5 +386,373 @@ func TestVerifyOnlyDoesNotWrite(t *testing.T) {
 	after := len(repairTestDBlocks(t, target))
 	if before != after {
 		t.Fatalf("仅校验不应写文件：before=%d after=%d", before, after)
+	}
+}
+
+// TestRepairRemovesEmptyTmpDirOnSuccess 验证修复写卷创建的 tmp 在成功结束
+// 后为空并被删除。
+func TestRepairRemovesEmptyTmpDirOnSuccess(t *testing.T) {
+	task, _, target, indexPath, _, _ := repairTestSetup(t)
+	dblocks := repairTestDBlocks(t, target)
+	if len(dblocks) == 0 {
+		t.Fatal("没有 dblock")
+	}
+	if err := os.Remove(dblocks[0]); err != nil {
+		t.Fatalf("删除 dblock 失败: %v", err)
+	}
+
+	report, err := Run(context.Background(), Options{Task: task, IndexPath: indexPath})
+	if err != nil {
+		t.Fatalf("修复失败: %v", err)
+	}
+	if report.UnrecoveredBlocks != 0 {
+		t.Fatalf("不应有未恢复块: %+v", report.Errors)
+	}
+	if _, err := os.Stat(volume.TempDir(target)); !os.IsNotExist(err) {
+		t.Fatalf("成功修复后空的 tmp 应删除，stat 错误 = %v", err)
+	}
+}
+
+// TestRepairKeepsNonEmptyTmpDirOnFailure 验证修复失败时非空 tmp 不会被删除。
+func TestRepairKeepsNonEmptyTmpDirOnFailure(t *testing.T) {
+	task, _, target, _, _, _ := repairTestSetup(t)
+	tmpDir := volume.TempDir(target)
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		t.Fatalf("创建 tmp 失败: %v", err)
+	}
+	keep := filepath.Join(tmpDir, "keep.tmp")
+	if err := os.WriteFile(keep, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("写入保留文件失败: %v", err)
+	}
+
+	badIndex := filepath.Join(t.TempDir(), "index-is-dir")
+	if err := os.MkdirAll(badIndex, 0o755); err != nil {
+		t.Fatalf("创建错误索引路径失败: %v", err)
+	}
+	if _, err := Run(context.Background(), Options{Task: task, IndexPath: badIndex}); err == nil {
+		t.Fatal("索引路径不可用时修复应失败")
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("失败后非空 tmp 应保留: %v", err)
+	}
+}
+
+// TestRepairQuarantinesOldVolumesOutsideOrphanScan 验证坏 dblock 修复后旧
+// dindex 被移到 corrupt-* 归档目录，不会出现在未记录卷/其他文件报告中。
+func TestRepairQuarantinesOldVolumesOutsideOrphanScan(t *testing.T) {
+	task, _, target, indexPath, _, _ := repairTestSetup(t)
+	dindexes, err := filepath.Glob(filepath.Join(target, volume.DirIndexes, "*.dindex.zip"))
+	if err != nil || len(dindexes) == 0 {
+		t.Fatalf("没有 dindex: %v", err)
+	}
+	oldIndex := dindexes[0]
+	dblocks := repairTestDBlocks(t, target)
+	if len(dblocks) == 0 {
+		t.Fatal("没有 dblock")
+	}
+	if err := os.Remove(dblocks[0]); err != nil {
+		t.Fatalf("删除 dblock 失败: %v", err)
+	}
+
+	report, err := Run(context.Background(), Options{Task: task, IndexPath: indexPath, Now: func() time.Time {
+		return time.Date(2026, 12, 10, 1, 2, 3, 0, time.UTC)
+	}})
+	if err != nil {
+		t.Fatalf("修复失败: %v", err)
+	}
+	if report.UnrecoveredBlocks != 0 || len(report.Errors) != 0 {
+		t.Fatalf("修复不完整: %+v / %v", report, report.Errors)
+	}
+
+	if _, err := os.Stat(oldIndex); !os.IsNotExist(err) {
+		t.Fatalf("旧 dindex 应移出 dindex/，stat 错误 = %v", err)
+	}
+	archiveDir := filepath.Join(target, "corrupt-20261210_010203")
+	if _, err := os.Stat(filepath.Join(archiveDir, filepath.Base(oldIndex))); err != nil {
+		t.Fatalf("旧 dindex 应归档到 %s: %v", archiveDir, err)
+	}
+
+	db, err := index.Open(indexPath)
+	if err != nil {
+		t.Fatalf("打开索引库失败: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	orphanReport, err := orphan.Analyze(context.Background(), orphan.Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("分析未记录卷失败: %v", err)
+	}
+	if len(orphanReport.Items) != 0 {
+		t.Errorf("修复后不应有未记录卷: %+v", orphanReport.Items)
+	}
+	if len(orphanReport.Others) != 0 {
+		t.Errorf("修复后不应有其他文件: %+v", orphanReport.Others)
+	}
+}
+
+// TestRunMissingIndexDoesNotCreateDB 索引库不存在时返回 ErrIndexUnavailable，
+// 不能通过 index.Open 新建空库并误报“校验通过”。
+func TestRunMissingIndexDoesNotCreateDB(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	target := filepath.Join(root, "target")
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatalf("创建源目录失败: %v", err)
+	}
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatalf("创建目标目录失败: %v", err)
+	}
+	task := repairTestTask(root, source, target)
+	indexPath := filepath.Join(root, "data", "index", task.ID+".db")
+
+	for _, verifyOnly := range []bool{true, false} {
+		_, err := Run(context.Background(), Options{
+			Task: task, IndexPath: indexPath, VerifyOnly: verifyOnly,
+		})
+		if !errors.Is(err, ErrIndexUnavailable) {
+			t.Fatalf("VerifyOnly=%v 错误 = %v，期望 ErrIndexUnavailable", verifyOnly, err)
+		}
+		if _, statErr := os.Stat(indexPath); !os.IsNotExist(statErr) {
+			t.Fatalf("VerifyOnly=%v 不应创建索引库，stat 错误 = %v", verifyOnly, statErr)
+		}
+		if _, statErr := os.Stat(filepath.Dir(indexPath)); !os.IsNotExist(statErr) {
+			t.Fatalf("VerifyOnly=%v 不应创建索引目录，stat 错误 = %v", verifyOnly, statErr)
+		}
+	}
+}
+
+// TestVerifyOnlyLeavesTempDir 仅校验模式不得迁移或删除目标目录中的 tmp。
+func TestVerifyOnlyLeavesTempDir(t *testing.T) {
+	task, _, target, indexPath, _, _ := repairTestSetup(t)
+	tmpDir := volume.TempDir(target)
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		t.Fatalf("创建 tmp 失败: %v", err)
+	}
+	if _, err := Run(context.Background(), Options{
+		Task: task, IndexPath: indexPath, VerifyOnly: true,
+	}); err != nil {
+		t.Fatalf("仅校验失败: %v", err)
+	}
+	if _, err := os.Stat(tmpDir); err != nil {
+		t.Fatalf("仅校验不应删除空 tmp: %v", err)
+	}
+}
+
+// TestRepairReportCapsWarningsAndErrors 警告/错误超过上限后只累计计数。
+func TestRepairReportCapsWarningsAndErrors(t *testing.T) {
+	report := &Report{}
+	r := &runner{report: report}
+	for i := 0; i < maxReportItems+7; i++ {
+		r.warn("警告 %d", i)
+		r.addError("错误 %d", i)
+	}
+	r.finalizeReport()
+
+	if len(report.Warnings) != maxReportItems+1 {
+		t.Fatalf("Warnings 条数 = %d，期望 %d", len(report.Warnings), maxReportItems+1)
+	}
+	if got := report.Warnings[maxReportItems]; !strings.Contains(got, "7 条警告") {
+		t.Errorf("Warnings 汇总 = %q，期望包含 7 条警告", got)
+	}
+	if len(report.Errors) != maxReportItems+1 {
+		t.Fatalf("Errors 条数 = %d，期望 %d", len(report.Errors), maxReportItems+1)
+	}
+	if got := report.Errors[maxReportItems]; !strings.Contains(got, "7 条错误") {
+		t.Errorf("Errors 汇总 = %q，期望包含 7 条错误", got)
+	}
+}
+
+// TestRepairMultipleBadDBlocksSingleScan 多个坏 dblock 只扫描一次源目录，
+// 恢复的块按卷分发并全部写回。
+func TestRepairMultipleBadDBlocksSingleScan(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	target := filepath.Join(root, "target")
+	indexDir := filepath.Join(root, "data", "index")
+	lockDir := filepath.Join(root, "data", "locks")
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatalf("创建源目录失败: %v", err)
+	}
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatalf("创建目标目录失败: %v", err)
+	}
+
+	aData := repairTestRandom(t, (1<<20)+12345)
+	bData := repairTestRandom(t, (1<<20)+54321)
+	repairTestWrite(t, source, "a.bin", aData)
+	repairTestWrite(t, source, "b.bin", bData)
+
+	task := repairTestTask(root, source, target)
+	// 阈值 = DblockSize - Blocksize = 0，每个块封一个卷，保证有多个 dblock。
+	task.DblockSize = 1 << 20
+	pipeline := incr.New(incr.Options{IndexDir: indexDir, LockDir: lockDir})
+	if _, err := pipeline.Run(context.Background(), task); err != nil {
+		t.Fatalf("创建增量备份失败: %v", err)
+	}
+
+	dblocks := repairTestDBlocks(t, target)
+	if len(dblocks) < 3 {
+		t.Fatalf("dblock 数量 = %d，期望至少 3", len(dblocks))
+	}
+	for _, path := range dblocks[:2] {
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("删除 dblock %s 失败: %v", path, err)
+		}
+	}
+
+	scans := 0
+	repairSourceScanHook = func() { scans++ }
+	t.Cleanup(func() { repairSourceScanHook = nil })
+
+	report, err := Run(context.Background(), Options{
+		Task: task, IndexPath: filepath.Join(indexDir, task.ID+".db"),
+	})
+	if err != nil {
+		t.Fatalf("修复失败: %v", err)
+	}
+	if scans != 1 {
+		t.Fatalf("源目录扫描次数 = %d，期望 1", scans)
+	}
+	if report.UnrecoveredBlocks != 0 {
+		t.Fatalf("不应有未恢复块: %+v", report.Errors)
+	}
+	if report.RecoveredBlocks == 0 {
+		t.Fatalf("应报告恢复的块: %+v", report)
+	}
+
+	restoreDir, restoreReport := repairTestRestore(t, task, indexDir, target)
+	if len(restoreReport.Errors) > 0 {
+		t.Fatalf("修复后恢复失败: %v", restoreReport.Errors)
+	}
+	for name, want := range map[string][]byte{"a.bin": aData, "b.bin": bData} {
+		got, err := os.ReadFile(filepath.Join(restoreDir, name))
+		if err != nil {
+			t.Fatalf("读取恢复文件 %s 失败: %v", name, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("恢复文件 %s 内容不一致", name)
+		}
+	}
+}
+
+// repairRemoveDBlockManifest 删除 dblock 中的 manifest.json 后重写 zip。
+func repairRemoveDBlockManifest(t *testing.T, path string) {
+	t.Helper()
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatalf("打开 dblock 失败: %v", err)
+	}
+	defer func() { _ = zr.Close() }()
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	found := false
+	for _, file := range zr.File {
+		if file.Name == "manifest.json" {
+			found = true
+			continue
+		}
+		if err := zw.Copy(file); err != nil {
+			t.Fatalf("复制 zip 条目 %s 失败: %v", file.Name, err)
+		}
+	}
+	if !found {
+		t.Fatal("dblock 中未找到 manifest.json")
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("关闭 zip 失败: %v", err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("写回 dblock 失败: %v", err)
+	}
+}
+
+// TestRepairStaleDBlockRecordConverges 块可读但 remotevolume.size/hash 陈旧时，
+// repair 重新计算并更新记录；第二次运行不再把它报告为坏卷。
+func TestRepairStaleDBlockRecordConverges(t *testing.T) {
+	task, _, _, indexPath, _, _ := repairTestSetup(t)
+	ctx := context.Background()
+
+	db, err := index.Open(indexPath)
+	if err != nil {
+		t.Fatalf("打开索引库失败: %v", err)
+	}
+	volumes, err := db.ListVolumes(ctx, "blocks")
+	if err != nil || len(volumes) == 0 {
+		_ = db.Close()
+		t.Fatalf("读取数据卷失败: %v", err)
+	}
+	record := volumes[0]
+	if err := db.UpdateVolumeSizeHash(ctx, record.ID, record.Size+123, strings.Repeat("A", 43)); err != nil {
+		_ = db.Close()
+		t.Fatalf("写入陈旧卷记录失败: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("关闭索引库失败: %v", err)
+	}
+
+	report, err := Run(ctx, Options{Task: task, IndexPath: indexPath})
+	if err != nil {
+		t.Fatalf("修复失败: %v", err)
+	}
+	if !strings.Contains(strings.Join(report.Warnings, "\n"), "卷记录已按磁盘内容更新") {
+		t.Fatalf("缺少卷记录更新警告: %v", report.Warnings)
+	}
+	found := false
+	for _, name := range report.RepairedMetadata {
+		if name == record.Name {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("RepairedMetadata 未记录 %s: %v", record.Name, report.RepairedMetadata)
+	}
+
+	second, err := Run(ctx, Options{Task: task, IndexPath: indexPath})
+	if err != nil {
+		t.Fatalf("第二次修复失败: %v", err)
+	}
+	if len(second.BadVolumes) != 0 {
+		t.Fatalf("更新记录后不应再报告坏卷: %+v", second.BadVolumes)
+	}
+}
+
+// TestRepairReportsUnrepairableManifest manifest 缺失时单独列为不可修复项，
+// 不重写卷、不重复报块错误。
+func TestRepairReportsUnrepairableManifest(t *testing.T) {
+	task, _, target, indexPath, _, _ := repairTestSetup(t)
+	dblocks := repairTestDBlocks(t, target)
+	if len(dblocks) == 0 {
+		t.Fatal("没有 dblock")
+	}
+	repairRemoveDBlockManifest(t, dblocks[0])
+	before := len(repairTestDBlocks(t, target))
+	ctx := context.Background()
+
+	report, err := Run(ctx, Options{Task: task, IndexPath: indexPath})
+	if err != nil {
+		t.Fatalf("修复失败: %v", err)
+	}
+	if len(report.UnrepairableVolumes) != 1 ||
+		!strings.Contains(strings.Join(report.UnrepairableVolumes, "\n"), "manifest") {
+		t.Fatalf("UnrepairableVolumes = %v，期望 1 条 manifest 记录", report.UnrepairableVolumes)
+	}
+	if len(report.BadVolumes) != 0 {
+		t.Fatalf("manifest 不可修复项不应进入 BadVolumes: %+v", report.BadVolumes)
+	}
+	if len(report.Errors) != 1 || !strings.Contains(report.Errors[0], "manifest") {
+		t.Fatalf("Errors = %v，期望 1 条 manifest 错误", report.Errors)
+	}
+	if got := len(repairTestDBlocks(t, target)); got != before {
+		t.Fatalf("manifest 缺失不应重写 dblock：before=%d after=%d", before, got)
+	}
+
+	second, err := Run(ctx, Options{Task: task, IndexPath: indexPath})
+	if err != nil {
+		t.Fatalf("第二次修复失败: %v", err)
+	}
+	if len(second.Errors) != 1 || len(second.UnrepairableVolumes) != 1 {
+		t.Fatalf("第二次运行应只报一次 manifest 问题: errors=%v unrepairable=%v",
+			second.Errors, second.UnrepairableVolumes)
 	}
 }

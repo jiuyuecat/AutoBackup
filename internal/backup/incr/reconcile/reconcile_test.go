@@ -15,6 +15,12 @@ import (
 	"autobackup/internal/logfile"
 )
 
+// 测试专用的卷类型取值；生产代码只按类型字符串过滤，不再维护同名常量。
+const (
+	testTypeBlocks = "blocks"
+	testTypeIndex  = "index"
+)
+
 // ------------------------------- helpers ---------------------------------
 
 func reconcileNewDB(t *testing.T) *index.DB {
@@ -114,9 +120,9 @@ func reconcileVolumeState(t *testing.T, db *index.DB, name string) string {
 // reconcileWriteJournal 写入一个 pending 清单并返回其路径。
 func reconcileWriteJournal(t *testing.T, target, taskID string, volumes []string) string {
 	t.Helper()
-	tmpDir := filepath.Join(target, ".tmp")
+	tmpDir := volume.TempDir(target)
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-		t.Fatalf("创建 .tmp 失败: %v", err)
+		t.Fatalf("创建 tmp 失败: %v", err)
 	}
 	data, err := json.Marshal(pendingJournalFile{TaskID: taskID, Volumes: volumes})
 	if err != nil {
@@ -145,7 +151,7 @@ func TestRunKeepsConsistentVolume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取测试卷大小失败: %v", err)
 	}
-	reconcileInsertVolume(t, db, name, typeBlocks, stateUploaded, info.Size())
+	reconcileInsertVolume(t, db, name, testTypeBlocks, stateUploaded, info.Size())
 
 	report, err := Run(context.Background(), Options{Task: task, DB: db})
 	if err != nil {
@@ -177,7 +183,7 @@ func TestRunMarksMissingVolume(t *testing.T) {
 	task := reconcileTask("task01", target)
 
 	name := reconcileBlockVolumeName(task.ID, strings.Repeat("b", 32))
-	reconcileInsertVolume(t, db, name, typeBlocks, stateUploaded, 100)
+	reconcileInsertVolume(t, db, name, testTypeBlocks, stateUploaded, 100)
 
 	report, err := Run(context.Background(), Options{Task: task, DB: db})
 	if err != nil {
@@ -349,7 +355,7 @@ func TestRunRemovesTemporaryVolumeBlocksAndFile(t *testing.T) {
 
 	name := reconcileBlockVolumeName(task.ID, strings.Repeat("c", 32))
 	path := reconcileWriteFile(t, target, name, []byte("partial-volume"))
-	vol := reconcileInsertVolume(t, db, name, typeBlocks, stateTemporary, int64(len("partial-volume")))
+	vol := reconcileInsertVolume(t, db, name, testTypeBlocks, stateTemporary, int64(len("partial-volume")))
 	block := reconcileInsertBlock(t, db, "temporary-block", 8, vol.ID)
 
 	report, err := Run(ctx, Options{Task: task, DB: db})
@@ -393,7 +399,7 @@ func TestRunKeepsTemporaryVolumeWithReferencedBlock(t *testing.T) {
 
 	name := reconcileBlockVolumeName(task.ID, strings.Repeat("0", 32))
 	path := reconcileWriteFile(t, target, name, []byte("referenced-block-volume"))
-	vol := reconcileInsertVolume(t, db, name, typeBlocks, stateTemporary, int64(len("referenced-block-volume")))
+	vol := reconcileInsertVolume(t, db, name, testTypeBlocks, stateTemporary, int64(len("referenced-block-volume")))
 	block := reconcileInsertBlock(t, db, "referenced-temp-block", 8, vol.ID)
 
 	bs := &index.BlockSet{Length: 8, FullHash: "full-referenced-temp"}
@@ -425,6 +431,47 @@ func TestRunKeepsTemporaryVolumeWithReferencedBlock(t *testing.T) {
 	}
 }
 
+func TestRunKeepsTemporaryVolumeWithReferencedBlockListBlock(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+	ctx := context.Background()
+
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("2", 32))
+	path := reconcileWriteFile(t, target, name, []byte("referenced-blocklist-volume"))
+	vol := reconcileInsertVolume(t, db, name, testTypeBlocks, stateTemporary, int64(len("referenced-blocklist-volume")))
+	block := reconcileInsertBlock(t, db, "referenced-blocklist-temp", 8, vol.ID)
+
+	// 只被 blocklisthash 按 hash 引用（没有 blocksetentry），不能被当作无引用块删除。
+	bs := &index.BlockSet{Length: 8, FullHash: "full-referenced-blocklist-temp"}
+	if err := db.InsertBlockSet(ctx, bs); err != nil {
+		t.Fatalf("插入 blockset 失败: %v", err)
+	}
+	if err := db.InsertBlockListHash(ctx, bs.ID, 0, block.Hash); err != nil {
+		t.Fatalf("插入 blocklisthash 失败: %v", err)
+	}
+
+	report, err := Run(ctx, Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if report.TemporaryRemoved != 0 {
+		t.Errorf("TemporaryRemoved = %d，blocklisthash 引用块时应为 0", report.TemporaryRemoved)
+	}
+	if !reconcileWarningContains(report.Warnings, "仍被版本引用") {
+		t.Errorf("Warnings = %v，期望包含块被版本引用的说明", report.Warnings)
+	}
+	if _, err := db.GetBlock(ctx, block.ID); err != nil {
+		t.Errorf("被 blocklisthash 引用的块不应删除: %v", err)
+	}
+	if _, err := db.GetVolumeByName(ctx, name); err != nil {
+		t.Errorf("temporary 卷记录应保留: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("temporary 卷文件应保留: %v", err)
+	}
+}
+
 func TestRunRemovesTemporaryVolumeWithIndexLink(t *testing.T) {
 	target := t.TempDir()
 	db := reconcileNewDB(t)
@@ -433,7 +480,7 @@ func TestRunRemovesTemporaryVolumeWithIndexLink(t *testing.T) {
 
 	tempName := reconcileBlockVolumeName(task.ID, strings.Repeat("d", 32))
 	tempPath := reconcileWriteFile(t, target, tempName, []byte("referenced-temp"))
-	tempVol := reconcileInsertVolume(t, db, tempName, typeBlocks, stateTemporary, int64(len("referenced-temp")))
+	tempVol := reconcileInsertVolume(t, db, tempName, testTypeBlocks, stateTemporary, int64(len("referenced-temp")))
 
 	indexName := reconcileIndexVolumeName(task.ID, strings.Repeat("e", 32))
 	indexPath := reconcileWriteFile(t, target, indexName, []byte("index-volume"))
@@ -441,7 +488,7 @@ func TestRunRemovesTemporaryVolumeWithIndexLink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取索引卷大小失败: %v", err)
 	}
-	indexVol := reconcileInsertVolume(t, db, indexName, typeIndex, stateUploaded, indexInfo.Size())
+	indexVol := reconcileInsertVolume(t, db, indexName, testTypeIndex, stateUploaded, indexInfo.Size())
 
 	if err := db.InsertIndexBlockLink(ctx, indexVol.ID, tempVol.ID); err != nil {
 		t.Fatalf("写入 indexblocklink 失败: %v", err)
@@ -480,7 +527,7 @@ func TestRunRemovesTemporaryIndexVolumeWithLink(t *testing.T) {
 
 	tempName := reconcileIndexVolumeName(task.ID, strings.Repeat("f", 32))
 	tempPath := reconcileWriteFile(t, target, tempName, []byte("temp-index"))
-	tempVol := reconcileInsertVolume(t, db, tempName, typeIndex, stateTemporary, int64(len("temp-index")))
+	tempVol := reconcileInsertVolume(t, db, tempName, testTypeIndex, stateTemporary, int64(len("temp-index")))
 
 	blockName := reconcileBlockVolumeName(task.ID, strings.Repeat("1", 32))
 	blockPath := reconcileWriteFile(t, target, blockName, []byte("block-volume"))
@@ -488,7 +535,7 @@ func TestRunRemovesTemporaryIndexVolumeWithLink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取块卷大小失败: %v", err)
 	}
-	blockVol := reconcileInsertVolume(t, db, blockName, typeBlocks, stateUploaded, blockInfo.Size())
+	blockVol := reconcileInsertVolume(t, db, blockName, testTypeBlocks, stateUploaded, blockInfo.Size())
 
 	if err := db.InsertIndexBlockLink(ctx, tempVol.ID, blockVol.ID); err != nil {
 		t.Fatalf("写入 indexblocklink 失败: %v", err)
@@ -524,9 +571,9 @@ func TestRunCleansOnlyOwnTemporaryFiles(t *testing.T) {
 	db := reconcileNewDB(t)
 	task := reconcileTask("task01", target)
 
-	tmpDir := filepath.Join(target, ".tmp")
+	tmpDir := volume.TempDir(target)
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-		t.Fatalf("创建 .tmp 目录失败: %v", err)
+		t.Fatalf("创建 tmp 目录失败: %v", err)
 	}
 	ownPath := reconcileWriteFile(t, tmpDir, "task01_dblock.tmp-123", []byte("own"))
 	otherPath := reconcileWriteFile(t, tmpDir, "other_dblock.tmp-123", []byte("other"))
@@ -557,6 +604,120 @@ func TestRunCleansOnlyOwnTemporaryFiles(t *testing.T) {
 	}
 }
 
+// TestRunRemovesEmptyTmpDirAfterPendingCleanup 验证 pending 清单处理完后空的
+// tmp 目录被删除。
+func TestRunRemovesEmptyTmpDirAfterPendingCleanup(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("a", 32))
+	reconcileWriteFile(t, target, name, []byte("pending-block"))
+	reconcileWriteJournal(t, target, task.ID, []string{name})
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if report.PendingRemoved != 1 {
+		t.Errorf("PendingRemoved = %d，期望 1", report.PendingRemoved)
+	}
+	if _, err := os.Stat(volume.TempDir(target)); !os.IsNotExist(err) {
+		t.Fatalf("清空 pending 后空的 tmp 应删除，stat 错误 = %v", err)
+	}
+}
+
+// TestRunKeepsNonEmptyTmpDir 验证 tmp 里还有其他文件时保留目录。
+func TestRunKeepsNonEmptyTmpDir(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	tmpDir := volume.TempDir(target)
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		t.Fatalf("创建 tmp 目录失败: %v", err)
+	}
+	otherPath := reconcileWriteFile(t, tmpDir, "other_dblock.tmp-123", []byte("other"))
+
+	if _, err := Run(context.Background(), Options{Task: task, DB: db}); err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if info, err := os.Stat(tmpDir); err != nil || !info.IsDir() {
+		t.Fatalf("非空 tmp 应保留，stat 错误 = %v", err)
+	}
+	if _, err := os.Stat(otherPath); err != nil {
+		t.Errorf("其他任务的临时文件不应删除: %v", err)
+	}
+}
+
+// TestRunMigratesLegacyTmpAndCleansPending 验证旧版 .tmp 中的 pending 清单会
+// 迁移到 tmp 后继续生效，处理后两个目录都不再保留。
+func TestRunMigratesLegacyTmpAndCleansPending(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("b", 32))
+	blockPath := reconcileWriteFile(t, target, name, []byte("pending-block"))
+
+	legacy := filepath.Join(target, volume.LegacyDirTemp)
+	if err := os.MkdirAll(legacy, 0o755); err != nil {
+		t.Fatalf("创建旧 .tmp 失败: %v", err)
+	}
+	data, err := json.Marshal(pendingJournalFile{TaskID: task.ID, Volumes: []string{name}})
+	if err != nil {
+		t.Fatalf("编码 pending 清单失败: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, task.ID+".pending.json"), data, 0o644); err != nil {
+		t.Fatalf("写入旧 pending 清单失败: %v", err)
+	}
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if report.PendingRemoved != 1 {
+		t.Errorf("PendingRemoved = %d，期望 1", report.PendingRemoved)
+	}
+	if len(report.Extra) != 0 {
+		t.Errorf("Extra = %v，期望 pending 卷被清理后为空", report.Extra)
+	}
+	if _, err := os.Stat(blockPath); !os.IsNotExist(err) {
+		t.Errorf("pending 卷文件应删除，stat 错误 = %v", err)
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Errorf("旧 .tmp 应消失，stat 错误 = %v", err)
+	}
+	if _, err := os.Stat(volume.TempDir(target)); !os.IsNotExist(err) {
+		t.Errorf("空的 tmp 应删除，stat 错误 = %v", err)
+	}
+}
+
+// TestRunRemovesEmptyLegacyTmpDir 验证新旧目录同时存在时，空旧目录被删除。
+func TestRunRemovesEmptyLegacyTmpDir(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	legacy := filepath.Join(target, volume.LegacyDirTemp)
+	if err := os.MkdirAll(legacy, 0o755); err != nil {
+		t.Fatalf("创建旧 .tmp 失败: %v", err)
+	}
+	if err := os.MkdirAll(volume.TempDir(target), 0o755); err != nil {
+		t.Fatalf("创建 tmp 失败: %v", err)
+	}
+
+	if _, err := Run(context.Background(), Options{Task: task, DB: db}); err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Errorf("空旧 .tmp 应删除，stat 错误 = %v", err)
+	}
+	if _, err := os.Stat(volume.TempDir(target)); !os.IsNotExist(err) {
+		t.Errorf("空的 tmp 应删除，stat 错误 = %v", err)
+	}
+}
+
 func TestRunCleansOnlyUnreferencedBlocks(t *testing.T) {
 	target := t.TempDir()
 	db := reconcileNewDB(t)
@@ -569,7 +730,7 @@ func TestRunCleansOnlyUnreferencedBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取块卷大小失败: %v", err)
 	}
-	vol := reconcileInsertVolume(t, db, name, typeBlocks, stateUploaded, info.Size())
+	vol := reconcileInsertVolume(t, db, name, testTypeBlocks, stateUploaded, info.Size())
 
 	orphan := reconcileInsertBlock(t, db, "orphan-hash", 5, vol.ID)
 	referenced := reconcileInsertBlock(t, db, "referenced-hash", 5, vol.ID)
@@ -607,15 +768,11 @@ func TestRunCleansOnlyUnreferencedBlocks(t *testing.T) {
 		}
 	}
 
-	// deletedblock 已有记录：再次插入同一 (hash,size,volume_id) 应冲突。
-	err = db.InsertDeletedBlock(ctx, &index.DeletedBlock{
+	// deletedblock 已有记录：再次插入同一 (hash,size,volume_id) 应幂等。
+	if err := db.InsertDeletedBlockIgnore(ctx, &index.DeletedBlock{
 		Hash: orphan.Hash, Size: orphan.Size, VolumeID: orphan.VolumeID,
-	})
-	if err == nil {
-		t.Fatal("孤立块应已写入 deletedblock，重复插入应返回唯一约束错误")
-	}
-	if !isUniqueConstraint(err) {
-		t.Errorf("重复插入 deletedblock 的错误 = %v，期望唯一约束冲突", err)
+	}); err != nil {
+		t.Fatalf("重复写入 deletedblock 应被忽略，实际错误: %v", err)
 	}
 
 	// 幂等：第二次运行不再有孤立块。
@@ -640,18 +797,18 @@ func TestRunIsIdempotentAcrossAllSteps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取正常卷大小失败: %v", err)
 	}
-	normalVol := reconcileInsertVolume(t, db, normalName, typeBlocks, stateUploaded, normalInfo.Size())
+	normalVol := reconcileInsertVolume(t, db, normalName, testTypeBlocks, stateUploaded, normalInfo.Size())
 	reconcileInsertBlock(t, db, "orphan-on-normal", 3, normalVol.ID)
 
 	missingName := reconcileIndexVolumeName(task.ID, strings.Repeat("4", 32))
-	reconcileInsertVolume(t, db, missingName, typeIndex, stateUploaded, 0)
+	reconcileInsertVolume(t, db, missingName, testTypeIndex, stateUploaded, 0)
 
 	extraName := reconcileListVolumeName(task.ID)
 	extraPath := reconcileWriteFile(t, target, extraName, []byte("extra"))
 
 	tempName := reconcileBlockVolumeName(task.ID, strings.Repeat("5", 32))
 	reconcileWriteFile(t, target, tempName, []byte("temp"))
-	tempVol := reconcileInsertVolume(t, db, tempName, typeBlocks, stateTemporary, int64(len("temp")))
+	tempVol := reconcileInsertVolume(t, db, tempName, testTypeBlocks, stateTemporary, int64(len("temp")))
 	reconcileInsertBlock(t, db, "temp-block", 4, tempVol.ID)
 
 	report, err := Run(ctx, Options{Task: task, DB: db})
@@ -705,7 +862,7 @@ func TestRunWarnsOnVolumeSizeMismatch(t *testing.T) {
 
 	name := reconcileBlockVolumeName(task.ID, strings.Repeat("6", 32))
 	reconcileWriteFile(t, target, name, []byte("abc"))
-	reconcileInsertVolume(t, db, name, typeBlocks, stateUploaded, 9999)
+	reconcileInsertVolume(t, db, name, testTypeBlocks, stateUploaded, 9999)
 
 	report, err := Run(context.Background(), Options{Task: task, DB: db})
 	if err != nil {
@@ -722,11 +879,58 @@ func TestRunWarnsOnVolumeSizeMismatch(t *testing.T) {
 	}
 }
 
+func TestRunRestoresMissingVolumeStateWhenFileReappears(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+	ctx := context.Background()
+
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("8", 32))
+	path := reconcileWriteFile(t, target, name, []byte("restored"))
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("读取卷大小失败: %v", err)
+	}
+	reconcileInsertVolume(t, db, name, testTypeBlocks, stateMissing, info.Size())
+
+	report, err := Run(ctx, Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if len(report.Missing) != 0 {
+		t.Errorf("Missing = %v，文件已存在时不应报告缺失", report.Missing)
+	}
+	if state := reconcileVolumeState(t, db, name); state != stateUploaded {
+		t.Errorf("卷状态 = %q，期望恢复为 %q", state, stateUploaded)
+	}
+}
+
+func TestRunLeavesMissingVolumeWhenSizeMismatch(t *testing.T) {
+	target := t.TempDir()
+	db := reconcileNewDB(t)
+	task := reconcileTask("task01", target)
+
+	name := reconcileBlockVolumeName(task.ID, strings.Repeat("9", 32))
+	reconcileWriteFile(t, target, name, []byte("abc"))
+	reconcileInsertVolume(t, db, name, testTypeBlocks, stateMissing, 9999)
+
+	report, err := Run(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if !reconcileWarningContains(report.Warnings, "大小不一致") {
+		t.Errorf("Warnings = %v，期望包含大小不一致说明", report.Warnings)
+	}
+	if state := reconcileVolumeState(t, db, name); state != stateMissing {
+		t.Errorf("大小不一致时状态 = %q，期望保持 %q", state, stateMissing)
+	}
+}
+
 func TestRunSkipsMissingTargetWithoutMarkingVolumes(t *testing.T) {
 	db := reconcileNewDB(t)
 	task := reconcileTask("task01", filepath.Join(t.TempDir(), "not-exist"))
 	name := reconcileBlockVolumeName(task.ID, strings.Repeat("7", 32))
-	reconcileInsertVolume(t, db, name, typeBlocks, stateUploaded, 0)
+	reconcileInsertVolume(t, db, name, testTypeBlocks, stateUploaded, 0)
 
 	report, err := Run(context.Background(), Options{Task: task, DB: db})
 	if err != nil {
@@ -813,7 +1017,7 @@ func TestRunCleansPendingJournalVolumes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取已记账卷大小失败: %v", err)
 	}
-	reconcileInsertVolume(t, db, recordedName, typeBlocks, stateUploaded, recordedInfo.Size())
+	reconcileInsertVolume(t, db, recordedName, testTypeBlocks, stateUploaded, recordedInfo.Size())
 
 	// 未记账的卷：文件存在，应被删除。
 	pendingBlockName := reconcileBlockVolumeName(task.ID, strings.Repeat("b", 32))
@@ -994,7 +1198,7 @@ func TestRunLogsMissingAsErrorAndExtraAsWarn(t *testing.T) {
 	task := reconcileTask("task01", target)
 
 	missingName := reconcileBlockVolumeName(task.ID, strings.Repeat("8", 32))
-	reconcileInsertVolume(t, db, missingName, typeBlocks, stateUploaded, 0)
+	reconcileInsertVolume(t, db, missingName, testTypeBlocks, stateUploaded, 0)
 	extraName := reconcileIndexVolumeName(task.ID, strings.Repeat("9", 32))
 	reconcileWriteFile(t, target, extraName, []byte("extra"))
 

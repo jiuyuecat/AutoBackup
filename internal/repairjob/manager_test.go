@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"autobackup/internal/backup/incr/repair"
 	"autobackup/internal/config"
+	"autobackup/internal/state"
 )
 
 const repairjobTestTimeout = 5 * time.Second
@@ -18,12 +20,13 @@ type repairjobHarness struct {
 	t       *testing.T
 	dataDir string
 	store   *config.Store
+	bus     *state.Bus
 }
 
 func newRepairjobHarness(t *testing.T) *repairjobHarness {
 	t.Helper()
 	root := t.TempDir()
-	h := &repairjobHarness{t: t, dataDir: filepath.Join(root, "data")}
+	h := &repairjobHarness{t: t, dataDir: filepath.Join(root, "data"), bus: state.New(0)}
 	store, err := config.Open(filepath.Join(h.dataDir, "backupd.db"))
 	if err != nil {
 		t.Fatalf("打开测试数据库失败: %v", err)
@@ -64,7 +67,7 @@ func (h *repairjobHarness) manager(run RunFunc) *Manager {
 			return repair.Report{}, errors.New("测试未注入修复引擎")
 		}
 	}
-	return New(Options{DataDir: h.dataDir, Store: h.store, Run: run})
+	return New(Options{DataDir: h.dataDir, Store: h.store, Bus: h.bus, Run: run})
 }
 
 func startRepairjobManager(t *testing.T, m *Manager) {
@@ -347,5 +350,63 @@ func TestTrimKeepsRecentJobs(t *testing.T) {
 	}
 	if _, ok := m.jobs[newestID]; !ok {
 		t.Errorf("最新作业 %s 被误删", newestID)
+	}
+}
+
+// TestSubmitRejectsWhenRestoreActive 验证同任务有恢复/导出作业时提交直接
+// 返回冲突，而不是先入队后失败。
+func TestSubmitRejectsWhenRestoreActive(t *testing.T) {
+	h := newRepairjobHarness(t)
+	h.task("inc-task", config.TaskTypeIncremental)
+	m := New(Options{
+		DataDir: h.dataDir,
+		Store:   h.store,
+		Run: func(context.Context, repair.Options) (repair.Report, error) {
+			return repair.Report{}, nil
+		},
+		RestoreActive: func(taskID string) bool { return taskID == "inc-task" },
+	})
+	startRepairjobManager(t, m)
+
+	if _, err := m.Submit("inc-task", ModeVerify); !errors.Is(err, ErrRestoreJobActive) {
+		t.Fatalf("提交错误 = %v，期望 ErrRestoreJobActive", err)
+	} else if !errors.Is(err, ErrTaskBusy) {
+		t.Fatalf("提交错误 %v 应同时匹配 ErrTaskBusy 以映射 409", err)
+	}
+	if _, ok := m.Get("missing"); ok {
+		t.Fatal("冲突提交不应创建作业")
+	}
+}
+
+// TestPublishOutcomeToBus 验证维护作业结束时把警告、摘要与计数写入 Bus。
+func TestPublishOutcomeToBus(t *testing.T) {
+	h := newRepairjobHarness(t)
+	h.task("inc-task", config.TaskTypeIncremental)
+	m := h.manager(func(context.Context, repair.Options) (repair.Report, error) {
+		return repair.Report{
+			Warnings: []string{"w1", "w1"},
+			Errors:   []string{"bad volume"},
+		}, nil
+	})
+	startRepairjobManager(t, m)
+
+	job, err := m.Submit("inc-task", ModeVerify)
+	if err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	done := waitRepairjob(t, m, job.ID)
+	if done.Status != StatusError {
+		t.Fatalf("作业状态 = %s, 期望 error", done.Status)
+	}
+
+	snap := h.bus.Snapshot()
+	if snap.WarningCount != 1 || snap.ErrorCount != 1 {
+		t.Fatalf("Bus 计数 = %d/%d, 期望 1/1", snap.ErrorCount, snap.WarningCount)
+	}
+	if len(snap.Warnings) != 1 || snap.Warnings[0] != "[修复] w1" {
+		t.Fatalf("Bus warnings = %v", snap.Warnings)
+	}
+	if !strings.Contains(snap.Message, "失败") || !strings.Contains(snap.Message, "bad volume") {
+		t.Fatalf("Bus message = %q", snap.Message)
 	}
 }

@@ -8,12 +8,10 @@ const props = withDefaults(
     name: IconName
     size?: number
     strokeWidth?: number
-    title?: string
   }>(),
   {
     size: 18,
     strokeWidth: 1.8,
-    title: '',
   },
 )
 
@@ -33,9 +31,7 @@ const spinning = computed(() => props.name === 'loader')
     :stroke-width="strokeWidth"
     stroke-linecap="round"
     stroke-linejoin="round"
-    :role="title ? 'img' : undefined"
-    :aria-label="title || undefined"
-    :aria-hidden="title ? undefined : 'true'"
+    aria-hidden="true"
   >
     <path v-for="(d, index) in paths" :key="index" :d="d" />
   </svg>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { useAppStore } from '../stores/app'
 
@@ -8,16 +8,33 @@ const store = useAppStore()
 const open = ref(false)
 // 已读水位线：记录最近一次展开时看到的警告数量，角标只显示之后新增的部分。
 const readCount = ref(0)
+// 任务结束摘要：收到新 message 后短暂展示，几秒后自动收起。
+const summary = ref('')
+const SUMMARY_MS = 8000
+let summaryTimer: number | undefined
 
 const warnings = computed(() => store.snapshot.warnings)
 const warningCount = computed(() => warnings.value.length)
-const unread = computed(() => Math.max(0, warningCount.value - readCount.value))
+// 每条通知单独关闭：警告列表按时间追加、旧项从头部淘汰，因此用“倒数序号”作
+// 稳定标识，新增通知不会让已关闭的项重新出现。
+const dismissed = ref<Set<number>>(new Set())
+const visibleWarnings = computed(() =>
+  warnings.value
+    .map((text, index) => ({ text, key: warnings.value.length - 1 - index }))
+    .filter((item) => !dismissed.value.has(item.key)),
+)
+const unread = computed(() => Math.max(0, visibleWarnings.value.length - readCount.value))
 const errorCount = computed(() => store.snapshot.error_count)
 const warnCount = computed(() => store.snapshot.warning_count)
 const badgeText = computed(() => (unread.value > 99 ? '99+' : String(unread.value)))
 
+function dismissWarning(key: number): void {
+  dismissed.value.add(key)
+  readCount.value = Math.min(readCount.value, visibleWarnings.value.length)
+}
+
 function markRead(): void {
-  readCount.value = warningCount.value
+  readCount.value = visibleWarnings.value.length
 }
 
 function toggle(): void {
@@ -25,29 +42,50 @@ function toggle(): void {
   if (open.value) markRead()
 }
 
-function close(): void {
-  open.value = false
-  markRead()
-}
-
 watch(warningCount, (next, prev) => {
   if (next > prev) {
     // 新警告到达时自动展开，并把当前数量记为已读。
     open.value = true
   }
+  // 服务端淘汰旧警告后，移除对应的关闭标记。
+  for (const key of dismissed.value) {
+    if (key >= next) dismissed.value.delete(key)
+  }
   if (open.value) {
-    readCount.value = next
-  } else if (readCount.value > next) {
+    readCount.value = visibleWarnings.value.length
+  } else if (readCount.value > visibleWarnings.value.length) {
     // 警告被服务端清空或减少时同步水位线，避免后续新增无法计入未读。
-    readCount.value = next
+    readCount.value = visibleWarnings.value.length
   }
 })
+
+watch(
+  () => store.snapshot.message,
+  (value) => {
+    if (summaryTimer !== undefined) {
+      window.clearTimeout(summaryTimer)
+      summaryTimer = undefined
+    }
+    summary.value = value
+    if (value !== '') {
+      summaryTimer = window.setTimeout(() => {
+        summary.value = ''
+        summaryTimer = undefined
+      }, SUMMARY_MS)
+    }
+  },
+  { immediate: true },
+)
 
 onMounted(() => {
   if (warningCount.value > 0) {
     open.value = true
     markRead()
   }
+})
+
+onBeforeUnmount(() => {
+  if (summaryTimer !== undefined) window.clearTimeout(summaryTimer)
 })
 </script>
 
@@ -69,23 +107,31 @@ onMounted(() => {
         <div class="notification-head-right">
           <span class="notification-count count-error">错误 {{ errorCount }}</span>
           <span class="notification-count count-warning">警告 {{ warnCount }}</span>
-          <button
-            type="button"
-            class="notification-close"
-            title="关闭"
-            aria-label="关闭通知"
-            @click="close"
-          >
-            <AppIcon name="close" :size="14" />
-          </button>
         </div>
       </header>
 
       <ul class="notification-list">
-        <li v-for="(warning, index) in warnings" :key="`${index}-${warning}`">{{ warning }}</li>
-        <li v-if="warnings.length === 0" class="notification-empty">没有更多的通知</li>
+        <li v-for="item in visibleWarnings" :key="item.key" class="notification-item">
+          <span class="notification-text">{{ item.text }}</span>
+          <button
+            type="button"
+            class="notification-item-close"
+            title="关闭此通知"
+            aria-label="关闭此通知"
+            @click="dismissWarning(item.key)"
+          >
+            <AppIcon name="close" :size="12" />
+          </button>
+        </li>
+        <li v-if="visibleWarnings.length === 0" class="notification-empty">没有更多的通知</li>
       </ul>
       </section>
+    </Transition>
+
+    <Transition name="notification-toast">
+      <p v-if="summary" class="notification-summary" role="status" aria-live="polite">
+        {{ summary }}
+      </p>
     </Transition>
 
     <div class="notification-buttons">
@@ -249,25 +295,6 @@ onMounted(() => {
   color: var(--warn);
 }
 
-.notification-close {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-}
-
-.notification-close:hover {
-  border-color: var(--border);
-  background: var(--panel-2);
-  color: var(--text);
-}
-
 .notification-list {
   display: grid;
   gap: 6px;
@@ -288,12 +315,74 @@ onMounted(() => {
   word-break: break-word;
 }
 
+.notification-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.notification-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.notification-item-close {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.notification-item-close:hover {
+  border-color: var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+}
+
 .notification-list li.notification-empty {
   padding: 14px 10px;
   border-left: 0;
   background: transparent;
   color: var(--muted);
   text-align: center;
+}
+
+.notification-summary {
+  position: fixed;
+  right: 40px;
+  bottom: 96px;
+  z-index: 91;
+  max-width: min(360px, calc(100vw - 80px));
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  font-size: 11.5px;
+  line-height: 1.5;
+  pointer-events: none;
+}
+
+.notification-toast-enter-active,
+.notification-toast-leave-active {
+  transition:
+    opacity 0.18s ease,
+    transform 0.18s ease;
+}
+
+.notification-toast-enter-from,
+.notification-toast-leave-to {
+  opacity: 0;
+  transform: translateY(6px);
 }
 
 :global(html[data-theme='light']) .notification-button {
@@ -331,6 +420,12 @@ onMounted(() => {
   }
 
   .notification-panel {
+    max-width: calc(100vw - 28px);
+  }
+
+  .notification-summary {
+    right: 14px;
+    bottom: 70px;
     max-width: calc(100vw - 28px);
   }
 }

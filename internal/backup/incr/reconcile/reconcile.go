@@ -1,7 +1,7 @@
 // Package reconcile 实现增量任务的启动对账。
 //
 // 对账范围见 docs/DEVELOPMENT.md 第 12 节：
-//  1. 删除 <target>/.tmp 下本任务的残留临时文件；
+//  1. 把旧版 <target>/.tmp 迁移为 <target>/tmp，并删除本任务的残留临时文件；
 //  2. 扫描 <target> 布局中的正式卷文件（根目录 dlist、dblock/、dindex/），
 //     与索引库 remotevolume 对比；
 //  3. 清理 remotevolume.state=temporary 的卷记录与卷文件；
@@ -31,26 +31,12 @@ import (
 )
 
 // remotevolume.state 的取值，见 docs/DEVELOPMENT.md 第 6 节。
+// 当前生产代码只会写入 temporary/uploaded/missing 三种状态；deleting/deleted
+// 仅保留在文档的 schema 说明中，没有代码路径会产生。
 const (
 	stateTemporary = "temporary"
 	stateUploaded  = "uploaded"
-	stateDeleting  = "deleting"
-	stateDeleted   = "deleted"
 	stateMissing   = "missing"
-)
-
-// remotevolume.type 的取值。
-const (
-	typeBlocks = "blocks"
-	typeIndex  = "index"
-)
-
-// SQLite 约束错误码。deletedblock 有 (hash,size,volume_id) 唯一约束，
-// 重复插入说明该块之前已经记录过，可以继续删除 block 行。
-const (
-	sqliteConstraint       = 19   // SQLITE_CONSTRAINT
-	sqliteConstraintPK     = 1555 // SQLITE_CONSTRAINT_PRIMARYKEY
-	sqliteConstraintUnique = 2067 // SQLITE_CONSTRAINT_UNIQUE
 )
 
 // Options 是一次对账的输入。
@@ -64,7 +50,7 @@ type Options struct {
 //
 // Missing 与 Extra 的卷名来自索引库/磁盘原始文件名；TemporaryRemoved、
 // PendingRemoved 与 OrphanBlocks 只统计本次实际删除成功的数量。
-// PendingRemoved 来自 {target}/.tmp/{taskid}.pending.json：pipeline 在卷落盘
+// PendingRemoved 来自 {target}/tmp/{taskid}.pending.json：pipeline 在卷落盘
 // 但尚未记账时写入，对账据此删除中断运行留下的未记录卷。Warnings 包含
 // 非致命问题，调用方可直接展示。
 type Report struct {
@@ -128,6 +114,10 @@ func (r *runner) run(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// 先迁移旧版 .tmp：pending 清单只有落到新目录后才会被下面的清理步骤读取。
+	if targetUsable {
+		volume.MigrateLegacyTempDir(r.target)
+	}
 
 	if err := r.cleanTemporaryFiles(ctx, targetUsable); err != nil {
 		return err
@@ -179,7 +169,15 @@ func (r *runner) run(ctx context.Context) error {
 		return err
 	}
 
-	return r.cleanupOrphanBlocks(ctx)
+	if err := r.cleanupOrphanBlocks(ctx); err != nil {
+		return err
+	}
+	// 处理结束后收尾：pending 清单清空后 tmp 可能已经为空，删除空目录；
+	// 非空（其他任务文件、删除失败的清单）时 os.Remove 失败并静默忽略。
+	if targetUsable {
+		r.removeEmptyTmpDir()
+	}
+	return nil
 }
 
 // checkTarget 判断目标目录是否可用于磁盘侧对账。
@@ -205,7 +203,7 @@ func (r *runner) checkTarget() (bool, error) {
 	return true, nil
 }
 
-// cleanTemporaryFiles 删除 <target>/.tmp 下本任务的残留临时文件。
+// cleanTemporaryFiles 删除 <target>/tmp 下本任务的残留临时文件。
 //
 // 只处理同时满足以下条件的普通文件：文件名以 "{taskid}_" 开头、包含
 // ".tmp"、不是目录/符号链接。其他任务的文件与子目录一律保留。
@@ -213,7 +211,7 @@ func (r *runner) cleanTemporaryFiles(ctx context.Context, targetUsable bool) err
 	if !targetUsable {
 		return nil
 	}
-	tmpDir := filepath.Join(r.target, ".tmp")
+	tmpDir := volume.TempDir(r.target)
 	info, err := os.Stat(tmpDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -261,6 +259,12 @@ func (r *runner) cleanTemporaryFiles(ctx context.Context, targetUsable bool) err
 	return nil
 }
 
+// removeEmptyTmpDir 尝试删除空的 {target}/tmp；目录不存在、非空或路径
+// 不是目录时静默忽略。
+func (r *runner) removeEmptyTmpDir() {
+	volume.RemoveEmptyTempDir(r.target)
+}
+
 // scanVolumeFiles 扫描目标目录布局，返回本任务正式卷的文件名与大小。
 //
 // 卷位于三个位置：根目录的 dlist、dblock/ 下的 dblock、dindex/ 下的 dindex；
@@ -293,7 +297,7 @@ type pendingJournalFile struct {
 	Volumes []string `json:"volumes"`
 }
 
-// cleanPendingVolumes 按 {target}/.tmp/{taskid}.pending.json 删除“已落盘、
+// cleanPendingVolumes 按 {target}/tmp/{taskid}.pending.json 删除“已落盘、
 // 尚未记账”的残留卷。
 //
 // pipeline 写卷顺序是“文件原子改名 → 索引库事务提交”，两步之间进程被强杀
@@ -303,7 +307,7 @@ type pendingJournalFile struct {
 //
 // 成功删除的卷同时从 disk 中移除，避免后续 compareVolumes 把它们计入 Extra。
 func (r *runner) cleanPendingVolumes(ctx context.Context, volumes []index.RemoteVolume, disk map[string]diskVolume) error {
-	path := filepath.Join(r.target, ".tmp", r.taskID+".pending.json")
+	path := filepath.Join(volume.TempDir(r.target), r.taskID+".pending.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -391,11 +395,14 @@ func (r *runner) cleanPendingVolumes(ctx context.Context, volumes []index.Remote
 //     重复写库与记 error 日志）；temporary/deleting/deleted 不在这里处理。
 //   - 磁盘有、DB 无：收集后生成一条汇总 warning，不自动删除。
 //   - 两边都有但大小不一致：记 warning，不修改状态。
+//   - 磁盘有且大小匹配、状态为 missing：批量改回 uploaded（备盘重新挂载后
+//     恢复状态，避免 verify 永久误报 missing）。
 //
 // 整卷哈希校验成本高（卷可达数十 MB），不在启动对账中重复计算；体积
 // 校验已能发现截断/覆盖，完整哈希校验留给后续 verify 命令。
 func (r *runner) compareVolumes(ctx context.Context, volumes []index.RemoteVolume, disk map[string]diskVolume) error {
 	known := make(map[string]struct{}, len(volumes))
+	var markMissing, restoreUploaded []index.RemoteVolume
 	for i := range volumes {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -405,10 +412,8 @@ func (r *runner) compareVolumes(ctx context.Context, volumes []index.RemoteVolum
 
 		dv, ok := disk[v.Name]
 		if !ok {
-			switch v.State {
-			case stateTemporary, stateDeleting, stateDeleted:
-				// temporary 由第 4 步清理；deleting/deleted 是删除流程
-				// 的正常中间态，不能改成 missing。
+			if v.State == stateTemporary {
+				// temporary 由第 4 步清理，不能改成 missing。
 				continue
 			}
 			r.report.Missing = append(r.report.Missing, v.Name)
@@ -416,19 +421,27 @@ func (r *runner) compareVolumes(ctx context.Context, volumes []index.RemoteVolum
 				// 已经是 missing，不重复写库与记 error 日志。
 				continue
 			}
-			if err := r.db.UpdateVolumeState(ctx, v.ID, stateMissing); err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return ctxErr
-				}
-				r.warn("把缺失卷 %s 标记为 missing 失败: %v", v.Name, err)
-				continue
-			}
-			r.logError("卷文件缺失，已标记 state=missing: %s", v.Name)
+			markMissing = append(markMissing, v)
 			continue
 		}
 
 		if v.Size > 0 && dv.size != v.Size {
 			r.warn("卷 %s 大小不一致：索引库记录 %d 字节，磁盘 %d 字节", v.Name, v.Size, dv.size)
+			continue
+		}
+		if v.State == stateMissing {
+			restoreUploaded = append(restoreUploaded, v)
+		}
+	}
+
+	if err := r.updateVolumeStates(ctx, markMissing, restoreUploaded); err != nil {
+		r.warn("批量更新卷状态失败: %v", err)
+	} else {
+		for i := range markMissing {
+			r.logError("卷文件缺失，已标记 state=missing: %s", markMissing[i].Name)
+		}
+		if len(restoreUploaded) > 0 {
+			r.logInfo("磁盘卷已恢复，状态改回 uploaded: %d 个", len(restoreUploaded))
 		}
 	}
 
@@ -465,6 +478,40 @@ func (r *runner) compareVolumes(ctx context.Context, volumes []index.RemoteVolum
 	r.warn("发现 %d 个索引库未记录的卷（dlist %d / dblock %d / dindex %d，共 %s）："+
 		"可能来自中断的运行，或索引库重建前留下的旧版本；可在“校验与修复”中查看和处理",
 		len(extra), dlist, dblock, dindex, humanSize(totalSize))
+	return nil
+}
+
+// updateVolumeStates 在单个事务中把缺失卷标记为 missing、把已恢复的
+// missing 卷改回 uploaded。一次提交避免逐个卷产生独立事务。
+func (r *runner) updateVolumeStates(ctx context.Context, missing, uploaded []index.RemoteVolume) error {
+	if len(missing) == 0 && len(uploaded) == 0 {
+		return nil
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("开始卷状态事务失败: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	for i := range missing {
+		if err := tx.UpdateVolumeState(ctx, missing[i].ID, stateMissing); err != nil {
+			return fmt.Errorf("把缺失卷 %s 标记为 missing 失败: %w", missing[i].Name, err)
+		}
+	}
+	for i := range uploaded {
+		if err := tx.UpdateVolumeState(ctx, uploaded[i].ID, stateUploaded); err != nil {
+			return fmt.Errorf("把卷 %s 改回 uploaded 失败: %w", uploaded[i].Name, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交卷状态变更失败: %w", err)
+	}
+	committed = true
 	return nil
 }
 
@@ -516,34 +563,28 @@ func (r *runner) cleanupTemporaryVolumes(ctx context.Context, volumes []index.Re
 
 // removeTemporaryVolume 删除单个 temporary 卷。
 //
-// 顺序：先删该卷的 block 行，再删所有涉及该卷的 indexblocklink，最后删卷
-// 记录与磁盘文件。块仍被 blocksetentry 引用时保留整个卷（避免破坏已提交
-// 版本），返回 deleted=false 与 nil error；只有无法继续的问题才返回 error。
+// 只删除既不被 blocksetentry、也不匹配 blocklisthash.hash 的块；只要仍有块
+// 被已提交版本引用，就保留整个卷（返回 deleted=false 与 nil error），避免
+// 破坏旧版本。块清理完成后依次删除 indexblocklink、卷记录与磁盘文件。
 func (r *runner) removeTemporaryVolume(ctx context.Context, v index.RemoteVolume) (bool, error) {
-	blocks, err := r.db.ListBlocksByVolume(ctx, v.ID)
+	unreferenced, err := r.db.ListUnreferencedBlocksByVolume(ctx, v.ID)
 	if err != nil {
-		return false, fmt.Errorf("读取卷的块记录失败: %w", err)
+		return false, fmt.Errorf("读取卷的未引用块失败: %w", err)
+	}
+	ids := make([]int64, 0, len(unreferenced))
+	for i := range unreferenced {
+		ids = append(ids, unreferenced[i].ID)
+	}
+	if _, err := r.db.DeleteBlocksByIDs(ctx, ids); err != nil {
+		return false, fmt.Errorf("删除卷的未引用块失败: %w", err)
 	}
 
-	keep := false
-	for i := range blocks {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		b := blocks[i]
-		if err := r.db.DeleteBlock(ctx, b.ID); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return false, ctxErr
-			}
-			if errors.Is(err, index.ErrNotFound) {
-				continue
-			}
-			// 典型原因是该块仍被 blocksetentry 引用，外键阻止删除。
-			r.warn("删除 temporary 卷 %s 的块 %s 失败（可能仍被版本引用）: %v", v.Name, b.Hash, err)
-			keep = true
-		}
+	remaining, err := r.db.ListBlocksByVolume(ctx, v.ID)
+	if err != nil {
+		return false, fmt.Errorf("读取卷的剩余块失败: %w", err)
 	}
-	if keep {
+	if len(remaining) > 0 {
+		r.warn("temporary 卷 %s 仍有 %d 个块仍被版本引用，保留卷记录与文件", v.Name, len(remaining))
 		return false, nil
 	}
 
@@ -592,58 +633,102 @@ func (r *runner) removeTemporaryVolumeFile(name string) {
 	r.logInfo("启动对账: 删除 temporary 卷文件 %s", path)
 }
 
+// orphanBlockBatchSize 是孤儿块清理每批的事务大小。deletedblock 有
+// (hash,size,volume_id) 唯一约束，InsertDeletedBlockIgnore 保证重复对账幂等。
+const orphanBlockBatchSize = 500
+
 // cleanupOrphanBlocks 把逻辑孤儿块移入 deletedblock 后删除 block 行。
-// 每个块独立处理：单个失败只记 warning，继续处理其余块。
+// 按批提交事务；某一批失败时回退到逐块处理，单个块失败只记 warning。
 func (r *runner) cleanupOrphanBlocks(ctx context.Context) error {
 	blocks, err := r.db.ListUnreferencedBlocks(ctx)
 	if err != nil {
 		return fmt.Errorf("[%s] 查询未引用块失败: %w", r.taskID, err)
 	}
 
-	for i := range blocks {
+	for start := 0; start < len(blocks); start += orphanBlockBatchSize {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		b := blocks[i]
-		deleted := &index.DeletedBlock{Hash: b.Hash, Size: b.Size, VolumeID: b.VolumeID}
-		if err := r.db.InsertDeletedBlock(ctx, deleted); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			if !isUniqueConstraint(err) {
-				r.warn("记录已删除块 %s 失败: %v", b.Hash, err)
-				continue
-			}
-			// 唯一约束冲突：之前的对账已记录过，继续删除 block 行。
+		end := start + orphanBlockBatchSize
+		if end > len(blocks) {
+			end = len(blocks)
 		}
-		if err := r.db.DeleteBlock(ctx, b.ID); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			if errors.Is(err, index.ErrNotFound) {
-				continue
-			}
-			r.warn("删除孤立块 %s 失败: %v", b.Hash, err)
+		deleted, err := r.cleanupOrphanBlockBatch(ctx, blocks[start:end])
+		if err == nil {
+			r.report.OrphanBlocks += deleted
 			continue
 		}
-		r.report.OrphanBlocks++
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		r.warn("批量清理未引用块失败，改为逐块重试: %v", err)
+		for i := start; i < end; i++ {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			r.cleanupOrphanBlock(ctx, blocks[i])
+		}
 	}
 	return nil
 }
 
-// isUniqueConstraint 判断错误是否为 SQLite 唯一约束冲突。deletedblock
-// 的唯一约束冲突表示该块此前已经记录，可安全忽略。
-func isUniqueConstraint(err error) bool {
-	var coder interface{ Code() int }
-	if !errors.As(err, &coder) {
-		return false
+// cleanupOrphanBlockBatch 在一个事务中记录并删除一批未引用块，返回删除的
+// block 行数。任一块失败则整批回滚，由调用方逐块重试。
+func (r *runner) cleanupOrphanBlockBatch(ctx context.Context, blocks []index.Block) (int64, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("开始孤儿块清理事务失败: %w", err)
 	}
-	switch coder.Code() {
-	case sqliteConstraint, sqliteConstraintPK, sqliteConstraintUnique:
-		return true
-	default:
-		return false
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	var deleted int64
+	for i := range blocks {
+		b := blocks[i]
+		entry := &index.DeletedBlock{Hash: b.Hash, Size: b.Size, VolumeID: b.VolumeID}
+		if err := tx.InsertDeletedBlockIgnore(ctx, entry); err != nil {
+			return 0, fmt.Errorf("记录已删除块 %s 失败: %w", b.Hash, err)
+		}
+		if err := tx.DeleteBlock(ctx, b.ID); err != nil {
+			if errors.Is(err, index.ErrNotFound) {
+				continue
+			}
+			return 0, fmt.Errorf("删除孤立块 %s 失败: %w", b.Hash, err)
+		}
+		deleted++
 	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("提交孤儿块清理失败: %w", err)
+	}
+	committed = true
+	return deleted, nil
+}
+
+// cleanupOrphanBlock 是批量失败后的逐块回退路径。
+func (r *runner) cleanupOrphanBlock(ctx context.Context, b index.Block) {
+	entry := &index.DeletedBlock{Hash: b.Hash, Size: b.Size, VolumeID: b.VolumeID}
+	if err := r.db.InsertDeletedBlockIgnore(ctx, entry); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return
+		}
+		r.warn("记录已删除块 %s 失败: %v", b.Hash, err)
+		return
+	}
+	if err := r.db.DeleteBlock(ctx, b.ID); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return
+		}
+		if errors.Is(err, index.ErrNotFound) {
+			return
+		}
+		r.warn("删除孤立块 %s 失败: %v", b.Hash, err)
+		return
+	}
+	r.report.OrphanBlocks++
 }
 
 // logInfo 写入 Info 日志（含 task id）。Log 可为 nil。

@@ -141,7 +141,7 @@ func TestChunkerChunkLayout(t *testing.T) {
 				t.Fatalf("NewChunker: %v", err)
 			}
 
-			content, err := c.Chunk(context.Background(), path)
+			content, err := c.Stream(context.Background(), path, nil)
 			if err != nil {
 				t.Fatalf("Chunk: %v", err)
 			}
@@ -183,7 +183,7 @@ func TestChunkerEmptyFile(t *testing.T) {
 		t.Fatalf("NewChunker: %v", err)
 	}
 
-	content, err := c.Chunk(context.Background(), path)
+	content, err := c.Stream(context.Background(), path, nil)
 	if err != nil {
 		t.Fatalf("Chunk: %v", err)
 	}
@@ -210,7 +210,7 @@ func TestChunkerSingleBlockBlockListsNil(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewChunker: %v", err)
 	}
-	content, err := c.Chunk(context.Background(), path)
+	content, err := c.Stream(context.Background(), path, nil)
 	if err != nil {
 		t.Fatalf("Chunk: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestChunkerSmallBlocksize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewChunker: %v", err)
 	}
-	content, err := c.Chunk(context.Background(), path)
+	content, err := c.Stream(context.Background(), path, nil)
 	if err != nil {
 		t.Fatalf("Chunk: %v", err)
 	}
@@ -250,7 +250,7 @@ func TestChunkerStreamMatchesChunk(t *testing.T) {
 		t.Fatalf("NewChunker: %v", err)
 	}
 
-	chunked, err := c.Chunk(context.Background(), path)
+	chunked, err := c.Stream(context.Background(), path, nil)
 	if err != nil {
 		t.Fatalf("Chunk: %v", err)
 	}
@@ -323,7 +323,7 @@ func TestChunkerContextCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if _, err := c.Chunk(ctx, path); !errors.Is(err, context.Canceled) {
+	if _, err := c.Stream(ctx, path, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Chunk 取消错误 = %v，期望 context.Canceled", err)
 	}
 	called := false
@@ -371,7 +371,7 @@ func TestChunkerChunkErrors(t *testing.T) {
 	}
 
 	missing := filepath.Join(t.TempDir(), "missing.bin")
-	_, err = c.Chunk(context.Background(), missing)
+	_, err = c.Stream(context.Background(), missing, nil)
 	if err == nil {
 		t.Fatalf("读取不存在的文件应返回错误")
 	}
@@ -383,7 +383,7 @@ func TestChunkerChunkErrors(t *testing.T) {
 	}
 
 	var zero Chunker
-	if _, err := zero.Chunk(context.Background(), missing); err == nil {
+	if _, err := zero.Stream(context.Background(), missing, nil); err == nil {
 		t.Fatalf("零值 Chunker 应返回错误")
 	}
 }

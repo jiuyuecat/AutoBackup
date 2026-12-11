@@ -3,24 +3,10 @@ package index
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 )
 
 // ---------------------------------- config ----------------------------------
-
-// GetConfig 读取单个配置项；不存在时返回 ErrNotFound。
-func (q *Queries) GetConfig(ctx context.Context, key string) (string, error) {
-	var value string
-	err := q.q.QueryRowContext(ctx, `SELECT value FROM config WHERE key = ?`, key).Scan(&value)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("配置项 %q: %w", key, ErrNotFound)
-	}
-	if err != nil {
-		return "", fmt.Errorf("读取配置项 %q 失败: %w", key, err)
-	}
-	return value, nil
-}
 
 // SetConfig 写入或更新配置项。
 func (q *Queries) SetConfig(ctx context.Context, key, value string) error {

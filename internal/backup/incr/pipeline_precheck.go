@@ -41,14 +41,16 @@ func validTaskID(taskID string) bool {
 
 // precheckPaths 校验源/目标路径并返回清理后的绝对路径。
 //
-// 目标目录不存在时创建（0755）；源与目标不能相同或互相包含。语义与全量
-// 引擎一致：先做文本路径比较，再比较 EvalSymlinks 之后的真实路径。
-func precheckPaths(task config.Task) (source, target string, err error) {
+// 目标目录不存在时创建（0755），并用 targetCreated 标记“本次预检新建”；
+// 调用方在索引库已有历史版本时必须把它当成“备份盘未挂载”，清理刚创建的
+// 空目录后报错。源与目标不能相同或互相包含。语义与全量引擎一致：先做
+// 文本路径比较，再比较 EvalSymlinks 之后的真实路径。
+func precheckPaths(task config.Task) (source, target string, targetCreated bool, err error) {
 	if !filepath.IsAbs(task.SourcePath) {
-		return "", "", fmt.Errorf("源路径必须是绝对路径: %s", task.SourcePath)
+		return "", "", false, fmt.Errorf("源路径必须是绝对路径: %s", task.SourcePath)
 	}
 	if !filepath.IsAbs(task.TargetPath) {
-		return "", "", fmt.Errorf("目标路径必须是绝对路径: %s", task.TargetPath)
+		return "", "", false, fmt.Errorf("目标路径必须是绝对路径: %s", task.TargetPath)
 	}
 
 	source = filepath.Clean(task.SourcePath)
@@ -57,46 +59,47 @@ func precheckPaths(task config.Task) (source, target string, err error) {
 	info, err := os.Stat(source)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return "", "", fmt.Errorf("源目录不存在: %s", task.SourcePath)
+			return "", "", false, fmt.Errorf("源目录不存在: %s", task.SourcePath)
 		}
-		return "", "", fmt.Errorf("读取源目录失败 %s: %w", task.SourcePath, err)
+		return "", "", false, fmt.Errorf("读取源目录失败 %s: %w", task.SourcePath, err)
 	}
 	if !info.IsDir() {
-		return "", "", fmt.Errorf("源路径不是目录: %s", task.SourcePath)
+		return "", "", false, fmt.Errorf("源路径不是目录: %s", task.SourcePath)
 	}
 
 	// 先做文本路径重叠检查，避免在源目录内部创建目标目录后才报错。
 	if err := checkPathRelation(source, target); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 
 	info, err = os.Stat(target)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
-			return "", "", fmt.Errorf("读取目标目录失败 %s: %w", task.TargetPath, err)
+			return "", "", false, fmt.Errorf("读取目标目录失败 %s: %w", task.TargetPath, err)
 		}
 		if err := os.MkdirAll(target, 0o755); err != nil {
-			return "", "", fmt.Errorf("创建目标目录失败 %s: %w", task.TargetPath, err)
+			return "", "", false, fmt.Errorf("创建目标目录失败 %s: %w", task.TargetPath, err)
 		}
+		targetCreated = true
 		if info, err = os.Stat(target); err != nil {
-			return "", "", fmt.Errorf("读取目标目录失败 %s: %w", task.TargetPath, err)
+			return "", "", false, fmt.Errorf("读取目标目录失败 %s: %w", task.TargetPath, err)
 		}
 	}
 	if !info.IsDir() {
-		return "", "", fmt.Errorf("目标路径不是目录: %s", task.TargetPath)
+		return "", "", false, fmt.Errorf("目标路径不是目录: %s", task.TargetPath)
 	}
 
 	if err := checkOverlap(source, target); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if err := checkWritable(target); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	// 卷布局在预检阶段一次建好；失败说明目录不可用，直接终止，不进入扫描。
 	if err := volume.EnsureLayout(target); err != nil {
-		return "", "", fmt.Errorf("创建卷子目录失败 %s: %w", target, err)
+		return "", "", false, fmt.Errorf("创建卷子目录失败 %s: %w", target, err)
 	}
-	return source, target, nil
+	return source, target, targetCreated, nil
 }
 
 // checkOverlap 拒绝源与目标相同或互相包含，包括符号链接解析后的真实路径。
@@ -241,12 +244,12 @@ func (r *run) writeInitialConfig(ctx context.Context) error {
 	return nil
 }
 
-// cleanTmp 删除 {target}/.tmp 下本任务前缀的残留临时文件。
+// cleanTmp 删除 {target}/tmp 下本任务前缀的残留临时文件。
 //
 // 只删文件名以 {taskid}_ 开头的普通文件；其他任务的文件与子目录保持不动。
 // 返回的字符串是需要记入 Result 的警告（例如删除失败）。
 func (r *run) cleanTmp() ([]string, error) {
-	tmpDir := filepath.Join(r.target, ".tmp")
+	tmpDir := volume.TempDir(r.target)
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -276,7 +279,8 @@ func (r *run) cleanTmp() ([]string, error) {
 // loadPrevious 读取最新版本及其文件记录，转换为变化检测输入。
 //
 // 没有版本时 previous 为空切片（首次运行）。previousLookups 同时保留完整
-// 的 filelookup，供未变化条目重建 dlist 记录。
+// 的 filelookup，供未变化条目重建 dlist 记录。最新版本本身保存在
+// previousFileSet，供运行前的卷状态核对使用。
 func (r *run) loadPrevious(ctx context.Context) error {
 	fileset, err := r.db.LatestFileSet(ctx)
 	if errors.Is(err, index.ErrNotFound) {
@@ -286,6 +290,7 @@ func (r *run) loadPrevious(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("读取最新版本失败: %w", err)
 	}
+	r.previousFileSet = fileset
 
 	lookups, err := r.db.ListFileLookupsByFileSet(ctx, fileset.ID)
 	if err != nil {
@@ -299,21 +304,85 @@ func (r *run) loadPrevious(ctx context.Context) error {
 			Type:     lookup.Type,
 			Size:     lookup.Size,
 			MetaHash: lookup.MetaHash,
-			FileID:   lookup.ID,
 		})
-		r.previousByPath[lookup.Path] = scan.PreviousEntry{
-			Path:     lookup.Path,
-			Type:     lookup.Type,
-			Size:     lookup.Size,
-			MetaHash: lookup.MetaHash,
-			FileID:   lookup.ID,
-		}
 		r.previousLookups[lookup.Path] = lookup
 	}
 	return nil
 }
 
-// removeEmptyTmpDir 尝试删除空的 .tmp 目录；目录不存在或非空时静默忽略。
+// checkVolumeState 在扫描前核对上一版本依赖的数据卷是否仍在磁盘上。
+//
+// 目标目录被清空或卷丢失、但索引库仍有历史版本时，源目录往往没有变化；
+// 直接进入变化检测会错误地“无变化跳过”。这里按上一版本引用的 dblock 卷名
+// 判断：只要有一个不在磁盘上，就清空 previous 让全部文件重新切块上传
+// （重新基线），并记录 warning。只按上一版本判断，重新基线后的新版本只
+// 引用现存卷，后续运行不会反复触发。
+//
+// usableBlockVolumes 同时供块复用判断卷是否真的可用；ListVolumes 记录但
+// 磁盘文件不存在的卷一律视为不可复用。
+func (r *run) checkVolumeState(ctx context.Context) error {
+	files, err := volume.ScanLayout(r.target)
+	if err != nil {
+		return fmt.Errorf("扫描目标目录卷失败: %w", err)
+	}
+	onDisk := make(map[string]bool, len(files))
+	for _, file := range files {
+		onDisk[file.Name] = true
+	}
+
+	volumes, err := r.db.ListVolumes(ctx, "blocks")
+	if err != nil {
+		return fmt.Errorf("读取数据卷列表失败: %w", err)
+	}
+	r.usableBlockVolumes = make(map[int64]bool, len(volumes))
+	for _, v := range volumes {
+		r.usableBlockVolumes[v.ID] = onDisk[v.Name]
+	}
+
+	if r.previousFileSet == nil {
+		return nil
+	}
+	names, err := r.db.ListBlockVolumeNamesByFileSet(ctx, r.previousFileSet.ID)
+	if err != nil {
+		return err
+	}
+	missing := make([]string, 0, len(names))
+	for _, name := range names {
+		if !onDisk[name] {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+
+	// 让全部文件按新增处理：重新读取、重新切块。块记录本身仍可复用
+	// （所在卷可用时），缺失卷中的块由 writeBlock 迁移到本次新卷。
+	r.previous = []scan.PreviousEntry{}
+	r.previousLookups = make(map[string]index.FileLookup)
+
+	listed := missing
+	suffix := ""
+	if len(listed) > 3 {
+		listed = listed[:3]
+		suffix = "等"
+	}
+	r.warn("目标目录缺少 %d 个数据卷（%s%s），旧版本不可用，本次重新上传全部文件",
+		len(missing), strings.Join(listed, "、"), suffix)
+	return nil
+}
+
+// removeCreatedTarget 删除预检新建的空目标目录布局（dblock/、dindex/ 与
+// 目标目录本身）。目录非空或删除失败时静默忽略，绝不递归删除用户数据。
+func removeCreatedTarget(target string) {
+	for _, dir := range []string{volume.DirBlocks, volume.DirIndexes} {
+		_ = os.Remove(filepath.Join(target, dir))
+	}
+	_ = os.Remove(target)
+}
+
+// removeEmptyTmpDir 尝试删除空的 tmp 目录；目录不存在、非空或路径不是
+// 目录（例如被同名普通文件占用）时静默忽略。
 func (r *run) removeEmptyTmpDir() {
-	_ = os.Remove(filepath.Join(r.target, ".tmp"))
+	volume.RemoveEmptyTempDir(r.target)
 }

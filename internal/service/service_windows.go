@@ -138,6 +138,10 @@ func (h *handler) finish(err error) (bool, uint32) {
 
 // Install 创建自动启动的 Windows 服务。
 //
+// 说明：当前 cmd/autobackup 入口不调用 Install/Uninstall；实际发布使用
+// scripts/install-service.ps1（sc.exe）。这两个函数仅由测试覆盖，保留为
+// 后续 CLI/运维工具化入口，如无规划可整体删除。
+//
 // dataDir 非空时作为 --data-dir 参数写入服务命令行；为空则使用程序默认的
 // “可执行文件同级目录”。安装需要管理员权限，Run 不会提权。
 func Install(name, displayName, exePath, dataDir string) error {
@@ -201,6 +205,7 @@ func Install(name, displayName, exePath, dataDir string) error {
 
 // Uninstall 删除指定的 Windows 服务。服务不存在时返回包装 ErrNotExist 的错误。
 // 服务正在运行时 SCM 会将删除标记延迟到停止之后，调用方应先停止服务。
+// 当前 cmd 入口不调用该函数，实际卸载使用 scripts/uninstall-service.ps1。
 func Uninstall(name string) error {
 	if err := validateName(name); err != nil {
 		return err

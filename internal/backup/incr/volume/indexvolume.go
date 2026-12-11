@@ -124,8 +124,10 @@ func WriteIndexVolume(opts WriteIndexOptions) (*SealedVolume, error) {
 		return nil, err
 	}
 
-	blocks := make([]core.BlockRef, len(opts.Blocks))
-	copy(blocks, opts.Blocks)
+	blocks := opts.Blocks
+	if blocks == nil {
+		blocks = []core.BlockRef{}
+	}
 	indexVolume := IndexVolume{
 		Volume:     opts.BlockVolume.Name,
 		VolumeHash: opts.BlockVolume.Hash,

@@ -364,12 +364,12 @@ func TestApplyDeletesVersionsAndUnreferencedData(t *testing.T) {
 	if _, err := env.db.FindBlock(ctx, "old-block", 4); !errors.Is(err, index.ErrNotFound) {
 		t.Fatalf("旧块记录仍存在，err = %v", err)
 	}
-	deleted, err := env.db.ListDeletedBlocksByVolume(ctx, env.blockVol.ID)
+	deleted, err := env.db.DeleteDeletedBlocksByVolume(ctx, env.blockVol.ID)
 	if err != nil {
-		t.Fatalf("ListDeletedBlocksByVolume: %v", err)
+		t.Fatalf("DeleteDeletedBlocksByVolume: %v", err)
 	}
-	if len(deleted) != 2 || deleted[0].Hash != "old-block" || deleted[1].Hash != "old-list-block" {
-		t.Fatalf("deletedblock = %+v，期望 old-block 与 old-list-block", deleted)
+	if deleted != 2 {
+		t.Fatalf("deletedblock 行数 = %d，期望 2（old-block 与 old-list-block）", deleted)
 	}
 
 	if _, err := env.db.FindFileLookup(ctx, "shared.txt", "file", sharedBlockset.ID, "meta-shared"); err != nil {
@@ -626,12 +626,12 @@ func TestDeleteVersionKeepsOtherVersionsRestorable(t *testing.T) {
 	if _, err := env.db.FindBlock(ctx, oldBlock.Hash, oldBlock.Size); !errors.Is(err, index.ErrNotFound) {
 		t.Fatalf("被删除版本的块仍存在，err = %v", err)
 	}
-	deleted, err := env.db.ListDeletedBlocksByVolume(ctx, env.blockVol.ID)
+	deleted, err := env.db.DeleteDeletedBlocksByVolume(ctx, env.blockVol.ID)
 	if err != nil {
-		t.Fatalf("ListDeletedBlocksByVolume: %v", err)
+		t.Fatalf("DeleteDeletedBlocksByVolume: %v", err)
 	}
-	if len(deleted) != 1 || deleted[0].Hash != oldBlock.Hash {
-		t.Fatalf("deletedblock = %+v，期望只有 %s", deleted, oldBlock.Hash)
+	if deleted != 1 {
+		t.Fatalf("deletedblock 行数 = %d，期望 1（%s）", deleted, oldBlock.Hash)
 	}
 
 	// 保留版本必须仍可完整恢复（逐字节校验）。

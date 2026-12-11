@@ -33,16 +33,12 @@ type BlockReader struct {
 	vols   map[string]*blockVolume
 	order  []string // 打开顺序：最早打开的卷在前
 	closed bool
-
-	// openCount 记录实际打开卷的次数，仅测试用于确认同一卷只打开一次。
-	openCount int
 }
 
 // blockVolume 是一个已经打开并解析过中央目录的 dblock。
 type blockVolume struct {
 	path    string
 	file    *os.File
-	zr      *zip.Reader
 	entries map[string]*zip.File
 
 	refs    int  // 正在读取该卷的调用数
@@ -213,8 +209,7 @@ func (b *BlockReader) openLocked(name string) (*blockVolume, error) {
 			entries[entry.Name] = entry
 		}
 	}
-	b.openCount++
-	return &blockVolume{path: path, file: file, zr: zr, entries: entries}, nil
+	return &blockVolume{path: path, file: file, entries: entries}, nil
 }
 
 // evictOldestLocked 淘汰最早打开的卷；调用方必须持有 b.mu。

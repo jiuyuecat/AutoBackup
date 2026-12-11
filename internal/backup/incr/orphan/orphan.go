@@ -2,12 +2,16 @@
 //
 // 启动对账（reconcile）只对这类文件告警、不自动处理；本包提供可复用的
 // 分析与显式清理能力，供 Web API 与作业管理器调用。安全边界：
-//   - 只处理目标目录布局中的普通文件（根目录 dlist、dblock/ 下的 dblock、
-//     dindex/ 下的 dindex），且文件名必须严格匹配本任务的正式卷名
-//     （由 volume.MatchTaskName 统一校验，其他任务卷与松散相似名一律忽略）；
-//   - 未记录的 dlist 可能承载索引库之外的旧版本，默认拒绝清理：只要目录中
-//     存在未记录 dlist，Cleanup 直接返回 ErrProtected；调用方确认风险后可用
-//     CleanupOptions.AllowProtected 显式允许把 dlist 一并隔离/删除。
+//   - 只处理目标目录布局中的普通文件（根目录、dblock/、dindex/ 的直接子
+//     文件），不递归、不跟随符号链接；
+//   - 本任务的正式卷要求文件名严格匹配（volume.Classify + MatchTaskName）
+//     且位于正确子目录，未记录的进入 Report.Items；其他文件（其他任务卷、
+//     命名不合法、放错子目录、普通文件）进入 Report.Others，只有服务端本次
+//     分析列出的相对路径才会被清理；
+//   - 未记录的 dlist 可能承载索引库之外的旧版本，默认拒绝清理：本次会处理
+//     Items 且目录中存在未记录 dlist 时，Cleanup 直接返回 ErrProtected；调用
+//     方确认风险后可用 CleanupOptions.AllowProtected 显式允许把 dlist 一并
+//     隔离/删除。只处理 Others 时不受 dlist 保护约束。
 //
 // 本包不修改索引库，也不依赖 reconcile/repair，避免循环依赖。
 package orphan
@@ -28,18 +32,23 @@ import (
 	"autobackup/internal/logfile"
 )
 
-// Type 是卷类型，取值与 remotevolume.type 的语义对应。
+// Type 是卷类型，取值与 remotevolume.type 的语义对应；无法识别的普通文件
+// 归为 TypeOther。
 type Type string
 
 const (
 	TypeList  Type = "dlist"
 	TypeBlock Type = "dblock"
 	TypeIndex Type = "dindex"
+	TypeOther Type = "other"
 )
 
 const (
 	// quarantinePrefix 是目标目录下隔离目录的前缀。
 	quarantinePrefix = "orphan-"
+	// legacyCorruptMarker 是旧版 repair 原地隔离坏卷时追加到文件名中的标记。
+	// 这类文件是历史隔离产物，不属于“未记录卷”或“其他文件”。
+	legacyCorruptMarker = ".corrupt-"
 	// timeLayout 与全量任务命名一致：本地时间 YYYYMMDD_HHMMSS。
 	timeLayout = "20060102_150405"
 
@@ -53,20 +62,30 @@ var ErrProtected = errors.New("存在索引库未记录的版本清单，请先�
 // ErrNothingToClean 表示没有可清理的未记录卷。
 var ErrNothingToClean = errors.New("没有可清理的未记录卷")
 
-// Item 是一个索引库未记录的卷文件。
+// Item 是目标目录中的一个文件。
+//
+// Rel 始终是相对目标目录的路径（"/" 分隔）：根目录文件就是文件名，
+// dblock/dindex 形如 dblock/xxx.dblock.zip。清理接口按 Rel 精确匹配，
+// 不接受客户端拼出来的其他路径。
 type Item struct {
 	Name string `json:"name"`
+	Rel  string `json:"rel"`
 	Type Type   `json:"type"`
 	Size int64  `json:"size"`
 }
 
 // Report 是一次分析的汇总。
 type Report struct {
-	// Items 按 dlist、dblock、dindex 分组，同组内按文件名升序。
+	// Items 是按 dlist、dblock、dindex 分组的未记录本任务卷，同组内按文件名
+	// 升序。ByType/TotalSize/Recoverable/BlockedReason 只统计 Items。
 	Items []Item `json:"items"`
+	// Others 是属于目标目录布局、但不属于本任务正式卷的位置或命名的文件
+	// （其他任务卷、命名不合法、放错子目录、普通文件），按 Rel 升序。
+	Others []Item `json:"others"`
 	// ByType 始终包含 dlist/dblock/dindex 三个键。
 	ByType        map[string]int `json:"by_type"`
 	TotalSize     int64          `json:"total_size"`
+	OthersSize    int64          `json:"others_size"`
 	Recoverable   int            `json:"recoverable"`
 	BlockedReason string         `json:"blocked_reason"`
 }
@@ -96,8 +115,12 @@ type CleanupOptions struct {
 	// Names 为空表示全部未记录的卷；否则只处理列出的文件名。
 	// dlist 只有在 AllowProtected 为 true 时才会被处理。
 	Names []string
-	// AllowProtected 显式允许把未记录的 dlist 一并隔离/删除。默认 false 时
-	// 只要存在未记录 dlist 就返回 ErrProtected。
+	// Others 是 Report.Others 的相对路径，精确匹配。Names 与 Others 都为空时
+	// 处理全部 Items；Others 非空且 Names 为空时只处理 Others，绝不顺带处理
+	// Items；Names 非空时只处理点名的 Items，可同时带 Others。
+	Others []string
+	// AllowProtected 显式允许把未记录的 dlist 一并隔离/删除。默认 false 时，
+	// 只要本次会处理 Items 且存在未记录 dlist 就返回 ErrProtected。
 	AllowProtected bool
 	// Now 可注入时钟，nil 表示 time.Now。
 	Now func() time.Time
@@ -114,7 +137,8 @@ type Result struct {
 	Bytes         int64    `json:"bytes"`
 }
 
-// Analyze 扫描目标目录，返回索引库未记录的卷文件。
+// Analyze 扫描目标目录，返回索引库未记录的本任务卷（Items）以及目标目录中
+// 其他不属于本任务正式卷的文件（Others）。
 //
 // 目标路径为空或目录不存在时返回空 Report 且不报错；目标路径不是目录
 // 或任务 ID 为空时返回错误。目录中单个文件读取失败只告警并跳过。
@@ -146,13 +170,14 @@ func Analyze(ctx context.Context, opts Options) (Report, error) {
 		return emptyReport(), fmt.Errorf("[%s] 分析未记录卷失败：%w", opts.Task.ID, err)
 	}
 
-	items, err := scanItems(ctx, target, opts.Task.ID, recorded)
+	items, others, err := scanFiles(ctx, target, opts.Task.ID, recorded)
 	if err != nil {
 		return emptyReport(), fmt.Errorf("[%s] 分析未记录卷失败：%w", opts.Task.ID, err)
 	}
 
 	report := emptyReport()
 	report.Items = items
+	report.Others = others
 	for _, item := range items {
 		report.ByType[string(item.Type)]++
 		report.TotalSize += item.Size
@@ -160,17 +185,26 @@ func Analyze(ctx context.Context, opts Options) (Report, error) {
 			report.Recoverable++
 		}
 	}
+	for _, item := range others {
+		report.OthersSize += item.Size
+	}
 	if report.Recoverable > 0 {
 		report.BlockedReason = protectedReason
 	}
 	return report, nil
 }
 
-// Cleanup 重新分析目录并隔离或删除未记录的卷文件。
+// Cleanup 重新分析目录并隔离或删除未记录的卷文件与选定的其他文件。
 //
-// 目录中存在未记录 dlist 且未设置 AllowProtected 时直接返回 ErrProtected，
-// 绝不处理任何文件；AllowProtected 为 true 时 dlist 与 dblock/dindex 按同一
-// 模式处理。没有需要处理的文件（含目标目录缺失、Names 全部跳过）时返回
+// 选择语义：
+//   - Names 与 Others 都为空：处理全部 Items（dlist 受 AllowProtected 约束）；
+//   - Others 非空且 Names 为空：只处理 Others，绝不顺带处理 Items；
+//   - Names 非空：只处理点名的 Items，可同时带 Others。
+//
+// 本次会处理 Items 且目录中存在未记录 dlist、未设置 AllowProtected 时直接
+// 返回 ErrProtected，绝不处理任何文件；只处理 Others 时不受 dlist 保护约束。
+// AllowProtected 为 true 时 dlist 与 dblock/dindex 按同一模式处理。没有需要
+// 处理的文件（含目标目录缺失、Names/Others 全部跳过）时返回
 // ErrNothingToClean。ctx 在处理中途取消时返回已完成部分的 Result 与
 // ctx.Err()。
 func Cleanup(ctx context.Context, opts CleanupOptions) (Result, error) {
@@ -186,11 +220,18 @@ func Cleanup(ctx context.Context, opts CleanupOptions) (Result, error) {
 	if err != nil {
 		return result, err
 	}
-	if report.Recoverable > 0 && !opts.AllowProtected {
+
+	// 只有本次会处理 Items（点名 Items 或两者都为空）才受 dlist 保护约束。
+	processItems := len(opts.Names) > 0 || len(opts.Others) == 0
+	if processItems && report.Recoverable > 0 && !opts.AllowProtected {
 		return result, ErrProtected
 	}
 
-	targets := selectTargets(report.Items, opts.Names, opts.AllowProtected, &result)
+	targets := make([]cleanTarget, 0, len(opts.Names)+len(opts.Others))
+	if processItems {
+		targets = append(targets, selectTargets(report.Items, opts.Names, opts.AllowProtected, &result)...)
+	}
+	targets = append(targets, selectOthers(report.Others, opts.Others, &result)...)
 	if len(targets) == 0 {
 		return result, ErrNothingToClean
 	}
@@ -221,7 +262,8 @@ func Cleanup(ctx context.Context, opts CleanupOptions) (Result, error) {
 // emptyReport 返回带空切片与完整 ByType 键的 Report，保证 JSON 形状稳定。
 func emptyReport() Report {
 	return Report{
-		Items: make([]Item, 0),
+		Items:  make([]Item, 0),
+		Others: make([]Item, 0),
 		ByType: map[string]int{
 			string(TypeList):  0,
 			string(TypeBlock): 0,
@@ -246,29 +288,43 @@ func recordedNames(ctx context.Context, db *index.DB) (map[string]struct{}, erro
 	return names, nil
 }
 
-// scanItems 扫描目标目录布局（根 dlist、dblock/、dindex/），收集未记录的
-// 本任务卷文件。
+// scanFiles 扫描目标目录布局（根目录、dblock/、dindex/），把文件分为
+// “未记录的本任务正式卷”（items）与“其他文件”（others）。
 //
-// ScanLayout 只返回普通文件；文件名必须同时满足本任务前缀与三类卷后缀。
-func scanItems(ctx context.Context, target, taskID string, recorded map[string]struct{}) ([]Item, error) {
-	files, err := volume.ScanLayout(target)
+// 正式卷必须同时满足：文件名能被 volume.Classify 识别、匹配本任务前缀、
+// 且位于 volume.SubdirForVolume 给出的子目录。其他任务卷、命名不合法、
+// 放错子目录的卷与普通文件都进入 others；放错目录的已记录名字也属于
+// others（磁盘上的错位副本），不能因为名字已记录而忽略。
+func scanFiles(ctx context.Context, target, taskID string, recorded map[string]struct{}) ([]Item, []Item, error) {
+	files, err := volume.ScanFiles(target)
 	if err != nil {
-		return nil, fmt.Errorf("扫描目标目录布局 %s 失败: %w", target, err)
+		return nil, nil, fmt.Errorf("扫描目标目录布局 %s 失败: %w", target, err)
 	}
 
 	items := make([]Item, 0)
+	others := make([]Item, 0)
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		typ, ok := classifyVolume(file.Name, taskID)
-		if !ok {
+		if isLegacyCorrupt(file.Name) {
+			// 旧版 repair 把坏卷原地改名为 xxx.corrupt-时间戳；它们是用户
+			// 有意保留的历史产物，既不是未记录卷，也不应出现在“其他文件”。
 			continue
 		}
-		if _, ok := recorded[file.Name]; ok {
+		typ, classified := classifyVolume(file.Name)
+		if classified && volume.MatchTaskName(taskID, file.Name) &&
+			relDir(file.Rel) == volume.SubdirForVolume(file.Name) {
+			if _, ok := recorded[file.Name]; ok {
+				continue
+			}
+			items = append(items, Item{Name: file.Name, Rel: file.Rel, Type: typ, Size: file.Size})
 			continue
 		}
-		items = append(items, Item{Name: file.Name, Type: typ, Size: file.Size})
+		if !classified {
+			typ = TypeOther
+		}
+		others = append(others, Item{Name: file.Name, Rel: file.Rel, Type: typ, Size: file.Size})
 	}
 
 	sort.Slice(items, func(i, j int) bool {
@@ -277,15 +333,21 @@ func scanItems(ctx context.Context, target, taskID string, recorded map[string]s
 		}
 		return items[i].Name < items[j].Name
 	})
-	return items, nil
+	sort.Slice(others, func(i, j int) bool { return others[i].Rel < others[j].Rel })
+	return items, others, nil
 }
 
-// classifyVolume 按文件名判断本任务卷类型。严格使用 volume 包的统一
-// 校验：其他任务卷、大小写/位数不符的名字与松散相似名一律拒绝。
-func classifyVolume(name, taskID string) (Type, bool) {
+// isLegacyCorrupt 判断文件名是否为旧版 repair 的历史隔离产物。
+func isLegacyCorrupt(name string) bool {
+	return strings.Contains(name, legacyCorruptMarker)
+}
+
+// classifyVolume 按文件名判断卷类型，不校验任务前缀与所在目录。
+// 无法识别的名字返回 TypeOther。
+func classifyVolume(name string) (Type, bool) {
 	typ, ok := volume.Classify(name)
-	if !ok || !volume.MatchTaskName(taskID, name) {
-		return "", false
+	if !ok {
+		return TypeOther, false
 	}
 	switch typ {
 	case volume.TypeList:
@@ -295,8 +357,16 @@ func classifyVolume(name, taskID string) (Type, bool) {
 	case volume.TypeIndex:
 		return TypeIndex, true
 	default:
-		return "", false
+		return TypeOther, false
 	}
+}
+
+// relDir 返回 Rel 的父目录（"/" 分隔）；根目录文件返回空串。
+func relDir(rel string) string {
+	if i := strings.LastIndex(rel, "/"); i >= 0 {
+		return rel[:i]
+	}
+	return ""
 }
 
 // typeOrder 定义 Report.Items 的类型分组顺序：dlist、dblock、dindex。
@@ -313,17 +383,26 @@ func typeOrder(t Type) int {
 	}
 }
 
+// cleanTarget 是一个待隔离/删除的文件。rel 只来自服务端本次 Analyze 的结果，
+// 客户端无法注入任意路径；label 用于 Skipped 与错误信息（Items 用卷名，
+// Others 用相对路径）。
+type cleanTarget struct {
+	rel   string
+	size  int64
+	label string
+}
+
 // selectTargets 根据 Names 从分析结果中挑选待处理项，并把被排除的名字
 // 放入 Skipped。Names 为空时选择全部未记录卷；dlist 只有在 allowProtected
 // 为 true 时才会被选中。
-func selectTargets(items []Item, names []string, allowProtected bool, result *Result) []Item {
+func selectTargets(items []Item, names []string, allowProtected bool, result *Result) []cleanTarget {
 	if len(names) == 0 {
-		targets := make([]Item, 0, len(items))
+		targets := make([]cleanTarget, 0, len(items))
 		for _, item := range items {
 			if item.Type == TypeList && !allowProtected {
 				continue
 			}
-			targets = append(targets, item)
+			targets = append(targets, cleanTarget{rel: item.Rel, size: item.Size, label: item.Name})
 		}
 		return targets
 	}
@@ -332,7 +411,7 @@ func selectTargets(items []Item, names []string, allowProtected bool, result *Re
 	for _, item := range items {
 		byName[item.Name] = item
 	}
-	targets := make([]Item, 0, len(names))
+	targets := make([]cleanTarget, 0, len(names))
 	for _, name := range names {
 		item, ok := byName[name]
 		if !ok || (item.Type == TypeList && !allowProtected) {
@@ -340,7 +419,30 @@ func selectTargets(items []Item, names []string, allowProtected bool, result *Re
 			continue
 		}
 		delete(byName, name)
-		targets = append(targets, item)
+		targets = append(targets, cleanTarget{rel: item.Rel, size: item.Size, label: item.Name})
+	}
+	return targets
+}
+
+// selectOthers 按相对路径从分析结果中挑选待处理的 Others；未知路径直接
+// 跳过，绝不拼接客户端提供的路径。
+func selectOthers(others []Item, rels []string, result *Result) []cleanTarget {
+	if len(rels) == 0 {
+		return nil
+	}
+	byRel := make(map[string]Item, len(others))
+	for _, item := range others {
+		byRel[item.Rel] = item
+	}
+	targets := make([]cleanTarget, 0, len(rels))
+	for _, rel := range rels {
+		item, ok := byRel[rel]
+		if !ok {
+			result.Skipped = append(result.Skipped, rel)
+			continue
+		}
+		delete(byRel, rel)
+		targets = append(targets, cleanTarget{rel: item.Rel, size: item.Size, label: item.Rel})
 	}
 	return targets
 }
@@ -354,40 +456,61 @@ type cleaner struct {
 }
 
 // run 逐个处理目标文件，遇到第一个无法处理的文件即返回错误。
-func (c *cleaner) run(ctx context.Context, targets []Item) error {
-	for _, item := range targets {
+//
+// 隔离时保留相对目录结构（orphan-时间戳/dblock/xxx），需要时创建父目录；
+// 删除时删除 Rel 指向的实际文件。
+func (c *cleaner) run(ctx context.Context, targets []cleanTarget) error {
+	for _, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		src := volume.Path(c.target, item.Name)
+		src, ok := c.sourcePath(target.rel)
+		if !ok {
+			c.result.Skipped = append(c.result.Skipped, target.label)
+			continue
+		}
 		switch c.mode {
 		case ModeQuarantine:
-			dst, err := c.ensureQuarantineDir()
+			dir, err := c.ensureQuarantineDir()
 			if err != nil {
 				return err
 			}
-			if err := os.Rename(src, filepath.Join(dst, item.Name)); err != nil {
+			dst := filepath.Join(dir, filepath.FromSlash(target.rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return fmt.Errorf("创建隔离子目录失败 %s: %w", filepath.Dir(dst), err)
+			}
+			if err := os.Rename(src, dst); err != nil {
 				if os.IsNotExist(err) {
-					c.result.Skipped = append(c.result.Skipped, item.Name)
+					c.result.Skipped = append(c.result.Skipped, target.label)
 					continue
 				}
-				return fmt.Errorf("隔离未记录卷 %s 失败: %w", src, err)
+				return fmt.Errorf("隔离未记录文件 %s 失败: %w", src, err)
 			}
 			c.result.Quarantined++
-			c.result.Bytes += item.Size
+			c.result.Bytes += target.size
 		case ModeDelete:
 			if err := os.Remove(src); err != nil {
 				if os.IsNotExist(err) {
-					c.result.Skipped = append(c.result.Skipped, item.Name)
+					c.result.Skipped = append(c.result.Skipped, target.label)
 					continue
 				}
-				return fmt.Errorf("删除未记录卷 %s 失败: %w", src, err)
+				return fmt.Errorf("删除未记录文件 %s 失败: %w", src, err)
 			}
 			c.result.Deleted++
-			c.result.Bytes += item.Size
+			c.result.Bytes += target.size
 		}
 	}
 	return nil
+}
+
+// sourcePath 把相对路径解析为目标目录下的实际路径。rel 必须是本地相对路径，
+// 任何绝对路径、.. 或空值都视为非法并跳过。
+func (c *cleaner) sourcePath(rel string) (string, bool) {
+	local := filepath.FromSlash(rel)
+	if local == "" || !filepath.IsLocal(local) {
+		return "", false
+	}
+	return filepath.Join(c.target, local), true
 }
 
 // ensureQuarantineDir 惰性创建隔离目录；同一秒内已存在时追加 _2、_3…

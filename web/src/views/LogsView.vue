@@ -6,7 +6,7 @@ import LogPanel from '../components/LogPanel.vue'
 import { fetchLogs } from '../api/client'
 import type { LogEntry } from '../api/types'
 import { normalizeLogLevel } from '../utils/format'
-import { useAppStore } from '../stores/app'
+import { messageOf, useAppStore } from '../stores/app'
 
 const PAGE_SIZE = 500
 /** 历史日志的 DOM 上限；超过后丢弃最旧记录，避免无限增长。 */
@@ -27,6 +27,7 @@ const hasMore = ref(false)
 const historyLimited = ref(false)
 const loadingHistory = ref(false)
 const loadingMore = ref(false)
+const historyError = ref('')
 const panelRef = ref<InstanceType<typeof LogPanel> | null>(null)
 
 // 每次筛选变化递增；异步请求返回时据此丢弃过期结果。
@@ -98,6 +99,7 @@ const mergedEntries = computed(() => [...filteredHistory.value, ...liveVisible.v
 
 const emptyText = computed(() => {
   if (loadingHistory.value) return '正在加载历史日志…'
+  if (historyError.value !== '') return '历史日志加载失败，请重试'
   if (taskFilter.value !== '' || levelFilter.value !== '') return '当前筛选条件下没有日志'
   return '暂无日志'
 })
@@ -117,6 +119,7 @@ async function reloadHistory(): Promise<void> {
   history.value = []
   hasMore.value = false
   historyLimited.value = false
+  historyError.value = ''
   loadingHistory.value = true
   try {
     const page = await fetchLogs(queryFor(0))
@@ -132,8 +135,8 @@ async function reloadHistory(): Promise<void> {
     } else {
       panelRef.value?.scrollToBottom()
     }
-  } catch {
-    // 顶部连接状态已提示断线，页面不再重复展示错误条。
+  } catch (err) {
+    if (current === generation) historyError.value = messageOf(err)
   } finally {
     if (current === generation) loadingHistory.value = false
   }
@@ -168,8 +171,8 @@ async function loadMore(): Promise<void> {
     }
     await nextTick()
     panelRef.value?.restoreScroll(anchor)
-  } catch {
-    // 顶部连接状态已提示断线，页面不再重复展示错误条。
+  } catch (err) {
+    if (current === generation) historyError.value = messageOf(err)
   } finally {
     loadingMore.value = false
   }
@@ -200,10 +203,20 @@ onBeforeUnmount(() => {
 <template>
   <div class="logs-page">
     <section class="card logs-card" aria-label="日志">
+      <div v-if="historyError" class="inline-banner" role="alert">
+        历史日志加载失败：{{ historyError }}
+        <button
+          type="button"
+          class="link-btn"
+          :disabled="loadingHistory"
+          @click="reloadHistory"
+        >
+          {{ loadingHistory ? '重试中…' : '重试' }}
+        </button>
+      </div>
       <LogPanel
         ref="panelRef"
         :entries="mergedEntries"
-        :limit="0"
         fill
         :empty-text="emptyText"
       >

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Meta 是平台无关的文件元数据快照，用于写入清单与索引库。
@@ -74,8 +75,17 @@ func Stat(path string) (Meta, error) {
 // ApplyMeta 尽力恢复元数据，返回告警列表而不中断调用方。
 //
 // 文件不存在或权限不足时返回告警；符号链接只按 LinkTarget 重建，权限/属主/
-// 时间属于链接目标，不在本函数处理。
+// 时间属于链接目标，不在本函数处理。调用方不知道备份来源系统时（例如全量
+// zip 恢复）使用本函数，uid/gid 为 0/0 仍按“未提供”处理。
 func ApplyMeta(path string, meta Meta) []error {
+	return ApplyMetaWithSource(path, meta, "")
+}
+
+// ApplyMetaWithSource 与 ApplyMeta 相同，但传入备份的来源系统。
+//
+// Linux 目标上，来源为 linux 时 uid/gid=0/0 表示源文件本来就是 root:root，
+// 非 root 恢复必须报告“属主未恢复”；来源为 windows 或未知时维持原有行为。
+func ApplyMetaWithSource(path string, meta Meta, sourceOS string) []error {
 	fi, err := os.Lstat(path)
 	if err != nil {
 		return []error{fmt.Errorf("恢复元数据失败 %s: %w", path, err)}
@@ -83,17 +93,36 @@ func ApplyMeta(path string, meta Meta) []error {
 	if fi.Mode()&os.ModeSymlink != 0 {
 		return nil
 	}
-	return applyMeta(path, meta)
+	return applyMeta(path, meta, sourceOS)
 }
+
+// caseSensitivityCache 按“卷/设备 + 目录”缓存探测结果，避免对同一目录反复
+// 写探针，同时不会把逐目录的大小写敏感特性误合并。
+var caseSensitivityCache sync.Map // map[string]bool
 
 // CaseInsensitiveFS 用临时探测文件判断 dir 所在文件系统是否区分大小写。
 //
 // 探测失败或目录不可写时按区分大小写处理（保守策略，不会误合并路径）。
-// Windows 通常返回 true；Linux ext4/xfs 等通常返回 false。
+// 成功探测的结果按卷/设备 + 目录缓存；探测失败不缓存，避免权限/只读状态
+// 变化后长期误判。Windows 通常返回 true；Linux ext4/xfs 等通常返回 false。
 func CaseInsensitiveFS(dir string) bool {
+	key, cacheable := caseSensitivityKey(dir)
+	if cacheable {
+		if value, ok := caseSensitivityCache.Load(key); ok {
+			return value.(bool)
+		}
+	}
+	value, probed := probeCaseInsensitiveFS(dir)
+	if cacheable && probed {
+		caseSensitivityCache.Store(key, value)
+	}
+	return value
+}
+
+func probeCaseInsensitiveFS(dir string) (bool, bool) {
 	file, err := os.CreateTemp(dir, ".autobackup-case-AbCd-*")
 	if err != nil {
-		return false
+		return false, false
 	}
 	path := file.Name()
 	_ = file.Close()
@@ -102,10 +131,10 @@ func CaseInsensitiveFS(dir string) bool {
 	base := filepath.Base(path)
 	lower := strings.ToLower(base)
 	if lower == base {
-		return false
+		return false, true
 	}
 	_, err = os.Lstat(filepath.Join(dir, lower))
-	return err == nil
+	return err == nil, true
 }
 
 // openLockFile 创建锁文件及其父目录（Unix 权限 0700/0600），不自动加锁。

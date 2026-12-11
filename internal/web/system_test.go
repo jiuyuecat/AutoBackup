@@ -19,8 +19,8 @@ func TestSystemStatus(t *testing.T) {
 		{ID: "beta", Name: "Beta", Type: "incremental"},
 		{ID: "gamma", Name: "Gamma", Type: "full"},
 	})
-	bus.SetActive([]state.Active{{TaskID: "alpha", Phase: "processing"}})
-	bus.SetCounts(0, 2) // errors=0, warnings=2
+	bus.UpdateActive(state.Active{TaskID: "alpha", Phase: "processing"})
+	bus.PublishResult("", []string{"警告一", "警告二"}, 0)
 
 	startedAt := time.Now().Add(-90 * time.Second)
 	s := New(Options{

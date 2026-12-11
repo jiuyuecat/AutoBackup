@@ -7,13 +7,11 @@ import (
 )
 
 // PreviousEntry 是上一版本（fileset）中的一个条目，由索引库读出。
-// FileID 是 filelookup 主键，未变化条目可复用该 id；Compare 不修改它。
 type PreviousEntry struct {
 	Path     string
 	Type     string // file | dir | symlink
 	Size     int64
 	MetaHash string
-	FileID   int64
 }
 
 // Changes 是前后两个版本的差异，三个切片均按 Path 升序排列。

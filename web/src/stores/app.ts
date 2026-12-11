@@ -22,7 +22,7 @@ interface AppState {
   banner: Banner | null
 }
 
-export function emptySnapshot(): StateSnapshot {
+function emptySnapshot(): StateSnapshot {
   return {
     tasks: [],
     active: [],
@@ -49,8 +49,13 @@ let source: EventSource | null = null
 let pollTimer: number | undefined
 let refreshTimer: number | undefined
 let bannerTimer: number | undefined
+let refreshDebounce: number | undefined
 let lastTasksAttempt = 0
 let visibilityHandler: (() => void) | null = null
+/** 状态请求序列号：只允许最后一次发起的请求写回，避免慢响应覆盖新快照。 */
+let stateRequestSeq = 0
+/** SSE 是否已经送来过至少一帧；有 SSE 数据时轮询结果不再回写。 */
+let hasSSEData = false
 
 export function useAppStore(): AppState {
   return state
@@ -117,8 +122,11 @@ function scheduleTaskRefresh(snapshot: StateSnapshot): void {
 }
 
 function applySnapshot(snapshot: StateSnapshot, via: 'sse' | 'poll'): void {
+  // SSE 已经在推送时，轮询响应通常更旧，直接丢弃避免进度/日志回退。
+  if (via === 'poll' && state.connection === 'sse' && hasSSEData) return
   state.snapshot = snapshot
   if (via === 'sse') {
+    hasSSEData = true
     state.connection = 'sse'
   } else if (state.connection !== 'sse') {
     state.connection = 'poll'
@@ -127,9 +135,13 @@ function applySnapshot(snapshot: StateSnapshot, via: 'sse' | 'poll'): void {
 }
 
 export async function refreshState(): Promise<void> {
+  const seq = ++stateRequestSeq
   try {
-    applySnapshot(await fetchState(), 'poll')
+    const snapshot = await fetchState()
+    if (seq !== stateRequestSeq) return
+    applySnapshot(snapshot, 'poll')
   } catch {
+    if (seq !== stateRequestSeq) return
     if (state.connection !== 'sse') state.connection = 'offline'
   }
 }
@@ -142,10 +154,14 @@ function stopPolling(): void {
 }
 
 async function pollOnce(): Promise<void> {
+  const seq = ++stateRequestSeq
   try {
-    applySnapshot(await fetchState(), 'poll')
+    const snapshot = await fetchState()
+    if (seq !== stateRequestSeq) return
+    applySnapshot(snapshot, 'poll')
   } catch {
-    state.connection = 'offline'
+    if (seq !== stateRequestSeq) return
+    if (state.connection !== 'sse') state.connection = 'offline'
   }
 }
 
@@ -160,6 +176,7 @@ function startPolling(): void {
 export function startLiveUpdates(): void {
   if (started) return
   started = true
+  hasSSEData = false
   state.connection = 'connecting'
 
   void refreshTasks()
@@ -167,8 +184,13 @@ export function startLiveUpdates(): void {
 
   visibilityHandler = () => {
     if (document.visibilityState !== 'visible') return
-    void refreshState()
-    void refreshTasks()
+    if (refreshDebounce !== undefined) window.clearTimeout(refreshDebounce)
+    // focus 与 visibilitychange 往往同时触发，去抖成一次刷新。
+    refreshDebounce = window.setTimeout(() => {
+      refreshDebounce = undefined
+      void refreshState()
+      void refreshTasks()
+    }, 150)
   }
   window.addEventListener('focus', visibilityHandler)
   document.addEventListener('visibilitychange', visibilityHandler)
@@ -201,6 +223,8 @@ export function startLiveUpdates(): void {
     stopPolling()
   }
   source.onerror = () => {
+    // SSE 已经不可用，恢复轮询写回，避免 hasSSEData 永久屏蔽 poll。
+    hasSSEData = false
     if (state.connection === 'sse' || state.connection === 'connecting') {
       state.connection = 'offline'
     }
@@ -220,6 +244,11 @@ export function stopLiveUpdates(): void {
     window.clearTimeout(refreshTimer)
     refreshTimer = undefined
   }
+  if (refreshDebounce !== undefined) {
+    window.clearTimeout(refreshDebounce)
+    refreshDebounce = undefined
+  }
+  hasSSEData = false
   if (visibilityHandler !== null) {
     window.removeEventListener('focus', visibilityHandler)
     document.removeEventListener('visibilitychange', visibilityHandler)

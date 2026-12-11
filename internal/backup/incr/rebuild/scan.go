@@ -112,13 +112,14 @@ func (s *scanner) scan() (*scanResult, error) {
 		return nil, err
 	}
 
-	// 第一遍：计算全部正式卷的实际大小与整体 SHA256，重建 remotevolume 时
-	// 使用实际值（verify 会按磁盘内容核对）。
+	// dlist/dindex 体积小且必须登记真实哈希，第一遍完整计算。dblock 的
+	// 整体哈希优先复用可读 dindex 的 VolumeHash（见 dblockDigest），避免
+	// 为了填 remotevolume.hash 再整读一遍所有数据卷。
 	fileInfo := make(map[string]struct {
 		size   int64
 		digest string
-	}, len(names.dblocks)+len(names.indexes)+len(names.dlists))
-	for _, group := range [][]string{names.dblocks, names.indexes, names.dlists} {
+	}, len(names.indexes)+len(names.dlists))
+	for _, group := range [][]string{names.indexes, names.dlists} {
 		for _, name := range group {
 			if err := s.ctx.Err(); err != nil {
 				return nil, cancelError(err)
@@ -149,14 +150,34 @@ func (s *scanner) scan() (*scanResult, error) {
 		return nil, err
 	}
 
-	// dblock 记录：名称排序保证卷 ID 稳定。
+	// dblock 记录：名称排序保证卷 ID 稳定。可读 dindex 且大小/哈希一致时
+	// 直接复用其记录，否则回退到完整读取。
+	claims := dblockHashClaims(result.indexes)
 	sort.Strings(names.dblocks)
 	for _, name := range names.dblocks {
-		info := fileInfo[name]
+		if err := s.ctx.Err(); err != nil {
+			return nil, cancelError(err)
+		}
+		path := volume.Path(s.targetDir, name)
+		info, err := os.Stat(path)
+		if err != nil {
+			if ctxErr := s.ctx.Err(); ctxErr != nil {
+				return nil, cancelError(ctxErr)
+			}
+			return nil, fmt.Errorf("读取数据卷 %s 的大小失败: %w", name, err)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("数据卷 %s 不是普通文件", name)
+		}
+		size := info.Size()
+		digest, err := s.dblockDigest(name, path, size, claims)
+		if err != nil {
+			return nil, err
+		}
 		result.dblocks = append(result.dblocks, &blockVolume{
 			name:   name,
-			size:   info.size,
-			digest: info.digest,
+			size:   size,
+			digest: digest,
 		})
 	}
 	sort.Slice(result.indexes, func(i, j int) bool { return result.indexes[i].name < result.indexes[j].name })
@@ -600,6 +621,70 @@ func hashFileContext(ctx context.Context, path string) (int64, string, error) {
 func validBlockHash(hash string) bool {
 	raw, err := base64.RawURLEncoding.DecodeString(hash)
 	return err == nil && len(raw) == sha256.Size
+}
+
+// dblockHashClaim 是 dindex 对一个 dblock 的整体哈希/大小声明。
+type dblockHashClaim struct {
+	digest string
+	size   int64
+}
+
+// dblockHashClaims 收集可读 dindex 对 dblock 的声明；不可读或 task_id
+// 不匹配的索引卷（data=nil）不参与。
+func dblockHashClaims(indexes []*indexVolume) map[string][]dblockHashClaim {
+	claims := make(map[string][]dblockHashClaim)
+	for _, idx := range indexes {
+		if idx.data == nil {
+			continue
+		}
+		name := idx.data.Volume.Volume
+		if name == "" {
+			continue
+		}
+		claims[name] = append(claims[name], dblockHashClaim{
+			digest: idx.data.Volume.VolumeHash,
+			size:   idx.data.Volume.VolumeSize,
+		})
+	}
+	return claims
+}
+
+// trustedDBlockHash 在所有声明都可信（哈希非空且格式合法、大小与磁盘一致、
+// 多个声明不冲突）时返回该哈希；否则要求调用方回退到完整读取。
+func trustedDBlockHash(claims []dblockHashClaim, actualSize int64) (string, bool) {
+	if len(claims) == 0 {
+		return "", false
+	}
+	digest := ""
+	for _, claim := range claims {
+		if claim.digest == "" || !validBlockHash(claim.digest) || claim.size != actualSize {
+			return "", false
+		}
+		if digest == "" {
+			digest = claim.digest
+			continue
+		}
+		if digest != claim.digest {
+			return "", false
+		}
+	}
+	return digest, true
+}
+
+// dblockDigest 返回 dblock 的整体 SHA256：优先复用可信 dindex 声明，
+// 否则完整读取文件。
+func (s *scanner) dblockDigest(name, path string, size int64, claims map[string][]dblockHashClaim) (string, error) {
+	if digest, ok := trustedDBlockHash(claims[name], size); ok {
+		return digest, nil
+	}
+	_, digest, err := hashFileContext(s.ctx, path)
+	if err != nil {
+		if ctxErr := s.ctx.Err(); ctxErr != nil {
+			return "", cancelError(ctxErr)
+		}
+		return "", fmt.Errorf("计算卷文件 %s 的 SHA256 失败: %w", name, err)
+	}
+	return digest, nil
 }
 
 // knownBlockSizes 建立 hash -> 已知大小列表，用于错误信息。

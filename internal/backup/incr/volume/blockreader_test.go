@@ -88,8 +88,9 @@ func TestBlockReaderReadsAndCachesVolumes(t *testing.T) {
 		}
 	}
 
-	if reader.openCount != 2 {
-		t.Fatalf("openCount = %d，期望 2（每个卷只打开一次）", reader.openCount)
+	// 两个卷都应留在缓存中；重复读取命中缓存而非重新打开 zip。
+	if len(reader.vols) != 2 {
+		t.Fatalf("缓存卷数 = %d，期望 2", len(reader.vols))
 	}
 }
 
@@ -202,9 +203,11 @@ func TestBlockReaderEvictsOldestVolume(t *testing.T) {
 	if len(reader.vols) > 1 {
 		t.Fatalf("缓存卷数 = %d，超过上限 1", len(reader.vols))
 	}
-	// 卷 1 被淘汰后重新读取，因此共打开 3 次。
-	if reader.openCount != 3 {
-		t.Fatalf("openCount = %d，期望 3（卷 1 打开两次）", reader.openCount)
+	if _, ok := reader.vols[vol1]; !ok {
+		t.Fatal("最后一次访问的卷应在缓存中")
+	}
+	if _, ok := reader.vols[vol2]; ok {
+		t.Fatal("被淘汰的卷不应仍在缓存中")
 	}
 }
 

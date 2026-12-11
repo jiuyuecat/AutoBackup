@@ -114,7 +114,7 @@ func sampleTask(id, source, target string) taskDTO {
 		ID:               id,
 		Name:             "任务 " + id,
 		Type:             config.TaskTypeFull,
-		Enabled:          true,
+		Enabled:          boolPtr(true),
 		SourcePath:       source,
 		TargetPath:       target,
 		Depth:            1,
@@ -240,7 +240,7 @@ func TestTaskCRUDRoundTrip(t *testing.T) {
 	if created.ID != "alpha" || created.Name != "任务 alpha" || created.Type != config.TaskTypeFull {
 		t.Errorf("新建任务字段不正确: %+v", created)
 	}
-	if !created.Enabled || !created.AutoDelete || created.KeepCount != 3 {
+	if created.Enabled == nil || !*created.Enabled || !created.AutoDelete || created.KeepCount != 3 {
 		t.Errorf("新建任务布尔/数值字段不正确: %+v", created)
 	}
 	if created.SourcePath != source || created.TargetPath != target {
@@ -435,10 +435,10 @@ func TestTaskCreateValidation(t *testing.T) {
 			step:   3,
 		},
 		{
-			name: "增量块大小为 0",
+			name: "增量块大小为负数",
 			mutate: func(_ *testing.T, dto *taskDTO) {
 				dto.Type = config.TaskTypeIncremental
-				dto.Blocksize = 0
+				dto.Blocksize = -1
 			},
 			field: "blocksize",
 			step:  3,
@@ -518,7 +518,54 @@ func TestTaskCreateValidation(t *testing.T) {
 	}
 }
 
-func TestTaskFullIgnoresIncrementalFields(t *testing.T) {
+func TestTaskValidationFieldMessages(t *testing.T) {
+	env := newTaskEnv(t)
+	cases := []struct {
+		name      string
+		mutate    func(*taskDTO)
+		wantField string
+		wantStep  int
+		wantMsg   string
+	}{
+		{
+			name:      "空源目录",
+			mutate:    func(dto *taskDTO) { dto.SourcePath = "" },
+			wantField: "source_path",
+			wantStep:  2,
+			wantMsg:   "源目录不能为空",
+		},
+		{
+			name:      "空目标目录",
+			mutate:    func(dto *taskDTO) { dto.TargetPath = "" },
+			wantField: "target_path",
+			wantStep:  3,
+			wantMsg:   "目标目录不能为空",
+		},
+		{
+			name:      "空调度计划",
+			mutate:    func(dto *taskDTO) { dto.Schedule = "" },
+			wantField: "schedule",
+			wantStep:  4,
+			wantMsg:   "调度计划不能为空",
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dto := sampleTask(fmt.Sprintf("msg-%d", i), t.TempDir(), t.TempDir())
+			tc.mutate(&dto)
+			rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks", dto)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("状态码 = %d，期望 400，响应 %s", rec.Code, rec.Body.String())
+			}
+			body := decodeValidationError(t, rec)
+			if body.Field != tc.wantField || body.Step != tc.wantStep || body.Error != tc.wantMsg {
+				t.Fatalf("校验错误 = %+v，期望 %s/%d %q", body, tc.wantField, tc.wantStep, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestTaskFullNormalizesIncrementalFields(t *testing.T) {
 	env := newTaskEnv(t)
 	input := sampleTask("full-ignore", t.TempDir(), t.TempDir())
 	input.Type = config.TaskTypeFull
@@ -532,8 +579,36 @@ func TestTaskFullIgnoresIncrementalFields(t *testing.T) {
 		t.Fatalf("full 任务状态码 = %d，期望 201，响应 %s", rec.Code, rec.Body.String())
 	}
 	got := decodeTaskBody(t, rec)
-	if got.Blocksize != 0 || got.DblockSize != 0 || got.KeepVersions != -1 || got.KeepTime != "bogus" {
-		t.Errorf("full 任务应保留增量字段原值: %+v", got)
+	if got.Blocksize != defaultTaskBlocksize || got.DblockSize != defaultTaskDblockSize ||
+		got.KeepVersions != 0 || got.KeepTime != "" {
+		t.Errorf("full 任务的增量字段应归一为默认值: %+v", got)
+	}
+}
+
+func TestTaskCreateAppliesDefaults(t *testing.T) {
+	env := newTaskEnv(t)
+	source := t.TempDir()
+	target := t.TempDir()
+	body := map[string]any{
+		"id":                "defaults",
+		"name":              "默认值",
+		"type":              config.TaskTypeIncremental,
+		"source_path":       source,
+		"target_path":       target,
+		"schedule":          "02:00",
+		"compression_level": 0,
+	}
+	rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks", body)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("状态码 = %d，期望 201，响应 %s", rec.Code, rec.Body.String())
+	}
+	got := decodeTaskBody(t, rec)
+	if got.Enabled == nil || !*got.Enabled {
+		t.Errorf("enabled 默认值应为 true: %+v", got.Enabled)
+	}
+	if got.CompressionLevel != defaultTaskCompressionLevel || got.Blocksize != defaultTaskBlocksize ||
+		got.DblockSize != defaultTaskDblockSize || got.ScheduleDays != defaultTaskScheduleDays {
+		t.Errorf("任务默认值未生效: %+v", got)
 	}
 }
 
@@ -570,7 +645,6 @@ func TestTaskRoutesMethodsAndErrors(t *testing.T) {
 		{"PUT 集合", http.MethodPut, "/api/tasks", http.StatusMethodNotAllowed},
 		{"POST 详情", http.MethodPost, "/api/tasks/alpha", http.StatusMethodNotAllowed},
 		{"GET run 动作", http.MethodGet, "/api/tasks/alpha/run", http.StatusMethodNotAllowed},
-		{"DELETE runs 动作", http.MethodDelete, "/api/tasks/alpha/runs", http.StatusMethodNotAllowed},
 		{"未知动作", http.MethodGet, "/api/tasks/alpha/nope", http.StatusNotFound},
 		{"空 ID", http.MethodGet, "/api/tasks/", http.StatusNotFound},
 	}
@@ -691,6 +765,22 @@ func TestTaskBatchOperations(t *testing.T) {
 	if rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks/run", batchRequest{IDs: []string{}}); rec.Code != http.StatusBadRequest {
 		t.Errorf("空 ids 状态码 = %d，期望 400", rec.Code)
 	}
+	if rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks/run",
+		batchRequest{IDs: make([]string, maxBatchIDs+1)}); rec.Code != http.StatusBadRequest {
+		t.Errorf("超量 ids 状态码 = %d，期望 400", rec.Code)
+	}
+
+	rec = doJSONRequest(t, env.server, http.MethodPost, "/api/tasks/cancel", batchRequest{IDs: []string{"missing", "missing"}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("重复 ids 状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	var dedupBody batchBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &dedupBody); err != nil {
+		t.Fatalf("解析去重响应失败: %v", err)
+	}
+	if len(dedupBody.Results) != 1 {
+		t.Errorf("重复 ids 应去重为 1 项，实际 %d", len(dedupBody.Results))
+	}
 
 	rec = doJSONRequest(t, env.server, http.MethodPost, "/api/tasks/cancel", batchRequest{IDs: []string{"a", "b", "missing"}})
 	if rec.Code != http.StatusOK {
@@ -774,7 +864,6 @@ func TestTaskAPIsWithoutDependencies(t *testing.T) {
 		{http.MethodPost, "/api/tasks/alpha/cancel"},
 		{http.MethodPost, "/api/tasks/run"},
 		{http.MethodPost, "/api/tasks/cancel"},
-		{http.MethodGet, "/api/tasks/alpha/runs"},
 	}
 	for _, tc := range cases {
 		rec := doJSONRequest(t, s, tc.method, tc.target, nil)

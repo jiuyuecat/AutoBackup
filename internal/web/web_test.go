@@ -85,7 +85,7 @@ func TestStateReflectsBusUpdates(t *testing.T) {
 		LastRun:     "2026.12.8 2:00",
 		LastElapsed: "1.2m",
 	}})
-	bus.SetActive([]state.Active{{
+	bus.UpdateActive(state.Active{
 		TaskID:      "alpha",
 		Phase:       "processing",
 		FilesTotal:  10,
@@ -93,14 +93,10 @@ func TestStateReflectsBusUpdates(t *testing.T) {
 		BytesTotal:  1000,
 		BytesDone:   250,
 		CurrentFile: "world/level.dat",
-		ReadSpeed:   1.5,
-		WriteSpeed:  2.5,
 		OutputPath:  `D:\backup`,
-	}})
+	})
 	bus.AddLog("12:00:00", "info", "开始")
-	bus.AddWarning("源目录不可读")
-	bus.SetCounts(1, 2)
-	bus.SetMessage("任务结束")
+	bus.PublishResult("任务结束", []string{"源目录不可读"}, 1)
 
 	rec := doRequest(s, http.MethodGet, "/api/state")
 	if rec.Code != http.StatusOK {
@@ -123,7 +119,7 @@ func TestStateReflectsBusUpdates(t *testing.T) {
 	if len(snap.Warnings) != 1 || snap.Warnings[0] != "源目录不可读" {
 		t.Errorf("警告未反映: %+v", snap.Warnings)
 	}
-	if snap.ErrorCount != 1 || snap.WarningCount != 2 || snap.Message != "任务结束" {
+	if snap.ErrorCount != 1 || snap.WarningCount != 1 || snap.Message != "任务结束" {
 		t.Errorf("计数/消息未反映: errors=%d warnings=%d message=%q", snap.ErrorCount, snap.WarningCount, snap.Message)
 	}
 }
@@ -143,6 +139,49 @@ func TestStateMethodNotAllowed(t *testing.T) {
 	}
 	if got, want := rec.Body.String(), `{"ok":false,"error":"method not allowed"}`; got != want {
 		t.Errorf("响应体 = %q，期望 %q", got, want)
+	}
+}
+
+func TestMutatingAPIRejectsCrossSiteRequests(t *testing.T) {
+	s := newTestServer(t, nil)
+
+	do := func(method, target string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, target, nil)
+		req.Host = "example.com"
+		for key, value := range headers {
+			req.Header.Set(key, value)
+		}
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	cases := []struct {
+		name       string
+		method     string
+		target     string
+		headers    map[string]string
+		wantStatus int
+	}{
+		{name: "无 Origin 的脚本", method: http.MethodPost, target: "/api/tasks/run", wantStatus: http.StatusServiceUnavailable},
+		{name: "同源 Origin", method: http.MethodPost, target: "/api/tasks/run", headers: map[string]string{"Origin": "http://example.com"}, wantStatus: http.StatusServiceUnavailable},
+		{name: "跨源 Origin", method: http.MethodPost, target: "/api/tasks/run", headers: map[string]string{"Origin": "http://evil.example"}, wantStatus: http.StatusForbidden},
+		{name: "跨源 Referer", method: http.MethodPost, target: "/api/tasks/run", headers: map[string]string{"Referer": "http://evil.example/page"}, wantStatus: http.StatusForbidden},
+		{name: "Sec-Fetch-Site 跨站", method: http.MethodPost, target: "/api/tasks/run", headers: map[string]string{"Sec-Fetch-Site": "cross-site"}, wantStatus: http.StatusForbidden},
+		{name: "Origin null", method: http.MethodPost, target: "/api/tasks/run", headers: map[string]string{"Origin": "null"}, wantStatus: http.StatusForbidden},
+		{name: "GET 不受影响", method: http.MethodGet, target: "/api/state", headers: map[string]string{"Origin": "http://evil.example"}, wantStatus: http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := do(tc.method, tc.target, tc.headers)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("状态码 = %d，期望 %d，响应 %s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if rec.Code == http.StatusForbidden && !strings.Contains(rec.Body.String(), "跨站") {
+				t.Errorf("403 响应缺少跨站提示: %s", rec.Body.String())
+			}
+		})
 	}
 }
 

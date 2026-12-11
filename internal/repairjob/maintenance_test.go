@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +67,17 @@ func mustNotExist(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("路径 %s 应不存在，实际 err = %v", path, err)
+	}
+}
+
+// writePlainFile 在目标目录根下写入一个普通文件。
+func writePlainFile(t *testing.T, target, name, data string) {
+	t.Helper()
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatalf("创建目标目录失败: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(target, name), []byte(data), 0o644); err != nil {
+		t.Fatalf("写入文件 %s 失败: %v", name, err)
 	}
 }
 
@@ -167,9 +179,16 @@ func TestSubmitCleanupRejectedWhenDlistUnrecorded(t *testing.T) {
 		t.Fatalf("清理作业快照 = %+v", job)
 	}
 
+	// 空目标目录：Items 与 Others 都为空，返回 ErrNothingToClean。注意任务
+	// 默认共用同一个 TargetPath，这里改成独立空目录，避免其他任务的卷被
+	// 识别为 Others。
 	empty := h.task("cleanup-empty", config.TaskTypeIncremental)
+	empty.TargetPath = filepath.Join(h.dataDir, "backup-empty")
 	if err := os.MkdirAll(empty.TargetPath, 0o755); err != nil {
 		t.Fatalf("创建目标目录失败: %v", err)
+	}
+	if err := h.store.UpdateTask(context.Background(), &empty); err != nil {
+		t.Fatalf("更新任务目标目录失败: %v", err)
 	}
 	if _, err := m.SubmitRequest(SubmitRequest{TaskID: empty.ID, Mode: ModeCleanup}); !errors.Is(err, orphan.ErrNothingToClean) {
 		t.Fatalf("空目录清理错误 = %v，期望 ErrNothingToClean", err)
@@ -418,6 +437,66 @@ func TestRebuildCancelKeepsOldIndexAndDropsTemp(t *testing.T) {
 	}
 }
 
+// TestSubmitCleanupOthers 验证只点名 Others 时不受未记录 dlist 拒绝、Others
+// 透传到清理引擎，并且 Items 为空但 Others 非空时不算 ErrNothingToClean。
+func TestSubmitCleanupOthers(t *testing.T) {
+	h := newRepairjobHarness(t)
+	protected := h.task("cleanup-others-protected", config.TaskTypeIncremental)
+	writeTestVolume(t, protected.TargetPath, "cleanup-others-protected_20261201_000000.dlist.zip", "list")
+	writePlainFile(t, protected.TargetPath, "notes.txt", "notes")
+
+	// 只有 Others、没有任何 Items 的任务：不应被判为 ErrNothingToClean。
+	othersOnly := h.task("cleanup-others-only", config.TaskTypeIncremental)
+	writePlainFile(t, othersOnly.TargetPath, "stray.bin", "stray")
+
+	var captured []orphan.CleanupOptions
+	m := newMaintenanceManager(t, h, Options{
+		RunCleanup: func(_ context.Context, opts orphan.CleanupOptions) (orphan.Result, error) {
+			captured = append(captured, opts)
+			return orphan.Result{Quarantined: 1}, nil
+		},
+	})
+	startRepairjobManager(t, m)
+
+	// 存在未记录 dlist 时，只点名 Others 不应被 ErrProtected 拒绝。
+	job, err := m.SubmitRequest(SubmitRequest{
+		TaskID: protected.ID,
+		Mode:   ModeCleanup,
+		Others: []string{"notes.txt"},
+	})
+	if err != nil {
+		t.Fatalf("只清理 Others 的提交失败: %v", err)
+	}
+	if done := waitRepairjob(t, m, job.ID); done.Status != StatusDone {
+		t.Fatalf("状态 = %s，期望 done（%s）", done.Status, done.Error)
+	}
+	if len(captured) != 1 {
+		t.Fatalf("清理引擎调用次数 = %d，期望 1", len(captured))
+	}
+	if len(captured[0].Names) != 0 {
+		t.Errorf("Names = %v，期望为空", captured[0].Names)
+	}
+	if !slices.Equal(captured[0].Others, []string{"notes.txt"}) {
+		t.Errorf("Others = %v，期望 [notes.txt]", captured[0].Others)
+	}
+	if captured[0].AllowProtected {
+		t.Errorf("未设置 AllowDList 时不应放开 dlist 保护")
+	}
+
+	// Items 为空但 Others 非空：提交应成功。
+	job, err = m.SubmitRequest(SubmitRequest{
+		TaskID: othersOnly.ID,
+		Mode:   ModeCleanup,
+		Others: []string{"stray.bin"},
+	})
+	if err != nil {
+		t.Fatalf("只有 Others 的提交失败: %v", err)
+	}
+	if done := waitRepairjob(t, m, job.ID); done.Status != StatusDone {
+		t.Fatalf("状态 = %s，期望 done（%s）", done.Status, done.Error)
+	}
+}
+
 // TestCleanupJobMapsResult 验证清理作业参数与结果映射到 Job.Cleanup。
 func TestCleanupJobMapsResult(t *testing.T) {
 	h := newRepairjobHarness(t)
@@ -473,5 +552,47 @@ func TestCleanupJobMapsResult(t *testing.T) {
 		CleanupMode: orphan.CleanupMode("bogus"),
 	}); err == nil || !strings.Contains(err.Error(), "清理方式") {
 		t.Errorf("非法清理方式错误 = %v", err)
+	}
+}
+
+// TestSubmitCleanupFiltersUnknownSelections 验证提交前用 Analyze 结果过滤
+// Names/Others；全部无效直接报 ErrNothingToClean，不再先入队再失败。
+func TestSubmitCleanupFiltersUnknownSelections(t *testing.T) {
+	h := newRepairjobHarness(t)
+	task := h.task("cleanup-filter", config.TaskTypeIncremental)
+	volume := task.ID + "_b0123456789abcdef0123456789abcdef.dblock.zip"
+	writeTestVolume(t, task.TargetPath, volume, "block")
+
+	var captured orphan.CleanupOptions
+	m := newMaintenanceManager(t, h, Options{
+		RunCleanup: func(_ context.Context, opts orphan.CleanupOptions) (orphan.Result, error) {
+			captured = opts
+			return orphan.Result{Deleted: 1}, nil
+		},
+	})
+	startRepairjobManager(t, m)
+
+	for _, req := range []SubmitRequest{
+		{TaskID: task.ID, Mode: ModeCleanup, Names: []string{"missing"}},
+		{TaskID: task.ID, Mode: ModeCleanup, Others: []string{"missing.txt"}},
+	} {
+		if _, err := m.SubmitRequest(req); !errors.Is(err, orphan.ErrNothingToClean) {
+			t.Fatalf("全部无效选择应返回 ErrNothingToClean，实际 %v", err)
+		}
+	}
+
+	job, err := m.SubmitRequest(SubmitRequest{
+		TaskID: task.ID,
+		Mode:   ModeCleanup,
+		Names:  []string{volume, "missing"},
+	})
+	if err != nil {
+		t.Fatalf("混合选择提交失败: %v", err)
+	}
+	if done := waitRepairjob(t, m, job.ID); done.Status != StatusDone {
+		t.Fatalf("作业状态 = %s（%s）", done.Status, done.Error)
+	}
+	if !slices.Equal(captured.Names, []string{volume}) {
+		t.Fatalf("过滤后的 Names = %v, 期望 [%s]", captured.Names, volume)
 	}
 }

@@ -6,16 +6,12 @@ import { normalizeLogLevel } from '../utils/format'
 const props = withDefaults(
   defineProps<{
     entries: LogEntry[]
-    limit?: number
     emptyText?: string
-    tall?: boolean
     fill?: boolean
     showPause?: boolean
   }>(),
   {
-    limit: 200,
     emptyText: '暂无日志',
-    tall: false,
     fill: false,
     showPause: true,
   },
@@ -61,10 +57,7 @@ function writeScrollTop(value: number): void {
 const paused = ref(readPaused())
 const bodyRef = ref<HTMLElement | null>(null)
 
-const visibleEntries = computed(() => {
-  if (props.limit > 0) return props.entries.slice(-props.limit)
-  return props.entries
-})
+const visibleEntries = computed(() => props.entries)
 
 interface KeyedLogEntry {
   entry: LogEntry
@@ -207,7 +200,7 @@ defineExpose({
     <div
       ref="bodyRef"
       class="log-body"
-      :class="{ 'log-body-tall': tall, 'log-body-fill': fill }"
+      :class="{ 'log-body-fill': fill }"
       role="log"
       aria-live="off"
       @scroll="onBodyScroll"

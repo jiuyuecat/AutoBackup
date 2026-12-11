@@ -9,7 +9,6 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin } from 'vite'
 import type {
   ActiveProgress,
-  BatchResult,
   CustomSourceInfo,
   LogEntry,
   OrphanItem,
@@ -19,7 +18,6 @@ import type {
   RestoreFileEntry,
   RestoreJob,
   RestoreVersion,
-  RunRecord,
   StateSnapshot,
   TaskDTO,
   TaskFilter,
@@ -38,13 +36,24 @@ type MockTimer = {
 
 class BadRequest extends Error {}
 
+/** 仅 mock 批量接口使用；前端不再依赖该响应类型。 */
+interface MockBatchResult {
+  id: string
+  ok: boolean
+  error?: string
+}
+
 const tasks = new Map<string, TaskDTO>()
-const runsByTask = new Map<string, RunRecord[]>()
 const activeTasks = new Map<string, ActiveProgress>()
 const timers = new Map<string, MockTimer>()
 const sseClients = new Set<ServerResponse>()
 const logBuffer: LogEntry[] = []
 const warningBuffer: string[] = []
+const mockSettings: Record<string, string> = {
+  'web.host': '0.0.0.0',
+  'web.port': '8234',
+  'log.level': 'info',
+}
 let message = '开发模式 mock API 已启动'
 let errorCount = 0
 
@@ -87,6 +96,41 @@ function nextRunLabel(schedule: string, days: string): string {
     return dateTimeLabel(new Date(Date.now() + n * ms))
   }
   return '—'
+}
+
+/** 与真实后端一致：把匹配 prefix 的扁平记录折叠成当前目录的直接子项。 */
+function immediateChildren(prefix: string, files: RestoreFileEntry[]): RestoreFileEntry[] {
+  const base = prefix === '' ? '' : `${prefix}/`
+  const byPath = new Map<string, RestoreFileEntry>()
+  for (const file of files) {
+    if (file.path === prefix) continue
+    let rel = file.path
+    if (base !== '') {
+      if (!file.path.startsWith(base)) continue
+      rel = file.path.slice(base.length)
+    }
+    if (rel === '') continue
+    const slash = rel.indexOf('/')
+    if (slash >= 0) {
+      const child = `${base}${rel.slice(0, slash)}`
+      if (!byPath.has(child)) {
+        byPath.set(child, {
+          path: child,
+          type: 'dir',
+          size: 0,
+          mtime_ns: 0,
+          mode: 0,
+          attrs: 0,
+          uid: 0,
+          gid: 0,
+          link_target: '',
+        })
+      }
+      continue
+    }
+    byPath.set(file.path, file)
+  }
+  return [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path))
 }
 
 function outputPath(task: TaskDTO): string {
@@ -209,23 +253,6 @@ function seed(): void {
       dblock_size: 100 * MiB,
     }),
   )
-  runsByTask.set('dfk', [
-    {
-      id: 'run-dfk-1',
-      task_id: 'dfk',
-      kind: 'full',
-      started_at: '2026-12-08T02:00:00Z',
-      finished_at: '2026-12-08T02:01:12Z',
-      status: 'success',
-      files_total: 1200,
-      files_done: 1200,
-      bytes_total: 5_368_709_120,
-      bytes_done: 5_368_709_120,
-      output: 'D:\\backup\\dfk_20261208_020000.zip',
-      error: '',
-    },
-  ])
-  runsByTask.set('photos', [])
   warningBuffer.push('photos: 跳过 1 个被占用的文件（示例警告）')
   logBuffer.push(
     { time: '02:00:00', level: 'INFO', msg: '[dfk] 完成 — 1200 files, 用时 1.2m, D:\\backup\\dfk_20261208_020000.zip' },
@@ -394,37 +421,69 @@ function seedRestoreData(): void {
 seedRestoreData()
 
 // ---- 未记录卷 mock：默认 1 个 dblock + 1 个 dindex；可切换为额外含 dlist 的场景 ----
+// 清理会从数组里移除条目，因此保持可变，关闭再打开弹窗即可看到结果。
 
-const orphanVolumes: OrphanItem[] = [
-  { name: 'dblock-orphan-0001.dblock.zip', type: 'dblock', size: 1_887_437 },
-  { name: 'dindex-orphan-0001.dindex.zip', type: 'dindex', size: 28_672 },
+let orphanVolumes: OrphanItem[] = [
+  {
+    name: 'dblock-orphan-0001.dblock.zip',
+    rel: 'dblock/dblock-orphan-0001.dblock.zip',
+    type: 'dblock',
+    size: 1_887_437,
+  },
+  {
+    name: 'dindex-orphan-0001.dindex.zip',
+    rel: 'dindex/dindex-orphan-0001.dindex.zip',
+    type: 'dindex',
+    size: 28_672,
+  },
 ]
 
-const orphanDlistVolume: OrphanItem = {
+let orphanDlistVolume: OrphanItem | null = {
   name: 'dlist-orphan-0001.dlist.zip',
+  rel: 'dlist/dlist-orphan-0001.dlist.zip',
   type: 'dlist',
   size: 4_096,
 }
+
+/** 目标目录中不属于本任务有效卷的其他文件：其他任务的 dblock + 根目录普通文件。 */
+let orphanOthers: OrphanItem[] = [
+  {
+    name: 'dblock-other-task-0001.dblock.zip',
+    rel: 'dblock/dblock-other-task-0001.dblock.zip',
+    type: 'dblock',
+    size: 2_097_152,
+  },
+  {
+    name: 'notes.txt',
+    rel: 'notes.txt',
+    type: 'other',
+    size: 312,
+  },
+]
 
 /** 本地验收开关：true 时 /orphans 额外返回未记录 dlist，recoverable=1。 */
 let orphanDlistScenario = false
 
 function orphanVolumeList(): OrphanItem[] {
-  return orphanDlistScenario ? [...orphanVolumes, orphanDlistVolume] : orphanVolumes
+  return orphanDlistScenario && orphanDlistVolume !== null
+    ? [...orphanVolumes, orphanDlistVolume]
+    : orphanVolumes
 }
 
 function mockOrphanReport(): OrphanReport {
   const volumes = orphanVolumeList()
+  const others = [...orphanOthers]
   const byType: Record<string, number> = {}
   for (const item of volumes) byType[item.type] = (byType[item.type] ?? 0) + 1
+  const hasDlist = volumes.some((item) => item.type === 'dlist')
   return {
     items: volumes.map((item) => ({ ...item })),
+    others: others.map((item) => ({ ...item })),
     by_type: byType,
     total_size: volumes.reduce((sum, item) => sum + item.size, 0),
-    recoverable: orphanDlistScenario ? 1 : 0,
-    blocked_reason: orphanDlistScenario
-      ? '包含未记录的版本清单，删除后该版本将无法恢复'
-      : '',
+    others_size: others.reduce((sum, item) => sum + item.size, 0),
+    recoverable: volumes.filter((item) => item.type === 'dlist').length,
+    blocked_reason: hasDlist ? '包含未记录的版本清单，删除后该版本将无法恢复' : '',
   }
 }
 
@@ -471,21 +530,36 @@ function completedCleanupJob(
   taskId: string,
   mode: 'quarantine' | 'delete',
   names: string[],
+  others: string[],
 ): RepairJob {
   const job = repairJobBase(taskId, 'cleanup')
-  const bytes = orphanVolumeList()
-    .filter((item) => names.includes(item.name))
-    .reduce((sum, item) => sum + item.size, 0)
+  // 兼容旧行为：names 与 others 都为空表示处理全部未记录卷。
+  const selectedNames =
+    names.length === 0 && others.length === 0
+      ? orphanVolumeList().map((item) => item.name)
+      : names
+  const selectedVolumes = orphanVolumeList().filter((item) =>
+    selectedNames.includes(item.name),
+  )
+  const selectedOthers = orphanOthers.filter((item) => others.includes(item.rel))
+  const cleaned = [...selectedVolumes, ...selectedOthers]
+  const bytes = cleaned.reduce((sum, item) => sum + item.size, 0)
   job.cleanup = {
     quarantine_dir:
       mode === 'quarantine'
         ? 'D:\\AutoBackupData\\quarantine\\orphan-20260101_010101'
         : '',
-    quarantined: mode === 'quarantine' ? names.length : 0,
-    deleted: mode === 'delete' ? names.length : 0,
+    quarantined: mode === 'quarantine' ? cleaned.length : 0,
+    deleted: mode === 'delete' ? cleaned.length : 0,
     skipped: [],
     bytes,
   }
+  // 清理后从 mock 数据中移除，关闭再打开弹窗即可看到结果。
+  orphanVolumes = orphanVolumes.filter((item) => !selectedNames.includes(item.name))
+  if (orphanDlistVolume !== null && selectedNames.includes(orphanDlistVolume.name)) {
+    orphanDlistVolume = null
+  }
+  orphanOthers = orphanOthers.filter((item) => !others.includes(item.rel))
   return job
 }
 
@@ -735,30 +809,11 @@ function finishRun(id: string, cancelled: boolean): void {
   task.next_run = nextRunLabel(task.schedule, task.schedule_days)
 
   const filesTotal = progress?.files_total ?? 0
-  const bytesTotal = progress?.bytes_total ?? 0
   const output = progress?.output_path ?? outputPath(task)
   const text = cancelled
     ? `[${id}] 已取消`
     : `[${id}] 完成 — ${filesTotal} files, 用时 0.2m, ${output}`
   message = text
-
-  const record: RunRecord = {
-    id: `run-${id}-${Date.now()}`,
-    task_id: id,
-    kind: task.type,
-    started_at: new Date(Date.now() - 12_000).toISOString(),
-    finished_at: new Date().toISOString(),
-    status: cancelled ? 'cancelled' : 'success',
-    files_total: filesTotal,
-    files_done: cancelled ? (progress?.files_done ?? 0) : filesTotal,
-    bytes_total: bytesTotal,
-    bytes_done: cancelled ? (progress?.bytes_done ?? 0) : bytesTotal,
-    output,
-    error: '',
-  }
-  const list = runsByTask.get(id) ?? []
-  list.unshift(record)
-  runsByTask.set(id, list)
 
   appendLog(cancelled ? 'WARN' : 'INFO', text)
 }
@@ -1237,6 +1292,75 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
+  if (path === '/api/logs') {
+    if (method !== 'GET') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const rawLimit = Number(url.searchParams.get('limit') ?? '500')
+    const limit = Math.max(
+      1,
+      Math.min(1000, Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 500),
+    )
+    const offset = Math.max(
+      0,
+      Math.trunc(Number(url.searchParams.get('offset') ?? '0')) || 0,
+    )
+    const taskQuery = (url.searchParams.get('task') ?? '').trim()
+    const task = taskQuery.toLowerCase()
+    const level = (url.searchParams.get('level') ?? '').trim().toLowerCase()
+    const taskName =
+      tasks.get(taskQuery)?.name ??
+      [...tasks.values()].find((item) => item.name.toLowerCase() === task)?.name ??
+      ''
+    const filtered = logBuffer.filter((entry) => {
+      if (level !== '' && entry.level.toLowerCase() !== level) return false
+      if (task === '') return true
+      const haystack = entry.msg.toLowerCase()
+      if (haystack.includes(task)) return true
+      return taskName !== '' && haystack.includes(taskName.toLowerCase())
+    })
+    // 与真实 API 一致：offset 从最新往旧分页，响应内按时间正序。
+    const newestFirst = [...filtered].reverse()
+    const page = newestFirst.slice(offset, offset + limit).reverse()
+    sendJSON(res, 200, {
+      ok: true,
+      logs: page,
+      total: filtered.length,
+      has_more: offset + limit < filtered.length,
+    })
+    return
+  }
+
+  if (path === '/api/settings') {
+    if (method === 'GET') {
+      sendJSON(res, 200, { ok: true, settings: { ...mockSettings } })
+      return
+    }
+    if (method !== 'PUT') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const body = await readJSON(req)
+    const settingsRaw = body.settings
+    const updates =
+      settingsRaw !== null && typeof settingsRaw === 'object' && !Array.isArray(settingsRaw)
+        ? (settingsRaw as Record<string, unknown>)
+        : body
+    for (const key of Object.keys(mockSettings)) {
+      const value = updates[key]
+      if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+        mockSettings[key] = String(value)
+      }
+    }
+    sendJSON(res, 200, {
+      ok: true,
+      settings: { ...mockSettings },
+      restart_required: false,
+    })
+    return
+  }
+
   // 本地验收开关：GET 查看当前场景；POST ?dlist=1/0 或 {"dlist":true} 切换。
   if (path === '/api/mock/orphans') {
     if (method === 'POST') {
@@ -1423,7 +1547,6 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       }
       const task = buildTask(body, id, undefined)
       tasks.set(id, task)
-      runsByTask.set(id, [])
       appendLog('INFO', `[${id}] 任务已创建`)
       sendJSON(res, 201, { ok: true, task })
       return
@@ -1439,7 +1562,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     }
     const body = await readJSON(req)
     const ids = Array.isArray(body.ids) ? body.ids.map((id) => str(id)).filter((id) => id !== '') : []
-    const results: BatchResult[] = ids.map((id) => {
+    const results: MockBatchResult[] = ids.map((id) => {
       const error = path === '/api/tasks/run' ? startTask(id) : cancelRun(id)
       return error === undefined ? { id, ok: true } : { id, ok: false, error }
     })
@@ -1500,16 +1623,19 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     const names = Array.isArray(body.names)
       ? body.names.map((value) => str(value)).filter((value) => value !== '')
       : []
+    const others = Array.isArray(body.others)
+      ? body.others.map((value) => str(value)).filter((value) => value !== '')
+      : []
     // 与真实后端一致：列表含未记录 dlist 时必须显式确认，否则 409。
     if (
-      orphanDlistScenario &&
+      orphanDlistVolume !== null &&
       names.includes(orphanDlistVolume.name) &&
       body.allow_dlist !== true
     ) {
       sendError(res, 409, '列表包含未记录的版本清单，需确认后才可清理')
       return
     }
-    sendJSON(res, 202, { ok: true, job: completedCleanupJob(id, mode, names) })
+    sendJSON(res, 202, { ok: true, job: completedCleanupJob(id, mode, names, others) })
     return
   }
 
@@ -1553,7 +1679,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
-  const match = /^\/api\/tasks\/([^/]+)(?:\/(run|cancel|runs|versions|files|restore|export))?$/.exec(path)
+  const match = /^\/api\/tasks\/([^/]+)(?:\/(run|cancel|versions|files|restore|export))?$/.exec(path)
   if (match === null) {
     sendError(res, 404, 'not found')
     return
@@ -1618,10 +1744,12 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       1,
       Math.min(1000, Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 200),
     )
+    const children = immediateChildren(prefix, matched)
     sendJSON(res, 200, {
       ok: true,
-      files: matched.slice(offset, offset + limit),
-      total: matched.length,
+      files: children.slice(offset, offset + limit),
+      total: children.length,
+      records_total: matched.length,
     })
     return
   }
@@ -1661,21 +1789,6 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     res.setHeader('Content-Disposition', 'attachment; filename="mock-export.zip"')
     res.setHeader('Content-Length', String(zip.length))
     res.end(zip)
-    return
-  }
-
-  if (action === 'runs') {
-    if (method !== 'GET') {
-      sendError(res, 405, 'method not allowed')
-      return
-    }
-    if (task === undefined) {
-      sendError(res, 404, '任务不存在')
-      return
-    }
-    const limit = Math.max(1, Math.min(500, Number(url.searchParams.get('limit') ?? '50') || 50))
-    const runs = (runsByTask.get(id) ?? []).slice(0, limit)
-    sendJSON(res, 200, { ok: true, runs })
     return
   }
 
@@ -1744,7 +1857,6 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       return
     }
     tasks.delete(id)
-    runsByTask.delete(id)
     const deleteData = url.searchParams.get('delete_data') === '1'
     appendLog('INFO', `[${id}] 任务已删除${deleteData ? '（含备份数据）' : ''}`)
     sendJSON(res, 200, { ok: true, data_removed: deleteData, warnings: [] })

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -16,16 +17,14 @@ import (
 var settingKeys = []string{
 	"web.host",
 	"web.port",
-	"web.open_browser",
 	"log.level",
 }
 
 // restartSettingKeys 是修改后需要重启进程才能生效的设置；界面会提示用户。
 var restartSettingKeys = map[string]bool{
-	"web.host":         true,
-	"web.port":         true,
-	"web.open_browser": true,
-	"log.level":        true,
+	"web.host":  true,
+	"web.port":  true,
+	"log.level": true,
 }
 
 var logLevels = map[string]bool{
@@ -92,9 +91,14 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 先统一校验，再逐项写库，避免未知键/非法值导致半更新。
+	old, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "读取设置失败")
+		return
+	}
+
+	// 先统一校验，再用单事务写库，避免未知键/非法值导致半更新。
 	values := make(map[string]string, len(raw))
-	restartRequired := false
 	for _, key := range settingKeys {
 		item, present := raw[key]
 		if !present {
@@ -106,9 +110,6 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		values[key] = value
-		if restartSettingKeys[key] {
-			restartRequired = true
-		}
 	}
 
 	unknown := make([]string, 0)
@@ -123,15 +124,15 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for _, key := range settingKeys {
-		value, present := values[key]
-		if !present {
-			continue
+	restartRequired := false
+	for key, value := range values {
+		if restartSettingKeys[key] && old[key] != value {
+			restartRequired = true
 		}
-		if err := s.store.SetSetting(r.Context(), key, value); err != nil {
-			writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("保存设置 %q 失败", key))
-			return
-		}
+	}
+	if err := s.store.SetSettings(r.Context(), values); err != nil {
+		writeError(w, r, http.StatusInternalServerError, "保存设置失败")
+		return
 	}
 
 	settings, err := s.store.GetSettings(r.Context())
@@ -193,6 +194,32 @@ func isSettingKey(key string) bool {
 	return false
 }
 
+// validateListenHost 校验 web.host：只接受主机名、IPv4 或不带方括号的 IPv6
+// 字面量；端口必须通过 web.port 设置，避免保存 "127.0.0.1:9000" 后程序
+// 启动时 net.JoinHostPort 生成非法监听地址。
+func validateListenHost(value string) error {
+	if strings.HasPrefix(value, "[") || strings.HasSuffix(value, "]") {
+		return errors.New("监听地址不要使用方括号；IPv6 直接填写地址（如 ::1），端口用 web.port 设置")
+	}
+	if strings.Contains(value, ":") {
+		if net.ParseIP(value) == nil {
+			return errors.New("监听地址格式无效：不能包含端口；IPv6 直接填写地址，端口用 web.port 设置")
+		}
+		return nil
+	}
+	for _, char := range value {
+		switch {
+		case char >= 'a' && char <= 'z',
+			char >= 'A' && char <= 'Z',
+			char >= '0' && char <= '9',
+			char == '.', char == '-', char == '_':
+		default:
+			return fmt.Errorf("监听地址包含非法字符 %q", char)
+		}
+	}
+	return nil
+}
+
 // normalizeSettingValue 校验单个设置并返回存入 SQLite 的规范字符串。
 func normalizeSettingValue(key string, raw json.RawMessage) (string, error) {
 	switch key {
@@ -205,8 +232,8 @@ func normalizeSettingValue(key string, raw json.RawMessage) (string, error) {
 		if value == "" {
 			return "", errors.New("监听地址不能为空")
 		}
-		if strings.ContainsAny(value, " \t\r\n/\\") {
-			return "", errors.New("监听地址不能包含空格或斜杠")
+		if err := validateListenHost(value); err != nil {
+			return "", err
 		}
 		return value, nil
 
@@ -216,16 +243,6 @@ func normalizeSettingValue(key string, raw json.RawMessage) (string, error) {
 			return "", errors.New("端口必须是 1-65535 的整数")
 		}
 		return strconv.FormatInt(value, 10), nil
-
-	case "web.open_browser":
-		value, ok := rawBoolean(raw)
-		if !ok {
-			return "", errors.New("自动打开浏览器必须是 true 或 false")
-		}
-		if value {
-			return "true", nil
-		}
-		return "false", nil
 
 	case "log.level":
 		value, ok := rawJSONString(raw)
@@ -266,28 +283,6 @@ func rawInteger(raw json.RawMessage) (int64, bool) {
 	}
 	n, err := strconv.ParseInt(number.String(), 10, 64)
 	return n, err == nil
-}
-
-func rawBoolean(raw json.RawMessage) (bool, bool) {
-	if isJSONNull(raw) {
-		return false, false
-	}
-	var value bool
-	if err := json.Unmarshal(raw, &value); err == nil {
-		return value, true
-	}
-	text, ok := rawJSONString(raw)
-	if !ok {
-		return false, false
-	}
-	switch strings.ToLower(strings.TrimSpace(text)) {
-	case "true":
-		return true, true
-	case "false":
-		return false, true
-	default:
-		return false, false
-	}
 }
 
 func isJSONNull(raw json.RawMessage) bool {

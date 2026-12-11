@@ -3,7 +3,6 @@ package index
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 )
 
@@ -11,38 +10,32 @@ func TestConfigCRUD(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
 
-	if _, err := d.GetConfig(ctx, "missing"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("读取不存在的配置错误 = %v，期望 ErrNotFound", err)
-	} else if !strings.Contains(err.Error(), "配置项") {
-		t.Fatalf("错误信息缺少中文上下文: %v", err)
-	}
-
 	if err := d.SetConfig(ctx, "format_version", "1"); err != nil {
 		t.Fatalf("写入配置失败: %v", err)
 	}
-	value, err := d.GetConfig(ctx, "format_version")
+	values, err := d.GetConfigMap(ctx)
 	if err != nil {
-		t.Fatalf("读取配置失败: %v", err)
+		t.Fatalf("读取配置表失败: %v", err)
 	}
-	if value != "1" {
-		t.Fatalf("format_version = %q，期望 1", value)
+	if values["format_version"] != "1" {
+		t.Fatalf("format_version = %q，期望 1", values["format_version"])
 	}
 
 	if err := d.SetConfig(ctx, "format_version", "2"); err != nil {
 		t.Fatalf("更新配置失败: %v", err)
 	}
-	value, err = d.GetConfig(ctx, "format_version")
+	values, err = d.GetConfigMap(ctx)
 	if err != nil {
-		t.Fatalf("更新后读取配置失败: %v", err)
+		t.Fatalf("更新后读取配置表失败: %v", err)
 	}
-	if value != "2" {
-		t.Fatalf("format_version = %q，期望 2", value)
+	if values["format_version"] != "2" {
+		t.Fatalf("format_version = %q，期望 2", values["format_version"])
 	}
 
 	if err := d.SetConfig(ctx, "hash_algorithm", "SHA256"); err != nil {
 		t.Fatalf("写入配置失败: %v", err)
 	}
-	values, err := d.GetConfigMap(ctx)
+	values, err = d.GetConfigMap(ctx)
 	if err != nil {
 		t.Fatalf("读取配置表失败: %v", err)
 	}
@@ -237,23 +230,17 @@ func TestFileSetDeleteCascadesEntries(t *testing.T) {
 		t.Fatal("重复版本条目应触发主键约束")
 	}
 
-	entries, err := d.ListFileSetEntries(ctx, fs.ID)
-	if err != nil {
-		t.Fatalf("读取版本条目失败: %v", err)
-	}
-	if len(entries) != 2 || entries[0].FileID != fileA.ID || entries[1].FileID != fileB.ID {
-		t.Fatalf("版本条目 = %+v", entries)
+	entries := testCountRows(t, d, `SELECT COUNT(*) FROM filesetentry WHERE fileset_id = ?`, fs.ID)
+	if entries != 2 {
+		t.Fatalf("版本条目数 = %d，期望 2", entries)
 	}
 
 	if err := d.DeleteFileSet(ctx, fs.ID); err != nil {
 		t.Fatalf("删除版本失败: %v", err)
 	}
-	entries, err = d.ListFileSetEntries(ctx, fs.ID)
-	if err != nil {
-		t.Fatalf("删除版本后读取条目失败: %v", err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("filesetentry 未级联删除: %+v", entries)
+	entries = testCountRows(t, d, `SELECT COUNT(*) FROM filesetentry WHERE fileset_id = ?`, fs.ID)
+	if entries != 0 {
+		t.Fatalf("filesetentry 未级联删除: %d 条", entries)
 	}
 	// 级联只删关联，文件记录本身应保留。
 	if _, err := d.FindFileLookup(ctx, "a.txt", "file", 0, "meta-a"); err != nil {
@@ -275,12 +262,9 @@ func TestDeleteFileSetEntries(t *testing.T) {
 	if err := d.DeleteFileSetEntries(ctx, fs.ID); err != nil {
 		t.Fatalf("删除版本条目失败: %v", err)
 	}
-	entries, err := d.ListFileSetEntries(ctx, fs.ID)
-	if err != nil {
-		t.Fatalf("读取版本条目失败: %v", err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("版本条目未删除: %+v", entries)
+	entries := testCountRows(t, d, `SELECT COUNT(*) FROM filesetentry WHERE fileset_id = ?`, fs.ID)
+	if entries != 0 {
+		t.Fatalf("版本条目未删除: %d 条", entries)
 	}
 	if _, err := d.GetFileSet(ctx, fs.ID); err != nil {
 		t.Fatalf("删除条目不应删除版本: %v", err)
@@ -467,18 +451,15 @@ func TestDeletedBlockAndIndexBlockLink(t *testing.T) {
 	block2 := insertTestVolume(t, d, "dblock-2.zip", "blocks")
 
 	deleted := &DeletedBlock{Hash: "h1", Size: 10, VolumeID: block1.ID}
-	if err := d.InsertDeletedBlock(ctx, deleted); err != nil {
+	if err := d.InsertDeletedBlockIgnore(ctx, deleted); err != nil {
 		t.Fatalf("写入已删除块失败: %v", err)
 	}
-	if deleted.ID == 0 {
-		t.Fatal("已删除块未回填 ID")
-	}
-	if err := d.InsertDeletedBlock(ctx, &DeletedBlock{
+	if err := d.InsertDeletedBlockIgnore(ctx, &DeletedBlock{
 		Hash: "h1", Size: 10, VolumeID: block1.ID,
-	}); err == nil {
-		t.Fatal("重复 (hash,size,volume_id) 应触发唯一约束")
+	}); err != nil {
+		t.Fatalf("重复 (hash,size,volume_id) 应被忽略: %v", err)
 	}
-	if err := d.InsertDeletedBlock(ctx, &DeletedBlock{
+	if err := d.InsertDeletedBlockIgnore(ctx, &DeletedBlock{
 		Hash: "h1", Size: 11, VolumeID: block1.ID,
 	}); err != nil {
 		t.Fatalf("同 hash 不同 size 的已删除块应允许插入: %v", err)

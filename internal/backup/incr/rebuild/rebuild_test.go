@@ -20,7 +20,7 @@ import (
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/backup/incr/rebuild"
 	"autobackup/internal/backup/incr/restore"
-	"autobackup/internal/backup/incr/verify"
+	"autobackup/internal/backup/incr/verifytest"
 	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
 )
@@ -452,7 +452,7 @@ func TestRunRebuildsAllVersionsFromVolumes(t *testing.T) {
 		}
 	}
 	// 用 verify 复核新索引库与卷的一致性。
-	verifyReport, err := verify.Run(context.Background(), verify.Options{
+	verifyReport, err := verifytest.Run(context.Background(), verifytest.Options{
 		Task:      config.Task{ID: h.task.ID, TargetPath: h.target},
 		IndexPath: newIndexPath,
 	})
@@ -617,6 +617,42 @@ func TestRunFailsWhenDIndexCorrupt(t *testing.T) {
 		t.Fatalf("预期有索引卷损坏的警告，实际 %v", report.Warnings)
 	}
 	rebuildAssertIndexRemoved(t, indexPath)
+}
+
+// TestRunSkipsUnreadableDIndexRecord 不可读的索引卷不登记进新库，避免出现
+// uploaded 但没有 indexblocklink 的永久垃圾记录；文件保留在磁盘上供孤儿分析。
+func TestRunSkipsUnreadableDIndexRecord(t *testing.T) {
+	h := rebuildNewHarness(t)
+	h.write("only.txt", []byte("content"))
+	h.run()
+
+	brokenName := fmt.Sprintf("%s_i%s.dindex.zip", h.task.ID, strings.Repeat("a", 32))
+	brokenPath := filepath.Join(h.target, volume.DirIndexes, brokenName)
+	if err := os.WriteFile(brokenPath, []byte("broken"), 0o644); err != nil {
+		t.Fatalf("写入损坏索引卷失败: %v", err)
+	}
+
+	indexPath := filepath.Join(h.root, "skip-broken-dindex.db")
+	report, err := rebuild.Run(context.Background(), rebuild.Options{
+		TaskID: h.task.ID, TargetDir: h.target, IndexPath: indexPath,
+	})
+	if err != nil {
+		t.Fatalf("单个不可读索引卷不应导致重建失败: %v", err)
+	}
+	if !rebuildContainsWarning(report.Warnings, "无法读取") {
+		t.Fatalf("预期有索引卷无法读取的警告，实际 %v", report.Warnings)
+	}
+
+	db := rebuildOpenDB(t, indexPath)
+	volumes, err := db.ListVolumes(context.Background(), "index")
+	if err != nil {
+		t.Fatalf("读取索引卷记录失败: %v", err)
+	}
+	for _, record := range volumes {
+		if record.Name == brokenName {
+			t.Fatalf("不可读的索引卷不应登记为 uploaded: %+v", record)
+		}
+	}
 }
 
 func TestRunCancelledContext(t *testing.T) {
@@ -818,7 +854,7 @@ func TestRunRebuildsVersionWithoutBlocks(t *testing.T) {
 		t.Fatalf("Report = %+v，期望 1 个版本且没有块", report)
 	}
 
-	verifyReport, err := verify.Run(context.Background(), verify.Options{
+	verifyReport, err := verifytest.Run(context.Background(), verifytest.Options{
 		Task:      config.Task{ID: h.task.ID, TargetPath: h.target},
 		IndexPath: indexPath,
 	})
@@ -901,5 +937,65 @@ func TestRunFallsBackToDBlockForMissingListEntry(t *testing.T) {
 	data := rebuildPattern(10000, 1)
 	if want := core.HashBase64(data); blockSet.FullHash != want {
 		t.Fatalf("full_hash = %s，期望 %s", blockSet.FullHash, want)
+	}
+}
+
+// TestRunFallsBackToHashingDBlockWithoutDIndex 删除 dindex（并移除引用其块的
+// 旧版本）后，重建必须回退到完整读取 dblock 计算整体哈希。
+func TestRunFallsBackToHashingDBlockWithoutDIndex(t *testing.T) {
+	h := rebuildNewHarness(t)
+	h.write("data.bin", rebuildPattern(2*rebuildTestBlocksize, 7))
+	h.run()
+
+	dlists, err := filepath.Glob(filepath.Join(h.target, "*.dlist.zip"))
+	if err != nil || len(dlists) != 1 {
+		t.Fatalf("dlist = %v，期望 1 个", dlists)
+	}
+	oldDList := dlists[0]
+
+	// 生成一个空版本，再删除引用旧 dblock 的 dlist 与全部 dindex。
+	h.remove("data.bin")
+	h.run()
+	if err := os.Remove(oldDList); err != nil {
+		t.Fatalf("删除旧 dlist 失败: %v", err)
+	}
+	dindexes, err := filepath.Glob(filepath.Join(h.target, volume.DirIndexes, "*.dindex.zip"))
+	if err != nil {
+		t.Fatalf("查找 dindex 失败: %v", err)
+	}
+	for _, path := range dindexes {
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("删除 dindex %s 失败: %v", path, err)
+		}
+	}
+
+	indexPath := filepath.Join(h.root, "fallback-hash.db")
+	report, err := rebuild.Run(context.Background(), rebuild.Options{
+		TaskID: h.task.ID, TargetDir: h.target, IndexPath: indexPath,
+	})
+	if err != nil {
+		t.Fatalf("无 dindex 的未引用 dblock 不应导致重建失败: %v", err)
+	}
+	if !rebuildContainsWarning(report.Warnings, "缺少索引卷") {
+		t.Fatalf("预期有缺少索引卷的警告，实际 %v", report.Warnings)
+	}
+
+	db := rebuildOpenDB(t, indexPath)
+	ctx := context.Background()
+	volumes, err := db.ListVolumes(ctx, "blocks")
+	if err != nil {
+		t.Fatalf("读取数据卷记录失败: %v", err)
+	}
+	if len(volumes) != 1 {
+		t.Fatalf("数据卷记录数 = %d，期望 1", len(volumes))
+	}
+	data, err := os.ReadFile(volume.Path(h.target, volumes[0].Name))
+	if err != nil {
+		t.Fatalf("读取 dblock 失败: %v", err)
+	}
+	sum := sha256.Sum256(data)
+	want := base64.RawURLEncoding.EncodeToString(sum[:])
+	if volumes[0].Hash != want {
+		t.Fatalf("回退计算的哈希 = %s，期望 %s", volumes[0].Hash, want)
 	}
 }

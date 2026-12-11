@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"autobackup/internal/backup/incr/volume"
 )
 
 // journalRead 读取并解析 pending 清单。
@@ -23,18 +25,18 @@ func journalRead(t *testing.T, path string) pendingJournalFile {
 	return journal
 }
 
-// journalAssertNoTemp 断言 .tmp 下除清单文件外没有临时文件残留。
+// journalAssertNoTemp 断言 tmp 下除清单文件外没有临时文件残留。
 func journalAssertNoTemp(t *testing.T, tmpDir, journalName string) {
 	t.Helper()
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
-		t.Fatalf("读取 .tmp 失败: %v", err)
+		t.Fatalf("读取 tmp 失败: %v", err)
 	}
 	for _, entry := range entries {
 		if entry.Name() == journalName {
 			continue
 		}
-		t.Fatalf(".tmp 下存在意外文件 %s，原子写不应留下临时文件", entry.Name())
+		t.Fatalf("tmp 下存在意外文件 %s，原子写不应留下临时文件", entry.Name())
 	}
 }
 
@@ -42,7 +44,7 @@ func TestPendingJournalAddRemoveClear(t *testing.T) {
 	target := t.TempDir()
 	const taskID = "task01"
 	journalName := taskID + ".pending.json"
-	journalPath := filepath.Join(target, ".tmp", journalName)
+	journalPath := filepath.Join(volume.TempDir(target), journalName)
 
 	var warnings []string
 	j := newPendingJournal(target, taskID, func(format string, args ...any) {
@@ -51,8 +53,8 @@ func TestPendingJournalAddRemoveClear(t *testing.T) {
 	if len(warnings) != 0 {
 		t.Fatalf("构造 journal 不应产生 warning: %v", warnings)
 	}
-	if info, err := os.Stat(filepath.Join(target, ".tmp")); err != nil || !info.IsDir() {
-		t.Fatalf("构造 journal 应创建 .tmp 目录: %v", err)
+	if info, err := os.Stat(volume.TempDir(target)); err != nil || !info.IsDir() {
+		t.Fatalf("构造 journal 应创建 tmp 目录: %v", err)
 	}
 
 	// 乱序添加 + 重复添加：文件内容应排序、去重。
@@ -76,7 +78,7 @@ func TestPendingJournalAddRemoveClear(t *testing.T) {
 			t.Fatalf("volumes[%d] = %q, 期望 %q（应按名称排序）", i, got.Volumes[i], want[i])
 		}
 	}
-	journalAssertNoTemp(t, filepath.Join(target, ".tmp"), journalName)
+	journalAssertNoTemp(t, volume.TempDir(target), journalName)
 
 	// 移除一个不存在的名字不改变内容；移除已有名字后只保留剩余项。
 	j.remove("no-such-volume")
@@ -85,7 +87,7 @@ func TestPendingJournalAddRemoveClear(t *testing.T) {
 	if len(got.Volumes) != 1 || got.Volumes[0] != want[1] {
 		t.Fatalf("remove 后 volumes = %v, 期望仅 %q", got.Volumes, want[1])
 	}
-	journalAssertNoTemp(t, filepath.Join(target, ".tmp"), journalName)
+	journalAssertNoTemp(t, volume.TempDir(target), journalName)
 
 	// clear 删除清单文件；重复 clear 是 no-op。
 	j.clear()
@@ -108,13 +110,13 @@ func TestPendingJournalNoopWhenDisabled(t *testing.T) {
 	j.add("x")
 	j.clear()
 
-	if _, err := os.Stat(filepath.Join(target, ".tmp")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("taskID 为空时不应创建 .tmp，stat 错误 = %v", err)
+	if _, err := os.Stat(volume.TempDir(target)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("taskID 为空时不应创建 tmp，stat 错误 = %v", err)
 	}
 }
 
 func TestPendingJournalWriteErrorOnlyWarns(t *testing.T) {
-	// 目标路径是普通文件：无法创建 .tmp，构造时记 warning，后续调用不 panic。
+	// 目标路径是普通文件：无法创建 tmp，构造时记 warning，后续调用不 panic。
 	targetFile := filepath.Join(t.TempDir(), "target-file")
 	if err := os.WriteFile(targetFile, []byte("not a directory"), 0o644); err != nil {
 		t.Fatalf("写入目标文件失败: %v", err)
@@ -144,7 +146,7 @@ func TestPipelineRemovesPendingJournalOnSuccess(t *testing.T) {
 	if !result.NewVersion {
 		t.Fatal("应创建新版本")
 	}
-	journalPath := filepath.Join(h.target, ".tmp", task.ID+".pending.json")
+	journalPath := filepath.Join(volume.TempDir(h.target), task.ID+".pending.json")
 	if _, err := os.Stat(journalPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("成功运行后 pending 清单应删除，stat 错误 = %v", err)
 	}

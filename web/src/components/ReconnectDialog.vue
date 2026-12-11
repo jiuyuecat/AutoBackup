@@ -1,48 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { refreshState, refreshTasks, useAppStore } from '../stores/app'
-
-const RETRY_SECONDS = 5
+import { computed } from 'vue'
+import { useAppStore } from '../stores/app'
 
 const store = useAppStore()
-const remaining = ref(RETRY_SECONDS)
-let timer: number | undefined
-
 const visible = computed(() => store.connection === 'offline')
-const countdown = computed(() => `0:${String(remaining.value).padStart(2, '0')}`)
-
-function stopTimer(): void {
-  if (timer !== undefined) {
-    window.clearInterval(timer)
-    timer = undefined
-  }
-}
-
-function startTimer(): void {
-  stopTimer()
-  remaining.value = RETRY_SECONDS
-  timer = window.setInterval(() => {
-    if (!visible.value) return
-    if (remaining.value <= 1) {
-      remaining.value = RETRY_SECONDS
-      void refreshState()
-      void refreshTasks()
-      return
-    }
-    remaining.value -= 1
-  }, 1000)
-}
-
-watch(
-  visible,
-  (isVisible) => {
-    if (isVisible) startTimer()
-    else stopTimer()
-  },
-  { immediate: true },
-)
-
-onBeforeUnmount(stopTimer)
 </script>
 
 <template>
@@ -55,7 +16,7 @@ onBeforeUnmount(stopTimer)
     >
       <h2 id="reconnect-title">重新连接中...</h2>
       <p>
-        与服务器的连接已丢失，将于 <strong>{{ countdown }}</strong> 之后重试
+        与服务器的连接已丢失，正在自动重连；恢复后页面会自动继续。
       </p>
     </section>
   </div>
@@ -95,11 +56,6 @@ onBeforeUnmount(stopTimer)
   color: var(--muted);
   font-size: 12.5px;
   line-height: 1.6;
-}
-
-.reconnect-dialog strong {
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
 }
 
 :global(html[data-theme='light']) .reconnect-overlay {

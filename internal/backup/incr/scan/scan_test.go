@@ -507,7 +507,7 @@ func TestScanLogsAndPreservesOtherActive(t *testing.T) {
 	}
 
 	bus := state.New(10)
-	bus.SetActive([]state.Active{{TaskID: "other-task", Phase: "processing", FilesDone: 3}})
+	bus.UpdateActive(state.Active{TaskID: "other-task", Phase: "processing", FilesDone: 3})
 
 	entries, warnings, err := Scan(context.Background(), Options{
 		SourcePath: root,

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,11 +23,14 @@ import (
 // ErrBackupRunning 表示当前有备份正在运行或排队，不能开始恢复。
 var ErrBackupRunning = errors.New("有备份正在运行或排队，暂不能开始恢复")
 
+// ErrRepairJobActive 表示同一任务有校验/修复/重建/清理作业在排队或运行中。
+var ErrRepairJobActive = errors.New("该任务有校验/修复作业在排队或运行中，暂不能开始恢复")
+
 const (
 	// maxJobs 是内存中保留的作业数（含排队/运行中的作业）。
 	maxJobs = 100
 	// backupPollInterval 是等待运行中备份结束的轮询间隔。
-	backupPollInterval = 200 * time.Millisecond
+	backupPollInterval = time.Second
 	// progressPollInterval 是把 state.Bus 的进度复制到作业的间隔。
 	progressPollInterval = 350 * time.Millisecond
 	// indexTimeout 限制 Submit 阶段读取索引库的时间。
@@ -41,6 +45,24 @@ type Options struct {
 	Log     *logfile.Logger
 	Bus     *state.Bus
 	Now     func() time.Time
+	// RepairActive 返回任务是否有排队/运行中的校验/修复/重建/清理作业；
+	// 由 app 层注入 repairjob.Manager.ActiveTask，避免包之间循环依赖。
+	RepairActive func(taskID string) bool
+}
+
+// repairJobActiveError 是恢复提交与修复作业冲突时的错误。Web 层只把
+// ErrBackupRunning 映射为 409；这里同时匹配 ErrRepairJobActive 与
+// ErrBackupRunning，既保留准确文案，又不扩大 web 层改动。
+type repairJobActiveError struct {
+	taskID string
+}
+
+func (e *repairJobActiveError) Error() string {
+	return fmt.Sprintf("任务 %s 有校验/修复/重建/清理作业正在排队或运行，暂不能开始恢复", e.taskID)
+}
+
+func (e *repairJobActiveError) Is(target error) bool {
+	return target == ErrRepairJobActive || target == ErrBackupRunning
 }
 
 // jobEntry 是队列中的作业及其执行所需的私有字段；字段由 Manager.mu 保护。
@@ -63,6 +85,8 @@ type Manager struct {
 	log     *logfile.Logger
 	bus     *state.Bus
 	now     func() time.Time
+	// repairActive 由 app 注入；nil 表示未接线（测试或独立使用）。
+	repairActive func(taskID string) bool
 
 	startMu sync.Mutex
 	wg      sync.WaitGroup
@@ -100,6 +124,7 @@ func New(opts Options) *Manager {
 		log:           opts.Log,
 		bus:           opts.Bus,
 		now:           now,
+		repairActive:  opts.RepairActive,
 		jobs:          make(map[string]*jobEntry),
 		notify:        make(chan struct{}, 1),
 		customSources: make(map[string]*CustomSource),
@@ -164,6 +189,10 @@ func (m *Manager) Submit(req SubmitRequest) (*Job, string, error) {
 	entry, err := m.buildEntry(req)
 	if err != nil {
 		return nil, err.Error(), err
+	}
+	if m.repairActive != nil && m.repairActive(entry.job.TaskID) {
+		conflict := &repairJobActiveError{taskID: entry.job.TaskID}
+		return nil, conflict.Error(), conflict
 	}
 	if m.sched != nil {
 		busy, busyErr := m.backupsBusy(context.Background())
@@ -443,21 +472,63 @@ func (m *Manager) finish(ctx context.Context, entry *jobEntry, result restoreRes
 	job.Phase = string(status)
 	job.Error = errText
 	job.FinishedAt = formatTime(m.now())
+	snapshot := cloneJob(*job)
 	close(entry.done)
 	entry.cancel = nil
 	m.resumeIfIdleLocked()
 	m.trimLocked()
 	m.mu.Unlock()
 
+	m.publishOutcome(snapshot, status, result, errText)
 	switch status {
 	case StatusDone:
 		m.logInfo("[恢复] 作业 %s 完成 — 恢复 %d 个文件，跳过 %d，%d 字节",
-			job.ID, result.restored, result.skipped, result.bytes)
+			snapshot.ID, result.restored, result.skipped, result.bytes)
 	case StatusCancelled:
-		m.logWarn("[恢复] 作业 %s 已取消", job.ID)
+		m.logWarn("[恢复] 作业 %s 已取消", snapshot.ID)
 	default:
-		m.logError("[恢复] 作业 %s 失败: %s", job.ID, errText)
+		m.logError("[恢复] 作业 %s 失败: %s", snapshot.ID, errText)
 	}
+}
+
+// publishOutcome 把恢复/导出作业的结束摘要、警告与计数写入共享状态。
+// finish 只在作业首次进入终态时调用，因此这里只发布一次。
+func (m *Manager) publishOutcome(job Job, status Status, result restoreResult, errText string) {
+	if m.bus == nil {
+		return
+	}
+	label := "恢复"
+	if job.ExportZip {
+		label = "导出"
+	}
+	prefixed := make([]string, 0, len(job.Warnings))
+	for _, warning := range job.Warnings {
+		if strings.TrimSpace(warning) == "" {
+			continue
+		}
+		prefixed = append(prefixed, fmt.Sprintf("[%s %s] %s", label, job.TaskID, warning))
+	}
+
+	message := fmt.Sprintf("[恢复] 作业 %s 完成 — 恢复 %d 个文件，跳过 %d，%d 字节",
+		job.ID, result.restored, result.skipped, result.bytes)
+	if job.ExportZip {
+		message = fmt.Sprintf("[导出] 作业 %s 完成 — 导出 %d 个文件，%d 字节", job.ID, result.exported, result.bytes)
+	}
+	switch status {
+	case StatusCancelled:
+		message = fmt.Sprintf("[恢复] 作业 %s 已取消", job.ID)
+	case StatusError:
+		message = fmt.Sprintf("[恢复] 作业 %s 失败: %s", job.ID, errText)
+	}
+
+	errorCount := 0
+	if status == StatusError {
+		errorCount = len(result.errs)
+		if errorCount == 0 {
+			errorCount = 1
+		}
+	}
+	m.bus.PublishResult(message, prefixed, errorCount)
 }
 
 // setPhase 更新运行中作业的阶段。
@@ -491,16 +562,8 @@ func (m *Manager) copyProgress(entry *jobEntry) {
 	if m.bus == nil {
 		return
 	}
-	var active *state.Active
-	for _, item := range m.bus.Snapshot().Active {
-		if item.TaskID != entry.job.TaskID || item.Phase != "restoring" {
-			continue
-		}
-		copied := item
-		active = &copied
-		break
-	}
-	if active == nil {
+	active, ok := m.bus.ActiveByTask(entry.job.TaskID)
+	if !ok || active.Phase != "restoring" {
 		return
 	}
 

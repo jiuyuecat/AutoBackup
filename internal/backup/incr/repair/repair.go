@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,7 +38,7 @@ const (
 type Mode string
 
 const (
-	// ModeVerify 只校验并生成影响报告，不修改任何文件。
+	// ModeVerify 只校验并生成影响报告，不修改任何卷或索引库。
 	ModeVerify Mode = "verify"
 	// ModeRepair 校验后自动重建 dindex、从源目录补块并写入新 dblock。
 	ModeRepair Mode = "repair"
@@ -75,11 +76,15 @@ type Report struct {
 	AffectedFilesTruncated bool        `json:"affected_files_truncated"`
 	AffectedVersions       []string    `json:"affected_versions"`
 	RepairedMetadata       []string    `json:"repaired_metadata"`
-	RecoveredBlocks        int         `json:"recovered_blocks"`
-	UnrecoveredBlocks      int         `json:"unrecovered_blocks"`
-	UnrecoverableFiles     []string    `json:"unrecoverable_files"`
-	Warnings               []string    `json:"warnings"`
-	Errors                 []string    `json:"errors"`
+	// UnrepairableVolumes 记录无法通过现有卷/源目录恢复的问题（目前是
+	// manifest 缺失或损坏）；它们不进入 BadVolumes，避免被当作可重复
+	// 尝试修复的坏卷。
+	UnrepairableVolumes []string `json:"unrepairable_volumes"`
+	RecoveredBlocks     int      `json:"recovered_blocks"`
+	UnrecoveredBlocks   int      `json:"unrecovered_blocks"`
+	UnrecoverableFiles  []string `json:"unrecoverable_files"`
+	Warnings            []string `json:"warnings"`
+	Errors              []string `json:"errors"`
 }
 
 // Options 是 Run 的输入。
@@ -98,7 +103,7 @@ var ErrIndexUnavailable = errors.New("增量索引库不可用")
 
 // Run 执行一次校验/修复。err 只表示整体失败（参数、索引库、目标目录不可用等）；
 // 单个卷或文件的问题写入 Report。
-func Run(ctx context.Context, opts Options) (Report, error) {
+func Run(ctx context.Context, opts Options) (report Report, err error) {
 	if ctx == nil {
 		return Report{}, errors.New("校验/修复上下文不能为空")
 	}
@@ -132,22 +137,50 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		mode = ModeVerify
 	}
 
+	// 索引库必须已经存在：index.Open 会创建父目录、空库与 schema。校验/修复
+	// 作业不应把“索引丢失”变成“新建空库并报告无问题”，否则后续备份会把空库
+	// 当成新任务基线和旧版本失联。
+	info, statErr := os.Stat(opts.IndexPath)
+	if statErr != nil {
+		if errors.Is(statErr, fs.ErrNotExist) {
+			return Report{}, fmt.Errorf("%w: 索引库不存在: %s", ErrIndexUnavailable, opts.IndexPath)
+		}
+		return Report{}, fmt.Errorf("%w: 检查索引库失败: %v", ErrIndexUnavailable, statErr)
+	}
+	if info.IsDir() {
+		return Report{}, fmt.Errorf("%w: 索引库路径是目录: %s", ErrIndexUnavailable, opts.IndexPath)
+	}
+
+	// 修复会写新的 dblock/dindex，临时目录可能因此被创建；无论成功、失败
+	// 还是取消，结束时都尝试删除空的 tmp。迁移旧版 .tmp 放在写卷之前。
+	// 仅校验模式必须保持只读：不迁移、不删除目标目录中的任何内容。
+	if mode == ModeRepair {
+		volume.MigrateLegacyTempDir(task.TargetPath)
+		defer volume.RemoveEmptyTempDir(task.TargetPath)
+	}
+
 	db, err := index.Open(opts.IndexPath)
 	if err != nil {
 		return Report{}, fmt.Errorf("%w: %v", ErrIndexUnavailable, err)
 	}
 	defer func() { _ = db.Close() }()
 
+	report = Report{Mode: mode}
 	r := &runner{
 		ctx:             ctx,
 		opts:            opts,
 		task:            task,
 		now:             now,
 		db:              db,
-		report:          &Report{Mode: mode},
+		report:          &report,
 		blocklistHashes: make(map[string]bool),
 		volumeByID:      make(map[int64]index.RemoteVolume),
 	}
+	// 无论成功、失败还是提前返回，都把截断计数与提示补进最终报告。
+	defer func() {
+		r.finalizeReport()
+		report = *r.report
+	}()
 	if err := r.init(ctx); err != nil {
 		return Report{}, err
 	}
@@ -158,6 +191,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		return *r.report, err
 	}
 	if !opts.VerifyOnly {
+		if err := r.repairVolumeRecords(ctx); err != nil {
+			return *r.report, err
+		}
 		if err := r.repairMetadata(ctx); err != nil {
 			return *r.report, err
 		}
@@ -168,12 +204,12 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			return *r.report, err
 		}
 	}
+	r.reportUnrepairableManifests()
 	r.progress("完成", "")
 	r.report.VolumesChecked = r.volumesChecked
 	if opts.VerifyOnly {
 		r.reportWarnings = append(r.reportWarnings, "仅校验模式：没有修改任何卷或索引库")
 	}
-	r.flushWarnings()
 	return *r.report, nil
 }
 
@@ -186,28 +222,31 @@ type runner struct {
 
 	report *Report
 
-	volumeByID      map[int64]index.RemoteVolume
-	blockVolumes    []*blockVolumeState
-	indexVolumes    []*volumeState
-	fileVolumes     []*volumeState
-	fileSets        []index.FileSet
-	blocklistHashes map[string]bool
-	blocksChecked   int
-	blocksTotal     int
-	volumesTotal    int
-	volumesChecked  int
-	reportWarnings  []string
+	volumeByID         map[int64]index.RemoteVolume
+	blockVolumes       []*blockVolumeState
+	indexVolumes       []*volumeState
+	fileVolumes        []*volumeState
+	fileSets           []index.FileSet
+	blocklistHashes    map[string]bool
+	blocksChecked      int
+	blocksTotal        int
+	volumesTotal       int
+	volumesChecked     int
+	reportWarnings     []string
+	suppressedWarnings int
+	suppressedErrors   int
+
+	// quarantineDir 缓存本次运行创建的历史卷归档目录，惰性初始化。
+	quarantineDir string
 }
 
 type volumeState struct {
-	vol        index.RemoteVolume
-	path       string
-	exists     bool
-	actual     int64
-	hash       string
-	bad        bool
-	problem    string
-	referenced bool
+	vol     index.RemoteVolume
+	path    string
+	exists  bool
+	actual  int64
+	bad     bool
+	problem string
 }
 
 type blockVolumeState struct {
@@ -218,7 +257,15 @@ type blockVolumeState struct {
 	indexVolumes []index.RemoteVolume
 	affected     map[string]bool
 	versions     map[string]bool
-	repaired     bool
+
+	// manifestBad 表示 dblock 的 manifest 缺失或关键字段无效；这种损坏
+	// 不能通过源目录补块修复，只能整卷重建或重新备份。
+	manifestBad bool
+	// manifestReported 避免同一卷在一次报告中重复列入 UnrepairableVolumes。
+	manifestReported bool
+	// oldRemoved 表示旧卷记录/文件已在本次运行中被新卷替换，manifest 问题
+	// 随旧卷一起消失。
+	oldRemoved bool
 }
 
 func (r *runner) init(ctx context.Context) error {
@@ -293,16 +340,52 @@ func (r *runner) progress(phase, current string) {
 	})
 }
 
+// warn 记录一条警告；超过报告上限后只累计计数，由 finalizeReport 输出
+// 一条汇总提示并写日志。
 func (r *runner) warn(format string, args ...any) {
-	r.reportWarnings = append(r.reportWarnings, fmt.Sprintf(format, args...))
-}
-
-func (r *runner) flushWarnings() {
-	if len(r.reportWarnings) == 0 {
+	if len(r.reportWarnings) >= maxReportItems {
+		r.suppressedWarnings++
 		return
 	}
-	r.report.Warnings = append(r.report.Warnings, r.reportWarnings...)
-	r.reportWarnings = nil
+	msg := fmt.Sprintf(format, args...)
+	r.reportWarnings = append(r.reportWarnings, msg)
+}
+
+// addError 记录一条错误；超过报告上限后只累计计数。
+func (r *runner) addError(format string, args ...any) {
+	if len(r.report.Errors) >= maxReportItems {
+		r.suppressedErrors++
+		return
+	}
+	r.report.Errors = append(r.report.Errors, fmt.Sprintf(format, args...))
+}
+
+// finalizeReport 把累积的警告与截断计数并入报告；可重复调用（第二次为空操作）。
+func (r *runner) finalizeReport() {
+	if len(r.reportWarnings) > 0 {
+		r.report.Warnings = append(r.report.Warnings, r.reportWarnings...)
+		r.reportWarnings = nil
+	}
+	if r.suppressedWarnings > 0 {
+		r.report.Warnings = append(r.report.Warnings,
+			fmt.Sprintf("另有 %d 条警告未显示（仅保留前 %d 条，详见日志）",
+				r.suppressedWarnings, maxReportItems))
+		if r.opts.Log != nil {
+			r.opts.Log.Warn("修复警告过多：%d 条未进入报告（仅保留前 %d 条）",
+				r.suppressedWarnings, maxReportItems)
+		}
+		r.suppressedWarnings = 0
+	}
+	if r.suppressedErrors > 0 {
+		r.report.Errors = append(r.report.Errors,
+			fmt.Sprintf("另有 %d 条错误未显示（仅保留前 %d 条，详见日志）",
+				r.suppressedErrors, maxReportItems))
+		if r.opts.Log != nil {
+			r.opts.Log.Error("修复错误过多：%d 条未进入报告（仅保留前 %d 条）",
+				r.suppressedErrors, maxReportItems)
+		}
+		r.suppressedErrors = 0
+	}
 }
 
 func (r *runner) addAffected(files map[string]bool, versions map[string]bool, refs []index.BlockFileRef) {
@@ -345,12 +428,4 @@ func volumePath(target, name string) (string, error) {
 		return "", fmt.Errorf("卷名 %q 不是安全的文件名", name)
 	}
 	return volume.Path(target, name), nil
-}
-
-func fileExists(path string) (os.FileInfo, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	return info, nil
 }

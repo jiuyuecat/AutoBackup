@@ -22,8 +22,6 @@ function readInitialTheme(): Theme {
 function applyTheme(value: Theme, persist: boolean): void {
   const root = document.documentElement
   root.dataset.theme = value
-  root.classList.toggle('light', value === 'light')
-  root.classList.toggle('dark', value === 'dark')
   root.style.colorScheme = value
   if (persist) {
     try {

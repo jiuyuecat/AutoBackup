@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"autobackup/internal/backup/incr/volume"
 )
 
 // pendingJournal 记录“已落盘、尚未记账”的卷名，供进程被强杀后的启动对账
@@ -19,7 +21,7 @@ import (
 // 强杀时文件要么是旧的完整内容、要么是新的完整内容。所有 IO 错误只记 warning，
 // 不让备份失败：清单只是清理提示，缺少它时对账仍会按原有方式告警。
 //
-// taskID 或 target 为空时视为 no-op；只有 .tmp 无法创建时才放弃记录。
+// taskID 或 target 为空时视为 no-op；只有 tmp 目录无法创建时才放弃记录。
 type pendingJournal struct {
 	path    string
 	taskID  string
@@ -33,7 +35,7 @@ type pendingJournalFile struct {
 	Volumes []string `json:"volumes"`
 }
 
-// newPendingJournal 构造 pending 清单并确保 {target}/.tmp 存在。
+// newPendingJournal 构造 pending 清单并确保 {target}/tmp 存在。
 //
 // warn 为 nil 时静默；pipeline 传入 run.warn，使 IO 问题进入 Result.Warnings。
 func newPendingJournal(target, taskID string, warn func(format string, args ...any)) *pendingJournal {
@@ -46,7 +48,7 @@ func newPendingJournal(target, taskID string, warn func(format string, args ...a
 		return j
 	}
 
-	tmpDir := filepath.Join(target, ".tmp")
+	tmpDir := volume.TempDir(target)
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
 		j.warning("创建临时卷目录 %s 失败，本次运行的卷不记录 pending 清单: %v", tmpDir, err)
 		return j

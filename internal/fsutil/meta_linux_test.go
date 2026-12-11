@@ -157,6 +157,37 @@ func TestApplyMetaNonRootOwnerWarning(t *testing.T) {
 	assertMtimeClose(t, meta.MtimeNS, wantTime.UnixNano())
 }
 
+// TestApplyMetaWithSourceZeroOwner Linux 源的 0/0 是真实 root:root，非 root
+// 恢复必须告警；Windows 源或来源未知时维持跳过。
+func TestApplyMetaWithSourceZeroOwner(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root 运行时可以恢复属主，跳过非 root 告警测试")
+	}
+
+	file := filepath.Join(t.TempDir(), "zero.txt")
+	writeTestFile(t, file, "x")
+	zero := Meta{Type: "file", Mode: 0o640, UID: 0, GID: 0}
+
+	hasOwnerWarning := func(warns []error) bool {
+		for _, warn := range warns {
+			if strings.Contains(warn.Error(), "属主未恢复") {
+				return true
+			}
+		}
+		return false
+	}
+
+	if warns := ApplyMetaWithSource(file, zero, "linux"); !hasOwnerWarning(warns) {
+		t.Fatalf("Linux 源 0/0 非 root 恢复应告警，warns = %v", warns)
+	}
+	if warns := ApplyMetaWithSource(file, zero, "windows"); hasOwnerWarning(warns) {
+		t.Fatalf("Windows 源不应告警，warns = %v", warns)
+	}
+	if warns := ApplyMeta(file, zero); hasOwnerWarning(warns) {
+		t.Fatalf("来源未知应保持跳过，warns = %v", warns)
+	}
+}
+
 func TestApplyMetaRootChown(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("非 root，跳过 chown 测试")

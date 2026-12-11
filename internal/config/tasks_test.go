@@ -29,8 +29,8 @@ func newTestTask(t *testing.T, id string) Task {
 		CreatedAt:        "2026-12-01T01:02:03Z",
 		UpdatedAt:        "2026-12-01T01:02:03Z",
 		Filters: []Filter{
-			{Kind: FilterKindInclude, Pattern: "*.txt", Ord: 10},
-			{Kind: FilterKindExclude, Pattern: "cache/**", Ord: 20},
+			{Kind: FilterKindInclude, Pattern: `.*\.txt$`, Ord: 10},
+			{Kind: FilterKindExclude, Pattern: `^cache/`, Ord: 20},
 		},
 	}
 }
@@ -85,7 +85,7 @@ func TestTaskCRUDAndFilters(t *testing.T) {
 	if len(list[1].Filters) != 2 {
 		t.Fatalf("ListTasks 返回的过滤器数 = %d, 期望 2", len(list[1].Filters))
 	}
-	if list[1].Filters[0].Pattern != "*.txt" || list[1].Filters[1].Pattern != "cache/**" {
+	if list[1].Filters[0].Pattern != `.*\.txt$` || list[1].Filters[1].Pattern != `^cache/` {
 		t.Fatalf("过滤器顺序不正确: %#v", list[1].Filters)
 	}
 

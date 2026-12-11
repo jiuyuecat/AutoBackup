@@ -41,6 +41,10 @@ const restoreTmpPattern = ".autobackup-restore-*.tmp"
 // restoreLogInterval 控制逐文件进度日志的节流间隔。
 const restoreLogInterval = 3 * time.Second
 
+// maxReportItems 限制报告里警告/错误列表的条目数；超出部分只在日志中汇总，
+// 避免坏索引或大量不可写文件把报告和 API 响应撑大。
+const maxReportItems = 500
+
 // blockQueryHook 在缓存未命中、真正查询索引库前调用，参数为查询类别
 // （"blockset"/"blocksetentry"/"block"）；仅本包测试用于统计查询次数。
 var blockQueryHook func(kind string)
@@ -202,7 +206,9 @@ func (e *Engine) Restore(ctx context.Context, req Request, task config.Task) (Re
 	}
 	defer r.close()
 
-	return r.run(ctx)
+	_, err = r.run(ctx)
+	r.flushSuppressed()
+	return r.report, err
 }
 
 // prepare 完成参数校验、版本解析、目标目录准备与恢复范围筛选。
@@ -410,8 +416,14 @@ func selectFileLookups(all []index.FileLookup, paths []string) ([]index.FileLook
 	selected := make([]index.FileLookup, 0, len(all))
 	matched := make([]bool, len(wanted))
 	for _, f := range all {
+		// 版本里的条目路径同样按平台规范化后再比较：Windows 备份/外部
+		// 清单中可能出现 a\b，与用户传入的 a/b 必须视为同一路径。
+		entryPath, err := normalizeRelPath(f.Path)
+		if err != nil {
+			continue
+		}
 		for i, want := range wanted {
-			if f.Path == want || strings.HasPrefix(f.Path, want+"/") {
+			if entryPath == want || strings.HasPrefix(entryPath, want+"/") {
 				selected = append(selected, f)
 				matched[i] = true
 				break
@@ -463,6 +475,9 @@ type restoreRun struct {
 	cache *blockQueryCache
 
 	lastLog time.Time
+
+	suppressedWarnings int
+	suppressedErrors   int
 }
 
 // dirMeta 是待恢复的目录元数据。文件写完后按深度从深到浅应用，避免写文件
@@ -520,8 +535,13 @@ func (r *restoreRun) info(format string, args ...any) {
 	}
 }
 
-// warnf 记录一条警告并写 WARN 日志。
+// warnf 记录一条警告并写 WARN 日志；超过上限后只累计计数，由
+// flushSuppressed 统一输出汇总，避免日志与报告无限增长。
 func (r *restoreRun) warnf(format string, args ...any) {
+	if len(r.report.Warnings) >= maxReportItems {
+		r.suppressedWarnings++
+		return
+	}
 	msg := fmt.Sprintf(format, args...)
 	r.report.Warnings = append(r.report.Warnings, msg)
 	if r.log != nil {
@@ -529,12 +549,38 @@ func (r *restoreRun) warnf(format string, args ...any) {
 	}
 }
 
-// errorf 记录一条文件级错误并写 ERROR 日志。
+// errorf 记录一条文件级错误并写 ERROR 日志；超过上限后只累计计数。
 func (r *restoreRun) errorf(format string, args ...any) {
+	if len(r.report.Errors) >= maxReportItems {
+		r.suppressedErrors++
+		return
+	}
 	msg := fmt.Sprintf(format, args...)
 	r.report.Errors = append(r.report.Errors, msg)
 	if r.log != nil {
 		r.log.Error("%s", msg)
+	}
+}
+
+// flushSuppressed 把被截断的警告/错误以一条提示追加到报告，并写汇总日志。
+func (r *restoreRun) flushSuppressed() {
+	if r.suppressedWarnings > 0 {
+		r.report.Warnings = append(r.report.Warnings,
+			fmt.Sprintf("另有 %d 条警告未显示（仅保留前 %d 条，详见日志）",
+				r.suppressedWarnings, maxReportItems))
+		if r.log != nil {
+			r.log.Warn("恢复警告过多：%d 条未进入报告（仅保留前 %d 条）",
+				r.suppressedWarnings, maxReportItems)
+		}
+	}
+	if r.suppressedErrors > 0 {
+		r.report.Errors = append(r.report.Errors,
+			fmt.Sprintf("另有 %d 条错误未显示（仅保留前 %d 条，详见日志）",
+				r.suppressedErrors, maxReportItems))
+		if r.log != nil {
+			r.log.Error("恢复错误过多：%d 条未进入报告（仅保留前 %d 条）",
+				r.suppressedErrors, maxReportItems)
+		}
 	}
 }
 

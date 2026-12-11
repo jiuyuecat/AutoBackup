@@ -1,7 +1,6 @@
 package volume
 
 import (
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -147,35 +146,6 @@ func TestValidName(t *testing.T) {
 	for _, name := range invalid {
 		if ValidName(name) {
 			t.Errorf("ValidName(%q) = true，期望 false", name)
-		}
-	}
-}
-
-func TestSafePath(t *testing.T) {
-	target := t.TempDir()
-
-	block := "task_b0123456789abcdef0123456789abcdef.dblock.zip"
-	got, err := SafePath(target, block)
-	if err != nil {
-		t.Fatalf("SafePath(%q) 失败: %v", block, err)
-	}
-	want := filepath.Join(target, DirBlocks, block)
-	if got != want {
-		t.Errorf("SafePath(%q) = %q，期望 %q", block, got, want)
-	}
-
-	list := "task_20261208_030405_2.dlist.zip"
-	got, err = SafePath(target, list)
-	if err != nil {
-		t.Fatalf("SafePath(%q) 失败: %v", list, err)
-	}
-	if want := filepath.Join(target, list); got != want {
-		t.Errorf("SafePath(%q) = %q，期望 %q", list, got, want)
-	}
-
-	for _, name := range []string{"", "..", "../evil.dlist.zip", `dblock\x.dblock.zip`, "x:y.dlist.zip"} {
-		if _, err := SafePath(target, name); err == nil {
-			t.Errorf("SafePath(%q) 应返回错误", name)
 		}
 	}
 }

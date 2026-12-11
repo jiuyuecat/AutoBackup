@@ -1,4 +1,4 @@
-# 构建前端并交叉编译 Windows/Linux amd64 两个产物。
+# 构建前端并交叉编译 Windows/Linux x64 两个产物。
 # 用法: powershell -File scripts/build.ps1 [-SkipWeb]
 param(
     [switch]$SkipWeb
@@ -38,14 +38,14 @@ New-Item -ItemType Directory -Force -Path bin | Out-Null
 
 $env:CGO_ENABLED = "0"
 
-Write-Host "==> Windows amd64"
+Write-Host "==> Windows x64"
 $env:GOOS = "windows"; $env:GOARCH = "amd64"
-go build -trimpath -ldflags $ldflags -o bin/autobackup_windows_amd64.exe ./cmd/autobackup
+go build -trimpath -ldflags $ldflags -o bin/autobackup_win_x64.exe ./cmd/autobackup
 if ($LASTEXITCODE -ne 0) { throw "Windows 构建失败" }
 
-Write-Host "==> Linux amd64"
+Write-Host "==> Linux x64"
 $env:GOOS = "linux"; $env:GOARCH = "amd64"
-go build -trimpath -ldflags $ldflags -o bin/autobackup_linux_amd64 ./cmd/autobackup
+go build -trimpath -ldflags $ldflags -o bin/autobackup_linux_x64 ./cmd/autobackup
 if ($LASTEXITCODE -ne 0) { throw "Linux 构建失败" }
 
-Write-Host "==> 完成: bin/autobackup_windows_amd64.exe, bin/autobackup_linux_amd64"
+Write-Host "==> 完成: bin/autobackup_win_x64.exe, bin/autobackup_linux_x64"

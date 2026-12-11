@@ -19,6 +19,8 @@ func (r *restoreRun) updateActive(current string) {
 		BytesDone:   r.bytesDone + r.curBytes,
 		CurrentFile: current,
 		OutputPath:  r.root,
+		// 恢复时读取备份与写入目标大致同量，写速率直接用已恢复字节数。
+		BytesWritten: r.bytesDone + r.curBytes,
 	})
 }
 

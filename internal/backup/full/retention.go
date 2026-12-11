@@ -35,6 +35,16 @@ func (e *Engine) Cleanup(ctx context.Context, task config.Task) error {
 		return err
 	}
 
+	lock, acquired, err := e.acquireTaskLock(task.ID)
+	if err != nil {
+		return err
+	}
+	if !acquired {
+		e.warn("[%s] 任务锁被其他实例占用，跳过启动清理", task.ID)
+		return nil
+	}
+	defer e.releaseTaskLock(lock)
+
 	info, err := os.Stat(task.TargetPath)
 	if err != nil {
 		if os.IsNotExist(err) {

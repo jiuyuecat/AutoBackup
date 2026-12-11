@@ -287,13 +287,16 @@ export function validateForm(form: TaskForm): ValidationResult {
     errors.compression_level = '压缩级别必须是 1-9 的整数'
   }
 
-  const blocksize = Number(form.blocksize_mb)
-  if (!Number.isFinite(blocksize) || blocksize <= 0) {
-    errors.blocksize = '块大小必须大于 0'
-  }
-  const dblock = Number(form.dblock_mb)
-  if (!Number.isFinite(dblock) || dblock <= 0) {
-    errors.dblock_size = '数据卷大小必须大于 0'
+  // 块大小/数据卷只在增量任务的第二步展示，full 任务不生成可见错误。
+  if (form.type === 'incremental') {
+    const blocksize = Number(form.blocksize_mb)
+    if (!Number.isFinite(blocksize) || blocksize <= 0) {
+      errors.blocksize = '块大小必须大于 0'
+    }
+    const dblock = Number(form.dblock_mb)
+    if (!Number.isFinite(dblock) || dblock <= 0) {
+      errors.dblock_size = '数据卷大小必须大于 0'
+    }
   }
 
   if (form.source_path.trim() === '') {
@@ -328,26 +331,30 @@ export function validateForm(form: TaskForm): ValidationResult {
     }
   }
 
-  const keepCount = Number(form.keep_count)
-  if (!Number.isInteger(keepCount) || keepCount < 0) {
-    errors.keep_count = '保留份数必须是大于等于 0 的整数'
-  }
-  const keepVersions = Number(form.keep_versions)
-  if (!Number.isInteger(keepVersions) || keepVersions < 0) {
-    errors.keep_versions = '保留版本数必须是大于等于 0 的整数'
-  }
-  const keepTime = form.keep_time.trim()
-  if (keepTime !== '' && !KEEP_TIME_PATTERN.test(keepTime)) {
-    errors.keep_time = '保留时间格式应为 Nm、Nh 或 Nd，例如 30d'
+  // 保留策略同样按任务类型校验，隐藏字段不产生不可见错误。
+  if (form.type === 'full') {
+    const keepCount = Number(form.keep_count)
+    if (!Number.isInteger(keepCount) || keepCount < 0) {
+      errors.keep_count = '保留份数必须是大于等于 0 的整数'
+    }
+  } else {
+    const keepVersions = Number(form.keep_versions)
+    if (!Number.isInteger(keepVersions) || keepVersions < 0) {
+      errors.keep_versions = '保留版本数必须是大于等于 0 的整数'
+    }
+    const keepTime = form.keep_time.trim()
+    if (keepTime !== '' && !KEEP_TIME_PATTERN.test(keepTime)) {
+      errors.keep_time = '保留时间格式应为 Nm、Nh 或 Nd，例如 30d'
+    }
   }
 
+  return { errors, firstStep: firstStepOf(errors) }
+}
+
+function firstStepOf(errors: FieldErrors): number {
   const fields = Object.keys(errors)
-  const firstStep =
-    fields.length === 0
-      ? 0
-      : fields.reduce((min, field) => Math.min(min, stepForField(field)), 3)
-
-  return { errors, firstStep }
+  if (fields.length === 0) return 0
+  return fields.reduce((min, field) => Math.min(min, stepForField(field)), 3)
 }
 
 function isBlankValue(value: unknown): boolean {
@@ -391,20 +398,63 @@ function isBlankField(form: TaskForm, field: string): boolean {
   }
 }
 
+/** 当前任务类型下不会渲染的字段；切换类型时要清掉它们的旧错误。 */
+export function hiddenFieldsForType(type: TaskType): string[] {
+  return type === 'full'
+    ? ['blocksize', 'dblock_size', 'keep_versions', 'keep_time']
+    : ['keep_count']
+}
+
+function validPositive(value: number): boolean {
+  return Number.isFinite(value) && value > 0
+}
+
+function validNonNegativeInteger(value: number): boolean {
+  return Number.isInteger(Number(value)) && Number(value) >= 0
+}
+
 /**
- * 实时校验：过滤掉“空字段”的必填错误，只保留用户已经填入但格式不合法的
- * 问题。这样空表不会提前飘红，输入中文任务 ID 等错误会立即标红。
+ * 切换任务类型后把隐藏字段修正为合法默认值，避免 payload 带着旧的非法值
+ * 被服务端拒绝，而错误字段在 UI 上又不可见。
  */
-export function validateLiveForm(form: TaskForm): ValidationResult {
-  const result = validateForm(form)
+export function sanitizeTypeSpecificFields(form: TaskForm): string[] {
+  const defaults = emptyForm()
+  const fixed: string[] = []
+  if (form.type === 'full') {
+    const blocksize = Number(form.blocksize_mb)
+    if (!validPositive(blocksize)) {
+      form.blocksize_mb = defaults.blocksize_mb
+      fixed.push('blocksize')
+    }
+    const dblock = Number(form.dblock_mb)
+    if (!validPositive(dblock)) {
+      form.dblock_mb = defaults.dblock_mb
+      fixed.push('dblock_size')
+    }
+    if (!validNonNegativeInteger(form.keep_versions)) {
+      form.keep_versions = defaults.keep_versions
+      fixed.push('keep_versions')
+    }
+    const keepTime = form.keep_time.trim()
+    if (keepTime !== '' && !KEEP_TIME_PATTERN.test(keepTime)) {
+      form.keep_time = defaults.keep_time
+      fixed.push('keep_time')
+    }
+  } else if (!validNonNegativeInteger(form.keep_count)) {
+    form.keep_count = defaults.keep_count
+    fixed.push('keep_count')
+  }
+  return fixed
+}
+
+/**
+ * 实时校验：从全量错误中过滤掉“空字段”的必填错误，只保留用户已经填入但
+ * 格式不合法的问题。调用方复用同一个 allErrors，避免重复执行 validateForm。
+ */
+export function liveErrorsFor(form: TaskForm, allErrors: FieldErrors): FieldErrors {
   const errors: FieldErrors = {}
-  for (const [field, message] of Object.entries(result.errors)) {
+  for (const [field, message] of Object.entries(allErrors)) {
     if (!isBlankField(form, field)) errors[field] = message
   }
-  const fields = Object.keys(errors)
-  const firstStep =
-    fields.length === 0
-      ? 0
-      : fields.reduce((min, field) => Math.min(min, stepForField(field)), 3)
-  return { errors, firstStep }
+  return errors
 }

@@ -23,12 +23,13 @@ func Run(_ string, run func(ctx context.Context) error) error {
 }
 
 // Install 在非 Windows 系统上不可用。Linux 请使用 deploy/autobackup.service
-// 与 systemctl 安装为系统服务。
+// 与 systemctl 安装为系统服务。当前 cmd 入口不调用该函数，仅测试覆盖。
 func Install(_, _, _, _ string) error {
 	return fmt.Errorf("Windows 服务安装仅在 Windows 支持；Linux 请使用 deploy/autobackup.service 与 systemctl: %w", ErrUnsupported)
 }
 
 // Uninstall 在非 Windows 系统上不可用。Linux 请使用 systemctl 卸载服务。
+// 当前 cmd 入口不调用该函数，仅测试覆盖。
 func Uninstall(_ string) error {
 	return fmt.Errorf("Windows 服务卸载仅在 Windows 支持；Linux 请使用 systemctl disable --now autobackup: %w", ErrUnsupported)
 }

@@ -5,7 +5,7 @@ import StatusChart from '../components/StatusChart.vue'
 import type { IconName } from '../components/icons'
 import { fetchSystemStatus } from '../api/client'
 import type { ActiveProgress, SystemHistoryPoint, SystemStatus } from '../api/types'
-import { useAppStore } from '../stores/app'
+import { messageOf, useAppStore } from '../stores/app'
 import {
   formatBytes,
   formatSpeed,
@@ -66,6 +66,7 @@ interface ChartSeries {
 
 const status = ref<SystemStatus | null>(null)
 const history = ref<HistorySample[]>([])
+const loadError = ref('')
 
 let timer: number | undefined
 let disposed = false
@@ -301,6 +302,7 @@ async function loadStatus(): Promise<void> {
     const data = await fetchSystemStatus()
     if (disposed) return
     status.value = data
+    loadError.value = ''
     // 服务端每秒采样并保留最近 5 分钟：切到后台、刷新页面或重新打开网页后，
     // 直接用完整历史回填图表，不再依赖浏览器定时器是否被节流。
     if (data.history.length > 0) {
@@ -323,8 +325,11 @@ async function loadStatus(): Promise<void> {
       ...history.value.filter((item) => now - item.time <= HISTORY_WINDOW_MS),
       sample,
     ]
-  } catch {
-    // 顶部连接状态已提示断线；保留上一次采样继续展示。
+  } catch (err) {
+    if (!disposed) {
+      // 保留上一次采样，同时明确提示数据已停止更新。
+      loadError.value = messageOf(err)
+    }
   } finally {
     inFlight = false
   }
@@ -348,6 +353,11 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="system-page">
+    <div v-if="loadError" class="inline-banner" role="alert">
+      系统状态刷新失败：{{ loadError }}。当前显示的是最近一次成功数据。
+      <button type="button" class="link-btn" @click="loadStatus">重试</button>
+    </div>
+
     <section class="sys-stats" aria-label="系统状态概览">
       <article
         v-for="stat in stats"

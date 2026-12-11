@@ -3,7 +3,6 @@ package volume
 import (
 	"archive/zip"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 
@@ -78,38 +77,4 @@ func readManifest(zr *zip.Reader, path, wantType string) (Manifest, error) {
 	return manifest, nil
 }
 
-// ReadBlock 从 dblock 中按条目名读取一个块，并重新计算 SHA256 校验内容。
-//
-// 条目缺失、zip 损坏或哈希不一致都返回中文错误，调用方（恢复流程）
-// 应把该文件标记为失败而不是静默使用损坏数据。
-func ReadBlock(path, hash string) ([]byte, error) {
-	if hash == "" {
-		return nil, errors.New("块哈希不能为空")
-	}
-
-	zr, err := openZip(path, "数据卷")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = zr.Close() }()
-
-	var entry *zip.File
-	for _, file := range zr.File {
-		if file.Name == hash {
-			entry = file
-			break
-		}
-	}
-	if entry == nil {
-		return nil, fmt.Errorf("数据卷 %s 中缺少块 %s", path, hash)
-	}
-
-	data, err := readZipEntry(entry)
-	if err != nil {
-		return nil, err
-	}
-	if actual := core.HashBase64(data); actual != hash {
-		return nil, fmt.Errorf("数据卷 %s 的块 %s 校验失败：实际哈希 %s", path, hash, actual)
-	}
-	return data, nil
-}
+// readManifest 读取 manifest.json 并校验格式与卷类型。

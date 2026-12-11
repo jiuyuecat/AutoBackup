@@ -7,8 +7,8 @@
 
 | 平台 | 产物 | 说明 |
 |---|---|---|
-| Windows amd64 | `bin/autobackup_windows_amd64.exe` | 单文件，无额外 DLL |
-| Linux amd64 | `bin/autobackup_linux_amd64` | 静态链接（CGO_ENABLED=0），无系统依赖 |
+| Windows x64 | `bin/autobackup_win_x64.exe` | 单文件，无额外 DLL |
+| Linux x64 | `bin/autobackup_linux_x64` | 静态链接（CGO_ENABLED=0），无系统依赖 |
 
 - 数据目录默认是可执行文件同级目录；生产环境建议用 `--data-dir` 指定独立目录。
 - 数据目录包含：`backupd.db`（任务/设置/运行历史）、`index/`（增量索引库）、`locks/`、`logs/`、`backupd.lock`（单实例锁）。
@@ -19,14 +19,14 @@
 
 ```bash
 # 使用默认 0.0.0.0:8234
-./autobackup_linux_amd64 --data-dir=/var/lib/autobackup
+./autobackup_linux_x64 --data-dir=/var/lib/autobackup
 # 仅本机
-./autobackup_linux_amd64 --data-dir=/var/lib/autobackup --listen=127.0.0.1:8234
+./autobackup_linux_x64 --data-dir=/var/lib/autobackup --listen=127.0.0.1:8234
 # 自定义端口
-./autobackup_linux_amd64 --data-dir=/var/lib/autobackup --listen=0.0.0.0:9000
+./autobackup_linux_x64 --data-dir=/var/lib/autobackup --listen=0.0.0.0:9000
 
-autobackup_windows_amd64.exe --data-dir=C:\ProgramData\AutoBackup
-autobackup_windows_amd64.exe --data-dir=C:\ProgramData\AutoBackup --listen=127.0.0.1:8234
+autobackup_win_x64.exe --data-dir=C:\ProgramData\AutoBackup
+autobackup_win_x64.exe --data-dir=C:\ProgramData\AutoBackup --listen=127.0.0.1:8234
 ```
 
 `--version` 输出版本、提交、构建时间与平台。
@@ -35,12 +35,12 @@ autobackup_windows_amd64.exe --data-dir=C:\ProgramData\AutoBackup --listen=127.0
 
 ### 2.1 命令行运行
 
-1. 解压/复制 `autobackup_windows_amd64.exe` 到目标目录（如 `C:\Program Files\AutoBackup\`）。
+1. 解压/复制 `autobackup_win_x64.exe` 到目标目录（如 `C:\Program Files\AutoBackup\`）。
 2. 创建数据目录（如 `C:\ProgramData\AutoBackup\`），确保运行账户可读写。
 3. 运行：
 
 ```powershell
-.\autobackup_windows_amd64.exe --data-dir="C:\ProgramData\AutoBackup"
+.\autobackup_win_x64.exe --data-dir="C:\ProgramData\AutoBackup"
 ```
 
 4. 启动日志会输出访问地址（本机 `http://127.0.0.1:8234/`；局域网地址会自动识别并显示实际 IP）；程序不会自动打开浏览器，请手动访问。
@@ -50,7 +50,7 @@ autobackup_windows_amd64.exe --data-dir=C:\ProgramData\AutoBackup --listen=127.0
 管理员 PowerShell：
 
 ```powershell
-.\scripts\install-service.ps1 -ExePath "C:\Program Files\AutoBackup\autobackup_windows_amd64.exe" -DataDir "C:\ProgramData\AutoBackup"
+.\scripts\install-service.ps1 -ExePath "C:\Program Files\AutoBackup\autobackup_win_x64.exe" -DataDir "C:\ProgramData\AutoBackup"
 Get-Service AutoBackup
 Start-Service AutoBackup
 ```
@@ -83,7 +83,7 @@ Restart-Service AutoBackup
 ```bash
 sudo useradd --system --home /var/lib/autobackup --shell /usr/sbin/nologin autobackup
 sudo install -d -m 0750 -o autobackup -g autobackup /var/lib/autobackup
-sudo install -m 0755 autobackup_linux_amd64 /usr/local/bin/autobackup
+sudo install -m 0755 autobackup_linux_x64 /usr/local/bin/autobackup
 ```
 
 备份目标目录必须对 `autobackup` 用户可写；如果目标在外部磁盘，请先挂载并设置权限。
@@ -113,7 +113,7 @@ unit 默认：
 
 ```bash
 sudo systemctl stop autobackup
-sudo install -m 0755 autobackup_linux_amd64 /usr/local/bin/autobackup
+sudo install -m 0755 autobackup_linux_x64 /usr/local/bin/autobackup
 sudo systemctl start autobackup
 ```
 
@@ -188,4 +188,4 @@ GOOS=windows GOARCH=amd64 go build ./...
 GOOS=linux   GOARCH=amd64 go build ./...
 ```
 
-发布产物为 `bin/autobackup_windows_amd64.exe` 与 `bin/autobackup_linux_amd64`，附 `deploy/` 下的 unit 与安装说明。
+发布产物为 `bin/autobackup_win_x64.exe` 与 `bin/autobackup_linux_x64`，附 `deploy/` 下的 unit 与安装说明。

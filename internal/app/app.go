@@ -34,7 +34,7 @@ type Options struct {
 	DataDir string
 	// Listen 非空时覆盖数据库中的 web.host/web.port。
 	Listen string
-	// Console 为 true 时把日志同时输出到标准输出，并在启动后按设置自动打开浏览器。
+	// Console 为 true 时把日志同时输出到标准输出；v1 不自动打开浏览器。
 	// Windows 服务模式必须为 false，避免写无效控制台。
 	Console bool
 }
@@ -112,7 +112,11 @@ func Run(ctx context.Context, opts Options) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	engine := full.New(full.Options{Log: logger, Bus: bus})
+	engine := full.New(full.Options{
+		Log:     logger,
+		Bus:     bus,
+		LockDir: filepath.Join(dataDir, "locks"),
+	})
 	pipeline := incr.New(incr.Options{
 		IndexDir: filepath.Join(dataDir, "index"),
 		LockDir:  filepath.Join(dataDir, "locks"),
@@ -121,7 +125,8 @@ func Run(ctx context.Context, opts Options) error {
 	})
 	cleanupFullTasks(runCtx, store, engine, logger)
 	reconcileIncrementalTasks(runCtx, store, dataDir, logger)
-	runner := newBackupRunner(store, engine, pipeline, filepath.Join(dataDir, "index"), logger)
+	runner := newBackupRunner(store, engine, pipeline, filepath.Join(dataDir, "index"),
+		filepath.Join(dataDir, "locks"), logger, bus)
 	sched := scheduler.New(scheduler.Options{
 		Store:  store,
 		Log:    logger,
@@ -131,12 +136,17 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("启动调度器失败: %w", err)
 	}
 
+	// 恢复与校验/修复管理器互相检查活动任务；用闭包避免包之间循环依赖。
+	var repairMgr *repairjob.Manager
 	restoreMgr := restorejob.New(restorejob.Options{
 		DataDir: dataDir,
 		Store:   store,
 		Sched:   sched,
 		Log:     logger,
 		Bus:     bus,
+		RepairActive: func(taskID string) bool {
+			return repairMgr != nil && repairMgr.ActiveTask(taskID)
+		},
 	})
 	if err := restoreMgr.Start(runCtx); err != nil {
 		cancel()
@@ -144,11 +154,13 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("启动恢复管理器失败: %w", err)
 	}
 
-	repairMgr := repairjob.New(repairjob.Options{
-		DataDir: dataDir,
-		Store:   store,
-		Sched:   sched,
-		Log:     logger,
+	repairMgr = repairjob.New(repairjob.Options{
+		DataDir:       dataDir,
+		Store:         store,
+		Sched:         sched,
+		Log:           logger,
+		Bus:           bus,
+		RestoreActive: restoreMgr.ActiveTask,
 	})
 	if err := repairMgr.Start(runCtx); err != nil {
 		cancel()

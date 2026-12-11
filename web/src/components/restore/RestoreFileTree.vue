@@ -17,6 +17,8 @@ const emit = defineEmits<{
 }>()
 
 const PAGE_SIZE = 200
+/** 服务端单次 limit 上限为 1000；根目录首屏按这个粒度循环拉取全部直接子项。 */
+const ROOT_ALL_LIMIT = 1000
 
 interface TreeNode {
   path: string
@@ -30,6 +32,8 @@ interface TreeNode {
   error: string
   fetched: number
   total: number
+  /** 当前目录下所有层级的记录总数；只在根节点展示。 */
+  recordsTotal: number
   children: TreeNode[]
 }
 
@@ -53,13 +57,11 @@ const root = reactive<TreeNode>({
   error: '',
   fetched: 0,
   total: 0,
+  recordsTotal: 0,
   children: [],
 })
 
 const selectedSet = computed(() => new Set(props.selectedPaths))
-const rootHasMore = computed(
-  () => root.loaded && !root.loading && root.children.length > 0 && root.fetched < root.total,
-)
 
 function cleanPath(value: string): string {
   return value.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '')
@@ -78,6 +80,7 @@ function emptyNode(path: string, name: string, type: RestoreEntryType): TreeNode
     error: '',
     fetched: 0,
     total: 0,
+    recordsTotal: 0,
     children: [],
   }
 }
@@ -138,7 +141,11 @@ function mergeChildren(existing: TreeNode[], incoming: TreeNode[]): TreeNode[] {
   return sortNodes([...byPath.values()])
 }
 
-async function loadNode(node: TreeNode, reset: boolean): Promise<void> {
+async function loadNode(
+  node: TreeNode,
+  reset: boolean,
+  limit: number = PAGE_SIZE,
+): Promise<void> {
   if (node.loading) return
   if (!reset && !(node.fetched < node.total)) return
   node.loading = true
@@ -149,7 +156,7 @@ async function loadNode(node: TreeNode, reset: boolean): Promise<void> {
       version: props.versionId,
       path: node.path,
       offset,
-      limit: PAGE_SIZE,
+      limit,
     })
     const incoming = buildChildren(node.path, page.files)
     if (reset) {
@@ -160,11 +167,24 @@ async function loadNode(node: TreeNode, reset: boolean): Promise<void> {
     node.fetched =
       page.files.length === 0 ? page.total : Math.min(page.total, offset + page.files.length)
     node.total = page.total
+    node.recordsTotal = page.records_total
     node.loaded = true
   } catch (err) {
     node.error = messageOf(err)
   } finally {
     node.loading = false
+  }
+}
+
+/** 首屏重置加载根目录，再按服务端上限循环补齐，直到所有直接子项都加载完。 */
+async function loadAllRoot(): Promise<void> {
+  if (root.loading) return
+  await loadNode(root, true, ROOT_ALL_LIMIT)
+  for (let guard = 0; guard < ROOT_ALL_LIMIT && root.fetched < root.total; guard += 1) {
+    if (root.error !== '') return
+    const before = root.fetched
+    await loadNode(root, false, ROOT_ALL_LIMIT)
+    if (root.error !== '' || root.fetched === before) return
   }
 }
 
@@ -179,6 +199,10 @@ function toggleExpand(node: TreeNode): void {
 }
 
 function retryNode(node: TreeNode): void {
+  if (node === root) {
+    void loadAllRoot()
+    return
+  }
   void loadNode(node, !node.loaded)
 }
 
@@ -208,10 +232,10 @@ function toggleSelect(node: TreeNode): void {
   emitSelection(next)
 }
 
-function removePath(path: string): void {
-  const next = new Set(props.selectedPaths)
-  next.delete(path)
-  emitSelection(next)
+/** 选择根目录全部直接子项；目录路径已覆盖其子树，无需递归加载。 */
+function selectAll(): void {
+  if (root.loading || root.children.length === 0) return
+  emitSelection(new Set(root.children.map((node) => node.path)))
 }
 
 function clearSelection(): void {
@@ -247,7 +271,7 @@ const rows = computed<TreeRow[]>(() => {
 })
 
 onMounted(() => {
-  void loadNode(root, true)
+  void loadAllRoot()
 })
 </script>
 
@@ -255,10 +279,17 @@ onMounted(() => {
   <div class="restore-tree-block">
     <div class="tree-toolbar">
       <span class="hint">
-        已选 {{ selectedPaths.length }} 项
-        <template v-if="root.total">· 本版本共 {{ root.total }} 条记录</template>
+        共 {{ root.recordsTotal }} 条记录，已选 {{ selectedPaths.length }} 项
       </span>
       <div class="toolbar">
+        <button
+          type="button"
+          class="link-btn"
+          :disabled="root.loading || root.children.length === 0"
+          @click="selectAll"
+        >
+          选择全部
+        </button>
         <button
           v-if="selectedPaths.length > 0"
           type="button"
@@ -361,31 +392,6 @@ onMounted(() => {
           </button>
         </div>
       </template>
-    </div>
-
-    <div v-if="rootHasMore" class="tree-more-row">
-      <button type="button" class="btn btn-sm btn-ghost" :disabled="root.loading" @click="loadNode(root, false)">
-        加载更多根条目（{{ root.fetched }} / {{ root.total }}）
-      </button>
-    </div>
-
-    <div v-if="selectedPaths.length > 0" class="tree-selection">
-      <div class="chips">
-        <span v-for="path in selectedPaths.slice(0, 12)" :key="path" class="chip">
-          <span class="chip-text" :title="path">{{ path }}</span>
-          <button
-            type="button"
-            class="chip-remove"
-            :aria-label="`移除 ${path}`"
-            @click="removePath(path)"
-          >
-            ×
-          </button>
-        </span>
-        <span v-if="selectedPaths.length > 12" class="hint">
-          等 {{ selectedPaths.length }} 项
-        </span>
-      </div>
     </div>
   </div>
 </template>

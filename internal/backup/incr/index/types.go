@@ -43,12 +43,6 @@ type FileLookup struct {
 	LinkTarget string
 }
 
-// FileSetEntry 把版本与文件关联起来。
-type FileSetEntry struct {
-	FileSetID int64
-	FileID    int64
-}
-
 // BlockSet 是文件内容的块序列（按 full_hash + length 去重）。
 type BlockSet struct {
 	ID       int64
@@ -97,7 +91,6 @@ type BlockSetBlock struct {
 
 // DeletedBlock 记录已从 block 表移除、仍存在于旧卷中的块。
 type DeletedBlock struct {
-	ID       int64
 	Hash     string
 	Size     int64
 	VolumeID int64

@@ -105,6 +105,7 @@ func (m *Manager) executeCleanup(ctx context.Context, entry *jobEntry) jobOutcom
 		DB:             db,
 		Mode:           entry.cleanupMode,
 		Names:          entry.names,
+		Others:         entry.others,
 		AllowProtected: entry.allowDList,
 		Now:            m.now,
 		Log:            m.log,

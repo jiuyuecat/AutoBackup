@@ -3,7 +3,7 @@ import AppIcon from './AppIcon.vue'
 
 const props = withDefaults(
   defineProps<{
-    steps: { key: string; label: string; desc?: string }[]
+    steps: { key: string; label: string }[]
     current: number
     states?: ('idle' | 'done' | 'error')[]
     disabled?: boolean

@@ -1,28 +1,50 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
+import type { ProxyOptions } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { mockApiPlugin } from './dev/mock-api.ts'
 
 // 构建产物固定写入 web/dist，由 Go 的 go:embed all:dist 打包。
 // base 使用 "/"，因为程序总是从 Web 根路径提供静态资源。
-export default defineConfig({
-  base: '/',
-  plugins: [vue(), mockApiPlugin()],
-  // About 页面展示前端构建时间；由构建时注入，避免运行时伪造。
-  define: {
-    __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
-  },
-  build: {
-    outDir: 'dist',
-    emptyOutDir: true,
-  },
-  server: {
-    host: '127.0.0.1',
-    port: 5173,
-    strictPort: true,
-  },
-  preview: {
-    host: '127.0.0.1',
-    port: 4173,
-    strictPort: true,
-  },
+//
+// mock 默认启用，保证 `npm run dev` / `npm run preview` 可独立验收；
+// 设置 AUTOBACKUP_MOCK_API=0 可关闭 mock，并把 /api 代理到
+// AUTOBACKUP_API_PROXY（默认 http://127.0.0.1:8234 的真实后端）。
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '')
+  const rawMock = (env.AUTOBACKUP_MOCK_API ?? '').toLowerCase()
+  const mockEnabled = rawMock !== '0' && rawMock !== 'false'
+  const apiTarget = env.AUTOBACKUP_API_PROXY || 'http://127.0.0.1:8234'
+  const proxy: Record<string, ProxyOptions> | undefined = mockEnabled
+    ? undefined
+    : {
+        '/api': {
+          target: apiTarget,
+          changeOrigin: true,
+        },
+      }
+
+  return {
+    base: '/',
+    plugins: [vue(), ...(mockEnabled ? [mockApiPlugin()] : [])],
+    // About 页面展示前端构建时间；由构建时注入，避免运行时伪造。
+    define: {
+      __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
+    },
+    build: {
+      outDir: 'dist',
+      emptyOutDir: true,
+    },
+    server: {
+      host: '127.0.0.1',
+      port: 5173,
+      strictPort: true,
+      ...(proxy === undefined ? {} : { proxy }),
+    },
+    preview: {
+      host: '127.0.0.1',
+      port: 4173,
+      strictPort: true,
+      ...(proxy === undefined ? {} : { proxy }),
+    },
+  }
 })

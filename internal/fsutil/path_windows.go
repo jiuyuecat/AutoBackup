@@ -98,3 +98,18 @@ func LongPath(path string) string {
 	}
 	return longPathPrefix + p
 }
+
+// caseSensitivityKey 返回大小写探测的缓存键：卷 + 完整目录路径。
+// Windows 26 目录可单独启用大小写敏感，不能只按卷共享探测结果。
+func caseSensitivityKey(path string) (string, bool) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", false
+	}
+	abs = filepath.Clean(abs)
+	volume := strings.ToLower(filepath.VolumeName(abs))
+	if volume == "" {
+		return strings.ToLower(abs), true
+	}
+	return strings.ToLower(volume + "\x00" + abs), true
+}

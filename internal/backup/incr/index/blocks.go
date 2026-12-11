@@ -55,19 +55,6 @@ func (q *Queries) GetBlockSet(ctx context.Context, id int64) (*BlockSet, error) 
 	return bs, nil
 }
 
-// DeleteBlockSet 删除块序列；blocksetentry 与 blocklisthash 依赖外键级联
-// 删除。块序列不存在时返回 ErrNotFound。
-func (q *Queries) DeleteBlockSet(ctx context.Context, id int64) error {
-	res, err := q.q.ExecContext(ctx, `DELETE FROM blockset WHERE id = ?`, id)
-	if err != nil {
-		return fmt.Errorf("删除块序列 %d 失败: %w", id, err)
-	}
-	if err := checkAffected(res, fmt.Sprintf("块序列 %d", id)); err != nil {
-		return err
-	}
-	return nil
-}
-
 func scanBlockSet(scanner interface{ Scan(dest ...any) error }) (*BlockSet, error) {
 	var bs BlockSet
 	if err := scanner.Scan(&bs.ID, &bs.Length, &bs.FullHash); err != nil {
@@ -230,6 +217,29 @@ func (q *Queries) UpdateBlockVolume(ctx context.Context, blockID, volumeID int64
 	return nil
 }
 
+// BlockVolumeUpdate 是一条块→目标卷的映射，供小卷合并时批量改写块归属。
+type BlockVolumeUpdate struct {
+	BlockID  int64
+	VolumeID int64
+}
+
+// UpdateBlockVolumes 在当前 Queries/Tx 的上下文中批量迁移块到新卷；updates
+// 为空时直接返回 nil。这里不新开事务：需要多条更新原子生效时，调用方应先
+// DB.Begin，再在返回的 Tx 上调用本方法。块不存在时按 UpdateBlockVolume 的
+// ErrNotFound 语义返回，已执行的更新由调用方决定是否回滚。
+func (q *Queries) UpdateBlockVolumes(ctx context.Context, updates []BlockVolumeUpdate) error {
+	for _, u := range updates {
+		res, err := q.q.ExecContext(ctx, `UPDATE block SET volume_id = ? WHERE id = ?`, u.VolumeID, u.BlockID)
+		if err != nil {
+			return fmt.Errorf("批量迁移块 %d 到卷 %d 失败: %w", u.BlockID, u.VolumeID, err)
+		}
+		if err := checkAffected(res, fmt.Sprintf("块 %d", u.BlockID)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // DeleteBlock 删除块记录；块不存在时返回 ErrNotFound。仍被 blocksetentry
 // 引用时删除会失败。
 func (q *Queries) DeleteBlock(ctx context.Context, id int64) error {
@@ -241,6 +251,79 @@ func (q *Queries) DeleteBlock(ctx context.Context, id int64) error {
 		return err
 	}
 	return nil
+}
+
+// deleteBlocksBatchLimit 是批量删除块时单条 SQL 的最大 ID 数，远低于
+// SQLite 参数上限，也避免生成的 SQL 过长。
+const deleteBlocksBatchLimit = 500
+
+// DeleteBlocksByIDs 批量删除块记录，返回实际删除的行数。不存在的 ID 会被
+// 忽略；仍被 blocksetentry 引用时整批删除失败并回滚。调用方应只传入已确认
+// 无引用的块（见 ListUnreferencedBlocksByVolume）。
+func (q *Queries) DeleteBlocksByIDs(ctx context.Context, ids []int64) (int64, error) {
+	unique := uniquePositiveIDs(ids)
+	var affected int64
+	for start := 0; start < len(unique); start += deleteBlocksBatchLimit {
+		end := start + deleteBlocksBatchLimit
+		if end > len(unique) {
+			end = len(unique)
+		}
+		placeholders, args := inPlaceholders(unique[start:end])
+		res, err := q.q.ExecContext(ctx,
+			`DELETE FROM block WHERE id IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return affected, fmt.Errorf("批量删除块失败: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return affected, fmt.Errorf("读取批量删除块的结果失败: %w", err)
+		}
+		affected += n
+	}
+	return affected, nil
+}
+
+// ListBlockVolumeNamesByFileSet 返回版本内文件依赖的 dblock 卷名：数据块
+// 经 blocksetentry 关联、blocklist 块经 blocklisthash.hash 关联到 block，
+// 再取 block.volume_id 对应的卷名。结果去重并按名称升序；只返回
+// type='blocks' 的卷。版本不存在或没有任何块引用时返回空切片。
+//
+// 用于运行前核对“上一版本依赖的卷是否仍在磁盘上”，不判断块内容是否损坏。
+func (q *Queries) ListBlockVolumeNamesByFileSet(ctx context.Context, fileSetID int64) ([]string, error) {
+	rows, err := q.q.QueryContext(ctx, `
+		SELECT v.name
+		FROM filesetentry e
+		JOIN filelookup f ON f.id = e.file_id
+		JOIN blocksetentry be ON be.blockset_id = f.blockset_id
+		JOIN block b ON b.id = be.block_id
+		JOIN remotevolume v ON v.id = b.volume_id
+		WHERE e.fileset_id = ? AND v.type = 'blocks'
+		UNION
+		SELECT v.name
+		FROM filesetentry e
+		JOIN filelookup f ON f.id = e.file_id
+		JOIN blocklisthash h ON h.blockset_id = f.blockset_id
+		JOIN block b ON b.hash = h.hash
+		JOIN remotevolume v ON v.id = b.volume_id
+		WHERE e.fileset_id = ? AND v.type = 'blocks'
+		ORDER BY name`, fileSetID, fileSetID)
+	if err != nil {
+		return nil, fmt.Errorf("查询版本 %d 依赖的数据卷失败: %w", fileSetID, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	names := make([]string, 0)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("读取版本 %d 依赖的数据卷失败: %w", fileSetID, err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取版本 %d 依赖的数据卷失败: %w", fileSetID, err)
+	}
+	return names, nil
 }
 
 // ListUnreferencedBlocks 返回既不被任何 blocksetentry 引用、也不匹配任何
@@ -293,7 +376,7 @@ const blockSetBatchLimit = 500
 // 三条查询，不会随文件数量增长。空块序列没有数据块，跳过 blocksetentry 查询。
 func (q *Queries) GetBlockSetContents(ctx context.Context, ids []int64) (map[int64]*BlockSetContent, error) {
 	contents := make(map[int64]*BlockSetContent)
-	unique := uniqueBlockSetIDs(ids)
+	unique := uniquePositiveIDs(ids)
 	if len(unique) == 0 {
 		return contents, nil
 	}
@@ -408,8 +491,8 @@ func (q *Queries) loadBlockSetContents(ctx context.Context, ids []int64, content
 	return nil
 }
 
-// uniqueBlockSetIDs 过滤非正数 ID 并去重，保持首次出现的顺序。
-func uniqueBlockSetIDs(ids []int64) []int64 {
+// uniquePositiveIDs 过滤非正数 ID 并去重，保持首次出现的顺序。
+func uniquePositiveIDs(ids []int64) []int64 {
 	seen := make(map[int64]struct{}, len(ids))
 	unique := make([]int64, 0, len(ids))
 	for _, id := range ids {

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -93,7 +92,7 @@ func fileHash(t *testing.T, path string) string {
 // assertTempClean 断言临时目录为空（目录本身可以存在）。
 func assertTempClean(t *testing.T, targetDir string) {
 	t.Helper()
-	tmpDir := filepath.Join(targetDir, ".tmp")
+	tmpDir := TempDir(targetDir)
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
 		if os.IsNotExist(err) {

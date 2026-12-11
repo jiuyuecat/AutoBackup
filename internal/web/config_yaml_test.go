@@ -282,6 +282,36 @@ func TestConfigImportAcceptsPlainContentType(t *testing.T) {
 	}
 }
 
+func TestConfigImportAppliesDefaults(t *testing.T) {
+	srv, store := newStoreEnv(t)
+	source := t.TempDir()
+	target := t.TempDir()
+	body := "version: 1\ntasks:\n" +
+		"  - id: yaml-defaults\n" +
+		"    name: YAML 默认值\n" +
+		"    type: incremental\n" +
+		"    source_path: " + source + "\n" +
+		"    target_path: " + target + "\n" +
+		"    schedule: \"02:00\"\n"
+	rec := doYAMLRequest(t, srv, http.MethodPost, "/api/config/import", body, "application/yaml")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	imported := decodeImport(t, rec)
+	if len(imported.Imported) != 1 || len(imported.Errors) != 0 {
+		t.Fatalf("导入结果 = %+v", imported)
+	}
+	task, err := store.GetTask(t.Context(), "yaml-defaults")
+	if err != nil {
+		t.Fatalf("读取导入任务失败: %v", err)
+	}
+	if !task.Enabled || task.CompressionLevel != defaultTaskCompressionLevel ||
+		task.Blocksize != defaultTaskBlocksize || task.DblockSize != defaultTaskDblockSize ||
+		task.ScheduleDays != defaultTaskScheduleDays {
+		t.Errorf("YAML 导入默认值未生效: %+v", task)
+	}
+}
+
 func TestConfigExportImportStoreUnavailable(t *testing.T) {
 	srv := New(Options{})
 	for _, tc := range []struct {

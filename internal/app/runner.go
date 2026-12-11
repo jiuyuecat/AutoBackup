@@ -17,8 +17,11 @@ import (
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/backup/incr/reconcile"
 	"autobackup/internal/backup/incr/retention"
+	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
+	"autobackup/internal/state"
 )
 
 // runHistoryTimeout 限制退出/取消时写运行历史的等待时间，避免数据库繁忙卡住进程退出。
@@ -31,11 +34,21 @@ type backupRunner struct {
 	engine   *full.Engine
 	pipeline *incr.Pipeline
 	indexDir string
+	lockDir  string
 	log      *logfile.Logger
+	bus      *state.Bus
 }
 
-func newBackupRunner(store *config.Store, engine *full.Engine, pipeline *incr.Pipeline, indexDir string, log *logfile.Logger) *backupRunner {
-	return &backupRunner{store: store, engine: engine, pipeline: pipeline, indexDir: indexDir, log: log}
+func newBackupRunner(store *config.Store, engine *full.Engine, pipeline *incr.Pipeline, indexDir, lockDir string, log *logfile.Logger, bus *state.Bus) *backupRunner {
+	return &backupRunner{
+		store:    store,
+		engine:   engine,
+		pipeline: pipeline,
+		indexDir: indexDir,
+		lockDir:  lockDir,
+		log:      log,
+		bus:      bus,
+	}
 }
 
 // RunTask 执行一次备份并写入运行历史；运行历史的写入失败不影响备份结果。
@@ -111,7 +124,42 @@ func (r *backupRunner) RunTask(ctx context.Context, task config.Task) error {
 	if err := r.store.UpdateRun(updateCtx, &history); err != nil {
 		r.log.Error("[%s] 更新运行历史失败: %v", task.ID, err)
 	}
+	r.publishOutcome(task, status, output, warnings, runErr)
 	return runErr
+}
+
+// publishOutcome 把一次备份的结束摘要、警告与计数写入共享状态。
+// 只在 RunTask 结束时调用一次；Bus 为 nil 时不写。
+func (r *backupRunner) publishOutcome(task config.Task, status, output string, warnings []string, runErr error) {
+	if r.bus == nil {
+		return
+	}
+	prefixed := make([]string, 0, len(warnings))
+	for _, warning := range warnings {
+		if strings.TrimSpace(warning) == "" {
+			continue
+		}
+		prefixed = append(prefixed, fmt.Sprintf("[%s] %s", task.ID, warning))
+	}
+
+	message := fmt.Sprintf("[%s] 完成", task.ID)
+	switch status {
+	case "no_changes":
+		message = fmt.Sprintf("[%s] 无变化，跳过新版本", task.ID)
+	case "cancelled":
+		message = fmt.Sprintf("[%s] 已取消", task.ID)
+	case "error":
+		message = fmt.Sprintf("[%s] 失败: %v", task.ID, runErr)
+	default:
+		if strings.TrimSpace(output) != "" {
+			message = fmt.Sprintf("[%s] 完成 — %s", task.ID, output)
+		}
+	}
+	errorCount := 0
+	if runErr != nil && status == "error" {
+		errorCount = 1
+	}
+	r.bus.PublishResult(message, prefixed, errorCount)
 }
 
 // cleanupFullTasks 在启动时对全量任务执行残留 .tmp 与 keep_count 清理。
@@ -184,6 +232,19 @@ func (r *backupRunner) applyIncrementalMaintenance(ctx context.Context, task con
 	if strings.TrimSpace(r.indexDir) == "" {
 		return
 	}
+	lock, acquired, err := r.acquireTaskLock(task.ID)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.log.Warn("[%s] 准备 retention/compact 任务锁失败: %v", task.ID, err)
+		}
+		return
+	}
+	if !acquired {
+		r.log.Warn("[%s] 任务锁被其他实例占用，跳过 retention/compact", task.ID)
+		return
+	}
+	defer r.releaseTaskLock(task.ID, lock)
+
 	db, err := index.Open(filepath.Join(r.indexDir, task.ID+".db"))
 	if err != nil {
 		if ctx.Err() == nil {
@@ -218,8 +279,42 @@ func (r *backupRunner) applyIncrementalMaintenance(ctx context.Context, task con
 	}
 }
 
+// acquireTaskLock 获取任务运行锁。lockDir 为空表示不启用（仅测试）；
+// acquired=false 表示锁已被其他实例占用。
+func (r *backupRunner) acquireTaskLock(taskID string) (fsutil.Lock, bool, error) {
+	if strings.TrimSpace(r.lockDir) == "" {
+		return nil, true, nil
+	}
+	lock, err := fsutil.NewLock(filepath.Join(r.lockDir, taskID+".lock"))
+	if err != nil {
+		return nil, false, fmt.Errorf("准备任务锁失败: %w", err)
+	}
+	if err := lock.Lock(); err != nil {
+		_ = lock.Close()
+		if errors.Is(err, fsutil.ErrLocked) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("获取任务锁失败: %w", err)
+	}
+	return lock, true, nil
+}
+
+// releaseTaskLock 释放并关闭任务锁；失败只记 warning。
+func (r *backupRunner) releaseTaskLock(taskID string, lock fsutil.Lock) {
+	if lock == nil {
+		return
+	}
+	if err := lock.Unlock(); err != nil {
+		r.log.Warn("[%s] 释放任务锁失败: %v", taskID, err)
+	}
+	if err := lock.Close(); err != nil {
+		r.log.Warn("[%s] 关闭任务锁失败: %v", taskID, err)
+	}
+}
+
 // countDListVolumes 统计目标目录顶层本任务的 dlist 清单卷数量；用于索引库
-// 缺失时提示可以重建索引。读取失败返回 0。
+// 缺失时提示可以重建索引。使用与增量卷一致的严格命名解析，避免把
+// a_notes.dlist.zip 或其他任务（如 a_b）的卷计入。读取失败返回 0。
 func countDListVolumes(target, taskID string) int {
 	if strings.TrimSpace(target) == "" || taskID == "" {
 		return 0
@@ -228,14 +323,12 @@ func countDListVolumes(target, taskID string) int {
 	if err != nil {
 		return 0
 	}
-	prefix := taskID + "_"
 	count := 0
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
 			continue
 		}
-		name := entry.Name()
-		if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".dlist.zip") {
+		if _, ok := volume.ParseDListSequence(taskID, entry.Name()); ok {
 			count++
 		}
 	}

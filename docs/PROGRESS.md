@@ -5,10 +5,10 @@
 ## 当前状态
 
 - 阶段：**P0–P6 全部完成**
-- 发布：tag `phase-0` ~ `phase-6` 与版本 tag `V1.0` ~ `V1.23`；最终门禁、Linux/WSL 测试、双端构建与浏览器验收通过；发布版本 `V1.23`
+- 发布：tag `phase-0` ~ `phase-6` 与版本 tag `V1.0` ~ `V1.24`；最终门禁、Linux/WSL 测试、多架构构建与浏览器验收通过；发布版本 `V1.24`
 - 已验收：Windows 服务真实安装/启动/停止/卸载（UAC 提权，临时服务已卸载）；systemd 用户级 transient 启停与 SIGTERM 优雅退出
 - 待复验：正式 Linux 发行版的 systemd 部署
-- 最近更新：2026-12-10（发布 V1.23：备份目录分层、未记录卷三选项与索引重建、pending 清理、删除任务可选删数据、自定义恢复目录、两轮代码审计修复与性能优化）
+- 最近更新：2026-12-11（全项目审计与两轮修复；新增 compact 小卷合并触发与恢复/重建/维护链路验收）
 
 ## 阶段总览
 
@@ -117,7 +117,7 @@
 | 2026-12-08 | 历史日志只读最近 10 文件/2MB/5000 行 | 避免超大日志一次性加载；total/has_more 仅描述该窗口 | 更早日志可后续分段扫描；当前窗口覆盖常规排障 |
 | 2026-12-08 | P5-5 Linux 验收使用 WSL Ubuntu 24.04 | 无独立 Linux 桌面；WSL 用户级 systemd 可用 | Windows 浏览器通过 WSL IP 验证任务/设置/恢复/选择器；正式发行版仍建议复验 |
 | 2026-12-08 | P6 systemd 用用户级 transient service 验收 | sudo 需要密码，未安装系统级 unit；systemd-analyze verify 已通过 | transient 启停、SIGTERM 优雅退出、日志关闭时间通过；Windows 服务安装需管理员测试机 |
-| 2026-12-08 | compact 小卷合并触发未实现 | P4 只实现空卷与 25% 浪费阈值；文档已注明 v1 范围 | 不影响当前回收主路径；后续版本可补 |
+| 2026-12-08 | compact 小卷合并触发未实现（2026-12-11 已补） | P4 最初只实现空卷与 25% 浪费阈值；文档曾注明 v1 范围 | 2026-12-11 按用户要求实现：空卷/25% 浪费优先，否则至少 50 个卷内块原始大小 < `dblockSize/10` 的小卷合并；单事务迁移 `block.volume_id`，提交后才删旧文件 |
 | 2026-12-08 | 最终验收完成 | `gofmt/vet/test/test -race` 全通过；21 个包 Linux 测试在 WSL 全通过；`scripts/build.sh` 双端构建成功；历史日志页显示 119 条并支持筛选 | 版本注入 `phase-6`；Windows 服务真实安装与正式 Linux 发行版部署留待目标机器复验 |
 | 2026-12-08 | Windows 服务 SCM 端到端验收通过 | UAC 提权运行临时验收脚本：安装 `AutoBackup` 服务→Running→`/api/state` 可访问→Stop 后日志含 `# 关闭时间`→卸载后服务不存在 | 数据目录 `tmp/svc-data` 已清理；未留系统服务；正式 Linux 发行版 systemd 仍建议目标机复验 |
 | 2026-12-08 | WebUI 改为 Duplicati 风格 | 用户要求左侧一列主菜单与 Duplicati 任务展开交互；功能/API 不变 | 全局 sidebar + 可展开任务列表 + About 页；真实浏览器验收首页/向导/恢复/日志/设置/关于 |
@@ -160,7 +160,17 @@
 | 2026-12-10 | 代码审计与性能修复 | 用户要求并行审计“屎山代码”与可优化点 | 安全：删除任务数据检查其他任务的 target/source 双向重叠、解析符号链接/junction、持任务锁并拒绝活动恢复/修复作业；删除版本同样持锁并检查活动作业；恢复目标与备份目录禁止双向包含；普通任务恢复忽略请求体 source_id。正确性：非空文件空 blockset 不再假成功、repair 取消不再记假坏卷、repair 块键改为 (hash,size)、verify 块读取加上限、自定义恢复缓存按签名代次化且不删使用中目录。去重：新增 `volume.MatchTaskName/ParseDListSequence/ValidName`，修复 reconcile 漏识别 `_2` dlist。性能：verify/compact 复用 BlockReader、state.Bus 新增 UpdateActive/RemoveActive、恢复/导出缓存块查询、重建缓存 full_hash。前端删除 TaskTable/ProgressCard 与死 CSS、统一格式化、全量列表去掉无效勾选、补 mock repair/delete_data/exclude_dir。全量测试、关键包 `-race`、双端编译与前端构建通过 |
 | 2026-12-10 | 第三轮：并发归属、批量查询与交互加固 | 继续清理审计遗留项 | 调度器暂停改为按 owner 获取/释放（repair/restore/manual），修复“修复暂停期间恢复结束提前 Resume”；`buildFileList` 对未变化文件改为每 500 个 blockset 批量查询（blockset/blocklist/entry+block），查询次数与文件数解耦；verify 缓存 blocklist 块内容并按卷缓存块列表，避免重复读卷/重复查询；新增 `internal/backup/filter` 统一全量与增量 include/exclude/exclude_dir 语义（原有行为逐行一致）；前端恢复/修复轮询加 generation，取消后旧响应不再回退进度；新增 `useDialogFocus`（焦点陷阱/busy 时 Esc 与遮罩失效/关闭恢复焦点）；日志历史上限 2000 条并改稳定 key。全量测试、关键包 `-race`、双端编译与浏览器验收通过 |
 | 2026-12-10 | V1.23 发布 | 用户要求更新版本并推送 Gitea | 版本号更新为 V1.23；打包 Windows/Linux 双端产物；README 特性与当前状态更新；本地提交推送 main 并打 tag `V1.23` |
+| 2026-12-10 | 其他文件清理、`.tmp` 收尾与恢复树根分页 | 用户要求校验弹窗把目录里其他文件（含 dblock/dindex/dlist）也列出来并可隔离/删除；用完的 `.tmp` 空目录删掉；恢复页根目录默认 10 条、每次 +10 并可显示全部 | `volume.ScanFiles` 扫描根目录/`dblock/`/`dindex/` 全部普通文件；`orphan.Report` 新增 `others`/`others_size`，本任务正式卷之外的错位卷、其他任务卷、普通文件进入“其他文件”，只提供隔离/删除；隔离保留相对目录结构；`cleanup` 新增 `others` 选择语义，只清理 Others 时不受未记录 dlist 保护影响；`.tmp` 在备份成功/无变化/失败/取消及启动对账结束后为空即删除，非空保留；`/api/tasks/{id}/files` 改为按直接子项分页并返回 `records_total`，修复 `path=dir` 误匹配 `dir2`；恢复树根目录默认 10 条，按钮每次 +10，新增“显示全部根条目”；未记录卷删除按钮统一为“删除”。Go 全量测试、双端编译、前端构建与真实实例浏览器验收通过 |
+| 2026-12-11 | 全量并行压缩与增量缺卷自愈 | 用户询问几十 GB 全量是否单线程压缩，并反馈 back 被清空但索引还在时不再继续备份 | 全量备份改为文件级并行压缩：每个任务按 CPU 核数开 worker、并行缓冲上限 128 MiB，单文件 >64 MiB 回退顺序流式压缩；并行条目用 `zip.CreateRaw` 写回预压缩数据，条目顺序、名称、mtime、权限位与顺序实现一致。增量运行前核对上一版本引用的 dblock：任一缺失即忽略旧版本复用、重新读取全部文件，块只在所属卷存在时复用，重新上传的块用 `UpdateBlockVolume` 改挂新卷并写 warning；目标目录整体不存在但索引有历史版本时直接报错并清理预检新建的空目录，防止备份盘未挂载误写；dlist 同名冲突时版本时间 +1 秒重试。全量测试、`-race`、双端编译与真实数据恢复比对通过 |
+| 2026-12-11 | 界面/修复/临时目录与速率修复 | 用户要求恢复页根目录默认全显示并提供“选择全部”、找回校验统计卡片、修复后不再冒出多余 dindex、`tmp` 不隐藏、读/写与源读取一直是 0 | 恢复树根目录按 1000 条循环拉取全部直接子项并移除“加载更多/显示全部根条目”，工具栏新增“选择全部”（选中根条目，目录覆盖子树）；校验弹窗恢复 5 个统计卡片，仅在有修复项时显示“已修复 N 项”。修复坏卷不再原地改名 `.corrupt-*`，改为移动到 `{target}/corrupt-时间戳/`，未记录卷分析忽略历史 `*.corrupt-*`；修复结束删除空临时目录。增量临时目录由 `.tmp` 改为 `tmp`，启动/运行/对账/修复自动迁移旧 `.tmp`。`state.Bus` 按进度增量计算读/写速率并做平滑，全量写速按压缩后字节、增量按上传块字节、恢复按已恢复字节；系统状态“源读取”曲线恢复非零。全量测试、`-race`、双端编译与真实备份/修复/恢复/速率验收通过 |
+| 2026-12-11 | 恢复页与校验摘要微调 | 用户要求恢复页文案改为“共 N 条记录，已选 M 项”、操作按钮左移并删除已选 chips；校验弹窗在卡片上方加回“本轮共校验…”摘要、删除卡片下单独的“已修复”行 | 恢复树工具栏改为左对齐文字+按钮，移除 `.tree-selection` chips 区块与 `removePath`；校验弹窗新增 summaryLine（坏卷 >0 warn、否则 ok，只有存在修复项时追加“已修复 N 项”）显示在 5 个统计卡片上方，删除 `.repair-report-meta` 单独提示。前端构建与真实 8240 实例浏览器验收通过（选择全部、摘要行、修复计数均正确） |
+
+| 2026-12-11 | 全项目审计与两轮修复 | 用户要求多子代理扫全项目死代码与可优化逻辑，并按审计结果修复；确认不做全量/增量互转 | 5 组子代理只读审计后分两轮修复：安全（同源校验、删除任务精确索引名、严格全量版本名、设置迁移成对判断、错误 400/500 分类）、正确性（repair 缺索引假成功、恢复 0 字节假成功、大小写祖先冲突、任务锁、取消后调度、恢复/修复互斥、Bus 通知接线、清理提交过滤）、性能（索引二级索引、blocklist 引用保护、批量 SQL、进度分母、缓冲复用、avoid 重复哈希、文件列表缓存、CaseInsensitiveFS 缓存）、维护/性能大项（verify→verifytest、repair manifest/哈希与汇总扫描、compact 流式、rebuild 哈希复用、fsutil 平台规范化与 FileID、web/config 校验合并、死代码清理、前端 FullEntryList/轮询/UNC/mock）。全量测试、`-race`、双端构建与前端构建通过 |
+
+| 2026-12-11 | 第三轮：剩余半死代码与怪癖清理 | 用户要求把前面列出的剩余死代码和怪癖都清掉 | 删除 state 的 SetActive/AddWarning/SetCounts/SetMessage 与 scheduler.Pause/Resume（统一 PublishResult/owner API）；盘符检查平台化（Linux 允许 C:foo，Windows 仍拒绝）；前端删除批量 API 封装、AppIcon.title、未使用导出，任务结束摘要接入通知 toast；Web 移除 web.open_browser，文件缓存改用解析后的 fileset ID 避免 version=0 陈旧，CaseInsensitiveFS 缓存按目录粒度；增量包删除 chunk.Chunk、BlockReader.openCount、剩余 Result 统计字段与测试专用类型。全量测试、race、双端构建与前端构建通过 |
+| 2026-12-11 | 小卷合并落地与验收 | 用户询问卷大小变更后的空间浪费与小卷是否会越来越多，确认跨备份共享 dblock 安全后要求实现小卷合并 | compact 新增第三触发：空卷/25% 浪费优先，否则卷内块原始大小 < `dblockSize/10` 且至少 50 个小卷时合并；新增 `index.UpdateBlockVolumes` 在单事务批量迁移 `block.volume_id`，块 hash/size 不变，提交后才删旧文件，失败/取消只清理新卷。真实备份 60 个小卷 + 保留 5 版本：合并为 5 卷，5 个版本逐一恢复逐字节一致，重建索引覆盖全部 66 块并再次恢复一致；app 维护链路锁/DB-磁盘一致性用例通过；HTTP 端到端 60 次备份触发“合并 50 个小卷为 4 个新卷”，合并后恢复 60 个文件逐字节一致。全量测试、race、双端构建与前端构建通过 |
+| 2026-12-11 | 公开 README、多架构产物与通知交互 | 用户要求公开仓库前重写 README（只提一次借鉴 Duplicati 增量逻辑）、清理开发临时目录、增加 arm64/32 位产物，并把通知面板右上角关闭改为每条通知单独关闭 | README 重写为面向使用者；删除 496MB 开发临时目录 `tmp/`；`fsutil` 的 Linux 时间戳换算先转 `int64`，使 linux/386 与 linux/arm 均可编译；平台矩阵扩为 Windows/Linux 的 amd64/arm64/386 加 Linux ARMv7（`GOARM=7`）；通知面板改为逐条关闭并同步未读角标，浏览器截图与逐条关闭交互验收通过 |
 
 ## 下一步
 
-v1 收尾完成。建议在正式 Linux 发行版按 `deploy/install-linux.md` 部署一次 systemd 服务并观察完整备份/恢复周期；可选遗留项：compact 小卷合并触发、全量 zip 删除 UI、恢复作业跨页面恢复。
+v1 收尾完成。建议在正式 Linux 发行版按 `deploy/install-linux.md` 部署一次 systemd 服务并观察完整备份/恢复周期；可选遗留项：全量 zip 删除 UI、恢复作业跨页面恢复。

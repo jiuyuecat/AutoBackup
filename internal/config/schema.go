@@ -89,10 +89,19 @@ func migrateV1(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// migrateV2 把旧版本的默认监听地址/端口迁移为新的默认值：
-// 127.0.0.1:8765 → 0.0.0.0:8200。只更新仍等于旧默认值的行，
-// 已显式改成其他值的用户设置保持不变。
+// migrateV2 把旧版本的默认监听地址/端口成对迁移为新的默认值：
+// 127.0.0.1:8765 → 0.0.0.0:8200。只有 host 与 port 同时仍是旧默认值时才
+// 迁移，避免把用户显式设置的 127.0.0.1 + 自定义端口静默改成 0.0.0.0。
 func migrateV2(ctx context.Context, tx *sql.Tx) error {
+	var legacy int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM settings
+		WHERE (key = 'web.host' AND value = '127.0.0.1')
+		   OR (key = 'web.port' AND value = '8765')`).Scan(&legacy); err != nil {
+		return fmt.Errorf("检查 v2 迁移旧默认值失败: %w", err)
+	}
+	if legacy != 2 {
+		return nil
+	}
 	statements := []string{
 		`UPDATE settings SET value = '0.0.0.0' WHERE key = 'web.host' AND value = '127.0.0.1'`,
 		`UPDATE settings SET value = '8200' WHERE key = 'web.port' AND value = '8765'`,
@@ -150,11 +159,12 @@ func migrateV5(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// migrateV6 把上一版默认端口 8200 迁移为 8234，避免升级后仍占用 8200。
-// 只更新仍等于旧默认值的行，用户显式设置的其他端口保持不变。
+// migrateV6 把上一版默认监听 0.0.0.0:8200 的端口迁移为 8234，避免升级后
+// 仍占用 8200。只有 host 也仍为旧默认值时才迁移，避免覆盖用户自定义端口。
 func migrateV6(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE settings SET value = '8234' WHERE key = 'web.port' AND value = '8200'`,
+		`UPDATE settings SET value = '8234' WHERE key = 'web.port' AND value = '8200'
+			AND EXISTS (SELECT 1 FROM settings WHERE key = 'web.host' AND value = '0.0.0.0')`,
 	); err != nil {
 		return fmt.Errorf("执行 v6 迁移失败: %w", err)
 	}

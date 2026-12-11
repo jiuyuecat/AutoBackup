@@ -47,7 +47,7 @@ function onInput(event: Event): void {
       <span class="field-label">恢复路径映射</span>
       <div class="path-map">
         <div class="path-map-side">
-          <span class="path-map-label">原路径</span>
+          <span class="path-map-label">备份路径</span>
           <div class="path-map-source" :title="sourcePath.trim()">
             <span class="path-map-source-text">{{ sourcePath.trim() || '—' }}</span>
           </div>

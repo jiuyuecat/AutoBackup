@@ -136,7 +136,10 @@ func TestBlockWriterSizeAndShouldSeal(t *testing.T) {
 	if w.ShouldSeal() {
 		t.Fatal("空写入器不应需要封卷")
 	}
-	initial := w.Size()
+	initial, err := w.sink.currentSize()
+	if err != nil {
+		t.Fatalf("读取初始卷大小失败: %v", err)
+	}
 
 	data := make([]byte, 64)
 	if _, err := rand.Read(data); err != nil {
@@ -146,11 +149,15 @@ func TestBlockWriterSizeAndShouldSeal(t *testing.T) {
 		t.Fatalf("Add: %v", err)
 	}
 
-	if after := w.Size(); after <= initial {
-		t.Fatalf("Size 未增长: initial=%d after=%d", initial, after)
+	after, err := w.sink.currentSize()
+	if err != nil {
+		t.Fatalf("读取写入后卷大小失败: %v", err)
+	}
+	if after <= initial {
+		t.Fatalf("卷大小未增长: initial=%d after=%d", initial, after)
 	}
 	if !w.ShouldSeal() {
-		t.Fatalf("超过 dblock_size-blocksize 后应触发封卷，Size()=%d", w.Size())
+		t.Fatalf("超过 dblock_size-blocksize 后应触发封卷，size=%d", after)
 	}
 }
 
@@ -180,12 +187,12 @@ func TestBlockWriterAbort(t *testing.T) {
 	}
 	assertTempClean(t, dir)
 
-	// 目标目录下除 .tmp 与布局子目录外不应有任何文件。
+	// 目标目录下除 tmp 与布局子目录外不应有任何文件。
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("读取目录失败: %v", err)
 	}
-	allowed := map[string]bool{".tmp": true, DirBlocks: true, DirIndexes: true}
+	allowed := map[string]bool{DirTemp: true, DirBlocks: true, DirIndexes: true}
 	for _, entry := range entries {
 		if !allowed[entry.Name()] {
 			t.Fatalf("Abort 后残留文件 %s", entry.Name())

@@ -333,8 +333,9 @@ func TestRestoreConflictPolicies(t *testing.T) {
 // TestRestoreRejectsUnsafePaths 验证路径穿越、绝对路径、盘符与平台非法名。
 func TestRestoreRejectsUnsafePaths(t *testing.T) {
 	f := restoreNewFixture(t)
-	invalidAll := []string{"../evil.txt", "/abs.txt", `C:\evil.txt`, "sub/../../escape.txt"}
-	invalidWindows := []string{"CON", "a<b.txt", "trail.", "trail "}
+	invalidAll := []string{"../evil.txt", "/abs.txt", "sub/../../escape.txt"}
+	// 盘符只对 Windows 非法；Linux 会把 C:foo / C:\foo 当作普通文件名恢复。
+	invalidWindows := []string{`C:\evil.txt`, "C:evil.txt", "CON", "a<b.txt", "trail.", "trail "}
 	for _, path := range invalidAll {
 		f.addEmptyFile(path)
 	}
@@ -418,6 +419,44 @@ func TestRestoreCaseConflict(t *testing.T) {
 	}
 	restoreCheckFile(t, f.restoreDir, "A.txt", []byte("upper"))
 	restoreCheckFile(t, f.restoreDir, "a.txt", []byte("lower"))
+}
+
+// TestRestoreCaseConflictAncestor 祖先目录大小写冲突：Windows 上 dir/b.txt
+// 不能静默写进 Dir；Linux 上 Dir 与 dir 是两个合法目录。
+func TestRestoreCaseConflictAncestor(t *testing.T) {
+	f := restoreNewFixture(t)
+	f.addDir("Dir")
+	f.addFile("Dir/a.txt", []byte("upper"))
+	f.addDir("dir")
+	f.addFile("dir/b.txt", []byte("lower"))
+	f.build()
+
+	engine := New(Options{IndexDir: f.indexDir, TaskID: f.task.ID, TargetDir: f.restoreDir})
+	report, err := engine.Restore(context.Background(), Request{}, f.task)
+	if err != nil {
+		t.Fatalf("恢复失败: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		if report.Restored != 2 || report.Skipped != 0 {
+			t.Errorf("Restored = %d, Skipped = %d，期望 2 / 0", report.Restored, report.Skipped)
+		}
+		restoreCheckFile(t, f.restoreDir, "Dir/a.txt", []byte("upper"))
+		restoreCheckFile(t, f.restoreDir, "dir/b.txt", []byte("lower"))
+		return
+	}
+
+	// dir 目录条目与 dir/b.txt 都因祖先 Dir 的大小写冲突被跳过。
+	if report.Restored != 1 || report.Skipped != 2 {
+		t.Errorf("Restored = %d, Skipped = %d，期望 1 / 2", report.Restored, report.Skipped)
+	}
+	if !restoreWarningContains(report.Warnings, "大小写") {
+		t.Errorf("Warnings = %v，期望包含大小写冲突说明", report.Warnings)
+	}
+	restoreCheckFile(t, f.restoreDir, "Dir/a.txt", []byte("upper"))
+	if _, statErr := os.Stat(filepath.Join(f.restoreDir, "Dir", "b.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("dir/b.txt 不应写进 Dir，stat 错误 = %v", statErr)
+	}
 }
 
 // TestRestoreCorruptBlock 篡改 dblock 条目内容后该文件失败，其他文件继续。
@@ -553,9 +592,12 @@ func TestRestoreLongPath(t *testing.T) {
 	restoreCheckFile(t, f.restoreDir, rel, data)
 }
 
-// TestRestoreMissingBlockset blockset_id 为空时创建空文件并告警。
+// TestRestoreMissingBlockset 大小非 0 但 blockset_id 为空时该文件失败，
+// 不创建空文件，也不计入 Restored/Bytes；其他文件继续恢复。
 func TestRestoreMissingBlockset(t *testing.T) {
 	f := restoreNewFixture(t)
+	okData := []byte("good content")
+	f.addFile("ok.txt", okData)
 	f.addFileNoBlockset("anomaly.txt", []byte("not stored"))
 	f.build()
 
@@ -564,19 +606,16 @@ func TestRestoreMissingBlockset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("恢复失败: %v", err)
 	}
-	if report.Restored != 1 || report.Bytes != 0 {
-		t.Errorf("Restored = %d, Bytes = %d，期望 1 / 0", report.Restored, report.Bytes)
+	if report.Restored != 1 || report.Bytes != int64(len(okData)) {
+		t.Errorf("Restored = %d, Bytes = %d，期望 1 / %d", report.Restored, report.Bytes, len(okData))
 	}
-	if !restoreWarningContains(report.Warnings, "缺少块序列") {
-		t.Errorf("Warnings = %v，期望包含缺少块序列", report.Warnings)
+	if len(report.Errors) != 1 || !restoreWarningContains(report.Errors, "缺少块序列") {
+		t.Errorf("Errors = %v，期望包含缺少块序列", report.Errors)
 	}
-	info, err := os.Stat(filepath.Join(f.restoreDir, "anomaly.txt"))
-	if err != nil {
-		t.Fatalf("空文件未恢复: %v", err)
+	if _, statErr := os.Stat(filepath.Join(f.restoreDir, "anomaly.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("缺少块序列的文件不应创建，stat 错误 = %v", statErr)
 	}
-	if info.Size() != 0 {
-		t.Errorf("文件大小 = %d，期望 0", info.Size())
-	}
+	restoreCheckFile(t, f.restoreDir, "ok.txt", okData)
 }
 
 // TestRestoreNonEmptyFileEmptyBlockset 大小非 0 但 blockset 长度为 0 时该文件
@@ -736,4 +775,28 @@ func restoreReadLog(t *testing.T, dir string) string {
 		t.Fatalf("读取日志文件失败: %v", err)
 	}
 	return string(data)
+}
+
+// TestRestoreReportCapsWarningsAndErrors 警告/错误超过上限后只累计计数，
+// 报告末尾追加一条汇总提示。
+func TestRestoreReportCapsWarningsAndErrors(t *testing.T) {
+	run := &restoreRun{report: Report{Warnings: []string{}, Errors: []string{}}}
+	for i := 0; i < maxReportItems+7; i++ {
+		run.warnf("警告 %d", i)
+		run.errorf("错误 %d", i)
+	}
+	run.flushSuppressed()
+
+	if len(run.report.Warnings) != maxReportItems+1 {
+		t.Fatalf("Warnings 条数 = %d，期望 %d", len(run.report.Warnings), maxReportItems+1)
+	}
+	if got := run.report.Warnings[maxReportItems]; !strings.Contains(got, "7 条警告") {
+		t.Errorf("Warnings 汇总 = %q，期望包含 7 条警告", got)
+	}
+	if len(run.report.Errors) != maxReportItems+1 {
+		t.Fatalf("Errors 条数 = %d，期望 %d", len(run.report.Errors), maxReportItems+1)
+	}
+	if got := run.report.Errors[maxReportItems]; !strings.Contains(got, "7 条错误") {
+		t.Errorf("Errors 汇总 = %q，期望包含 7 条错误", got)
+	}
 }

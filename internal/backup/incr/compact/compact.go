@@ -1,15 +1,15 @@
 // Package compact 回收增量任务数据卷中的浪费空间。
 //
-// 规格见 docs/DEVELOPMENT.md 第 10.3 节。v1 的取舍：
-//   - 实现“存在空卷”和“总浪费比例 >= 25% 且至少 2 个 dblock 有浪费”两个
-//     触发条件；满足任一后重写所有含浪费（含空卷）的 dblock。
-//   - 不实现“小卷合并”触发：按单卷重写并不会减少小卷数量，收益有限，
-//     留待后续版本。
+// 规格见 docs/DEVELOPMENT.md 第 10.3 节。两条互斥路径：
+//   - 常规重写：存在空卷，或总浪费比例 >= 25% 且至少 2 个 dblock 有浪费；
+//     逐卷重写所有含浪费（含空卷）的 dblock。
+//   - 小卷合并：常规触发不成立且小卷数量达到阈值时，把全部小卷的存活块
+//     按当前 dblock_size 重新打包，减少卷数量。
 //
-// 重写一个 dblock 的步骤：读取仍被版本引用的块 -> 写新 dblock/dindex
-// （临时文件 + 原子改名）-> 单个索引事务插入新卷、更新 block.volume_id、
-// 删除死亡块与旧卷记录 -> 提交 -> 删除旧卷文件。任何一步失败都会删除
-// 本次写出的新卷，旧卷在事务提交前保持完整。
+// 两条路径共用同一套卷写入与提交流程：读取仍被版本引用的块 -> 写新
+// dblock/dindex（临时文件 + 原子改名）-> 单个索引事务插入新卷、更新
+// block.volume_id、删除死亡块与旧卷记录 -> 提交 -> 删除旧卷文件。任何一步
+// 失败都会删除本次写出的新卷，旧卷在事务提交前保持完整。
 package compact
 
 import (
@@ -38,6 +38,14 @@ const (
 
 // wasteThreshold 是总浪费比例触发阈值（25%）。
 const wasteThreshold = 0.25
+
+// 小卷合并阈值：卷内块的原始总大小低于 dblockSize/smallVolumeSizeDivisor，
+// 且至少 smallVolumeMinCount 个这样的卷有存活块时才触发。常量放在包级便于
+// 测试按当前 dblockSize 构造边界样本。
+const (
+	smallVolumeSizeDivisor int64 = 10
+	smallVolumeMinCount          = 50
+)
 
 // compactTestHook 仅本包测试用于注入失败；生产代码始终为 nil。
 // stage 取值："after-write"（新卷已写、事务未开始）、"before-commit"。
@@ -92,6 +100,8 @@ func Run(ctx context.Context, db *index.DB, task config.Task, targetDir string, 
 		return report, fmt.Errorf("compact 失败：%w", err)
 	}
 	defer func() { _ = reader.Close() }()
+	// compact 写新卷会创建 {target}/tmp；运行结束（含失败/取消）尝试删除空目录。
+	defer volume.RemoveEmptyTempDir(targetDir)
 
 	blocksize := task.Blocksize
 	if blocksize <= 0 {
@@ -185,21 +195,31 @@ func (r *runner) run(ctx context.Context) error {
 		return err
 	}
 	candidates := selectCandidates(stats)
-	if len(candidates) == 0 {
-		return nil
-	}
-
-	for _, stat := range candidates {
-		if err := ctx.Err(); err != nil {
-			return err
+	if len(candidates) > 0 {
+		// 常规触发优先；本次 Run 不混用小卷合并路径。
+		for _, stat := range candidates {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := r.compactVolume(ctx, stat); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				return err
+			}
+			r.report.ReclaimedBytes = r.report.DeletedVolumeBytes - r.report.NewVolumeBytes
 		}
-		if err := r.compactVolume(ctx, stat); err != nil {
+	} else {
+		small := selectSmallVolumes(stats, r.dblockSize)
+		if len(small) < smallVolumeMinCount {
+			return nil
+		}
+		if err := r.mergeSmallVolumes(ctx, small); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
 			return err
 		}
-		r.report.ReclaimedBytes = r.report.DeletedVolumeBytes - r.report.NewVolumeBytes
 	}
 
 	r.logInfo("compact 完成: 重写 %d 个卷、删除 %d 个旧卷、迁移 %d 个块、回收 %d 字节",
@@ -275,7 +295,7 @@ func (r *runner) plan(ctx context.Context, volumes []index.RemoteVolume) ([]*vol
 //  1. 至少一个 dblock 的存活块数为 0；
 //  2. 总浪费比例 >= 25% 且至少 2 个 dblock 有浪费。
 //
-// 触发后重写所有含浪费的 dblock（空卷也包含）。未实现小卷合并触发。
+// 触发后重写所有含浪费的 dblock（空卷也包含）。
 func selectCandidates(stats []*volumeStat) []*volumeStat {
 	var (
 		totalAll, totalWaste   int64
@@ -315,6 +335,25 @@ func selectCandidates(stats []*volumeStat) []*volumeStat {
 	return candidates
 }
 
+// selectSmallVolumes 返回所有满足“小卷”定义且有存活块的 dblock。
+// 是否达到触发数量由调用方根据 smallVolumeMinCount 判断。
+func selectSmallVolumes(stats []*volumeStat, dblockSize int64) []*volumeStat {
+	if dblockSize <= 0 {
+		return nil
+	}
+	limit := dblockSize / smallVolumeSizeDivisor
+	small := make([]*volumeStat, 0, smallVolumeMinCount)
+	for _, stat := range stats {
+		if len(stat.live) > 0 && stat.allSize < limit {
+			small = append(small, stat)
+		}
+	}
+	sort.Slice(small, func(i, j int) bool {
+		return small[i].vol.ID < small[j].vol.ID
+	})
+	return small
+}
+
 // compactVolume 重写一个旧 dblock。失败时保证旧卷与索引记录不被修改，
 // 并删除本次写出的新卷。
 func (r *runner) compactVolume(ctx context.Context, stat *volumeStat) error {
@@ -334,32 +373,17 @@ func (r *runner) compactVolume(ctx context.Context, stat *volumeStat) error {
 		}
 	}
 
-	contents := make(map[blockKey][]byte, len(stat.live))
-	for _, block := range stat.live {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		data, err := r.reader.ReadBlock(stat.vol.Name, block.Hash)
-		if err != nil {
-			return fmt.Errorf("[%s] 读取数据卷 %s 的块 %s 失败: %w",
-				r.task.ID, stat.vol.Name, block.Hash, err)
-		}
-		if block.Size > 0 && int64(len(data)) != block.Size {
-			return fmt.Errorf("[%s] 数据卷 %s 的块 %s 大小 %d 与索引记录 %d 不一致",
-				r.task.ID, stat.vol.Name, block.Hash, len(data), block.Size)
-		}
-		contents[blockKey{hash: block.Hash, size: block.Size}] = data
+	// 逐块读取旧卷并立即写入新卷：任意时刻只持有单块内容，另加需要写入
+	// dindex list/ 的 blocklist 块。高压缩比卷不会整体驻留内存。
+	newVols, err := r.rewriteVolumes(ctx, stat, lists)
+	if err != nil {
+		return err
 	}
 
-	// 块已全部读入内存；释放旧卷句柄，保证 Windows 上后续删除旧卷文件不会
+	// 全部块已读完，释放旧卷句柄，保证 Windows 上后续删除旧卷文件不会
 	// 因文件仍被打开而失败。
 	if err := r.reader.Evict(stat.vol.Name); err != nil {
 		r.warn("关闭旧数据卷 %s 失败: %v", stat.vol.Name, err)
-	}
-
-	newVols, err := r.writeNewVolumes(ctx, stat, contents, lists)
-	if err != nil {
-		return err
 	}
 	committed := false
 	defer func() {
@@ -382,7 +406,11 @@ func (r *runner) compactVolume(ctx context.Context, stat *volumeStat) error {
 	}
 	committed = true
 
-	// 事务已提交，旧卷不再被引用；删除文件失败只记 warning。
+	// 事务已提交，旧卷不再被引用；先按磁盘实际大小统计，再删除文件。
+	var dindexBytes int64
+	for _, iv := range oldIndexes {
+		dindexBytes += r.volumeFileSize(iv.Name, iv.Size)
+	}
 	r.removeOldFiles(stat, oldIndexes)
 
 	if len(stat.live) > 0 {
@@ -390,10 +418,7 @@ func (r *runner) compactVolume(ctx context.Context, stat *volumeStat) error {
 	}
 	r.report.MovedBlocks += int64(len(stat.live))
 	r.report.DeletedVolumes += 1 + len(oldIndexes)
-	r.report.DeletedVolumeBytes += stat.fileSize
-	for _, iv := range oldIndexes {
-		r.report.DeletedVolumeBytes += iv.Size
-	}
+	r.report.DeletedVolumeBytes += stat.fileSize + dindexBytes
 	for _, nv := range newVols {
 		r.report.NewVolumeBytes += nv.blockVol.Size + nv.indexVol.Size
 	}
@@ -446,15 +471,34 @@ func (r *runner) loadOldIndexes(ctx context.Context, blockVol index.RemoteVolume
 	return indexes, lists, nil
 }
 
-// writeNewVolumes 把存活块写入一个或多个新 dblock，并为每个新 dblock
-// 写 dindex。返回的新卷尚未登记到索引库。
-func (r *runner) writeNewVolumes(ctx context.Context, stat *volumeStat, contents map[blockKey][]byte, lists map[string][]byte) ([]newVolume, error) {
+// rewriteSource 是一个旧 dblock 中待迁移的存活块。
+type rewriteSource struct {
+	volumeName string
+	live       []index.Block
+}
+
+// rewriteVolumes 重写单个旧 dblock；保留常规 compact 的入口。
+func (r *runner) rewriteVolumes(ctx context.Context, stat *volumeStat, lists map[string][]byte) ([]newVolume, error) {
+	return r.rewriteBlocks(ctx, []rewriteSource{{volumeName: stat.vol.Name, live: stat.live}}, lists)
+}
+
+// rewriteBlocks 按 sources 的顺序逐块读取旧卷并写入一个或多个新 dblock，
+// 同时为每个新卷写 dindex。内存中只保留当前块与当前 dblock 需要的
+// blocklist 内容；正是这一步让小卷合并与普通重写共用同一套封卷逻辑。
+func (r *runner) rewriteBlocks(ctx context.Context, sources []rewriteSource, lists map[string][]byte) ([]newVolume, error) {
 	out := make([]newVolume, 0, 1)
-	if len(stat.live) == 0 {
+	total := 0
+	for _, source := range sources {
+		total += len(source.live)
+	}
+	if total == 0 {
 		return out, nil
 	}
 
 	var writer *volume.BlockWriter
+	// listItems 只保存当前新卷内 blocklist 块的内容，封卷后立即释放。
+	var listItems map[string][]byte
+
 	start := func() error {
 		w, err := volume.NewBlockWriter(volume.BlockWriterOptions{
 			TargetDir:  r.targetDir,
@@ -468,6 +512,7 @@ func (r *runner) writeNewVolumes(ctx context.Context, stat *volumeStat, contents
 			return fmt.Errorf("[%s] 创建新数据卷失败: %w", r.task.ID, err)
 		}
 		writer = w
+		listItems = make(map[string][]byte)
 		return nil
 	}
 	seal := func() error {
@@ -476,6 +521,8 @@ func (r *runner) writeNewVolumes(ctx context.Context, stat *volumeStat, contents
 			return nil
 		}
 		writer = nil
+		items := listItems
+		listItems = nil
 
 		sealed, err := w.Seal()
 		if err != nil {
@@ -492,26 +539,6 @@ func (r *runner) writeNewVolumes(ctx context.Context, stat *volumeStat, contents
 		}
 
 		refs := w.Blocks()
-		listItems := make(map[string][]byte)
-		for _, ref := range refs {
-			key := blockKey{hash: ref.Hash, size: ref.Size}
-			data, ok := contents[key]
-			if !ok {
-				r.removeVolumeFile(sealed.Path)
-				return fmt.Errorf("[%s] 内部错误：新数据卷缺少块 %s 的内容", r.task.ID, ref.Hash)
-			}
-			if _, isList := r.blocklistHashes[ref.Hash]; !isList {
-				continue
-			}
-			// 优先使用旧 dindex 中的原始内容；旧 dindex 缺失/损坏时
-			// 回退到数据卷中的块内容（两者哈希相同）。
-			if oldData, ok := lists[ref.Hash]; ok {
-				listItems[ref.Hash] = oldData
-			} else {
-				listItems[ref.Hash] = data
-			}
-		}
-
 		indexVol, err := volume.WriteIndexVolume(volume.WriteIndexOptions{
 			TargetDir:   r.targetDir,
 			TaskID:      r.task.ID,
@@ -520,7 +547,7 @@ func (r *runner) writeNewVolumes(ctx context.Context, stat *volumeStat, contents
 			Now:         r.now,
 			BlockVolume: *sealed,
 			Blocks:      refs,
-			ListItems:   listItems,
+			ListItems:   items,
 		})
 		if err != nil {
 			if indexVol != nil {
@@ -536,26 +563,55 @@ func (r *runner) writeNewVolumes(ctx context.Context, stat *volumeStat, contents
 	if err := start(); err != nil {
 		return nil, err
 	}
-	for _, block := range stat.live {
-		if err := ctx.Err(); err != nil {
-			_ = writer.Abort()
-			r.removeVolumeFiles(out)
-			return nil, err
-		}
-		data := contents[blockKey{hash: block.Hash, size: block.Size}]
-		if err := writer.Add(block.Hash, data); err != nil {
-			_ = writer.Abort()
-			r.removeVolumeFiles(out)
-			return nil, fmt.Errorf("[%s] 写入新数据卷失败: %w", r.task.ID, err)
-		}
-		if writer.ShouldSeal() {
-			if err := seal(); err != nil {
+	for _, source := range sources {
+		for _, block := range source.live {
+			if err := ctx.Err(); err != nil {
+				if writer != nil {
+					_ = writer.Abort()
+				}
 				r.removeVolumeFiles(out)
 				return nil, err
 			}
-			if err := start(); err != nil {
+			data, err := r.reader.ReadBlock(source.volumeName, block.Hash)
+			if err != nil {
+				if writer != nil {
+					_ = writer.Abort()
+				}
 				r.removeVolumeFiles(out)
-				return nil, err
+				return nil, fmt.Errorf("[%s] 读取数据卷 %s 的块 %s 失败: %w",
+					r.task.ID, source.volumeName, block.Hash, err)
+			}
+			if block.Size > 0 && int64(len(data)) != block.Size {
+				if writer != nil {
+					_ = writer.Abort()
+				}
+				r.removeVolumeFiles(out)
+				return nil, fmt.Errorf("[%s] 数据卷 %s 的块 %s 大小 %d 与索引记录 %d 不一致",
+					r.task.ID, source.volumeName, block.Hash, len(data), block.Size)
+			}
+			if err := writer.Add(block.Hash, data); err != nil {
+				_ = writer.Abort()
+				r.removeVolumeFiles(out)
+				return nil, fmt.Errorf("[%s] 写入新数据卷失败: %w", r.task.ID, err)
+			}
+			if _, isList := r.blocklistHashes[block.Hash]; isList {
+				// 优先使用旧 dindex 中的原始内容；旧 dindex 缺失/损坏时
+				// 回退到数据卷中的块内容（两者哈希相同）。
+				if oldData, ok := lists[block.Hash]; ok {
+					listItems[block.Hash] = oldData
+				} else {
+					listItems[block.Hash] = append([]byte(nil), data...)
+				}
+			}
+			if writer.ShouldSeal() {
+				if err := seal(); err != nil {
+					r.removeVolumeFiles(out)
+					return nil, err
+				}
+				if err := start(); err != nil {
+					r.removeVolumeFiles(out)
+					return nil, err
+				}
 			}
 		}
 	}
@@ -638,9 +694,7 @@ func (r *runner) commitReplacement(ctx context.Context, stat *volumeStat, oldInd
 		if err := tx.DeleteVolume(ctx, iv.ID); err != nil && !errors.Is(err, index.ErrNotFound) {
 			return fmt.Errorf("[%s] 删除旧索引卷记录 %s 失败: %w", r.task.ID, iv.Name, err)
 		}
-		if _, err := tx.DeleteDeletedBlocksByVolume(ctx, iv.ID); err != nil {
-			return err
-		}
+		// deletedblock.volume_id 存的是数据卷 ID，不存在指向索引卷的记录。
 	}
 	if _, err := tx.DeleteIndexBlockLinksByVolume(ctx, stat.vol.ID); err != nil {
 		return err
@@ -660,6 +714,225 @@ func (r *runner) commitReplacement(ctx context.Context, stat *volumeStat, oldInd
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("[%s] 提交 compact 事务失败: %w", r.task.ID, err)
+	}
+	committed = true
+	return nil
+}
+
+// mergeSmallVolumes 把一组小卷的全部存活块重新打包成按当前 dblockSize
+// 封卷的新 dblock/dindex，然后在单个事务里切换索引映射并删除旧卷。
+// 失败或取消时只清理本次新卷，旧卷及其索引记录不变。
+func (r *runner) mergeSmallVolumes(ctx context.Context, stats []*volumeStat) error {
+	if len(stats) < smallVolumeMinCount {
+		return nil
+	}
+
+	// 参与合并的卷名全部先校验，避免把路径穿越名带进读/删流程。
+	for _, stat := range stats {
+		if _, err := r.volumePath(stat.vol.Name); err != nil {
+			return err
+		}
+	}
+
+	oldIndexes, lists, err := r.loadMergeIndexes(ctx, stats)
+	if err != nil {
+		return err
+	}
+	sources := make([]rewriteSource, 0, len(stats))
+	moved := make([]index.Block, 0)
+	var dead []index.Block
+	for _, stat := range stats {
+		sources = append(sources, rewriteSource{volumeName: stat.vol.Name, live: stat.live})
+		moved = append(moved, stat.live...)
+		dead = append(dead, stat.dead...)
+	}
+
+	newVols, err := r.rewriteBlocks(ctx, sources, lists)
+	if err != nil {
+		return err
+	}
+	// 必须在删除旧文件前释放读句柄，Windows 上否则会因文件被占用而删不掉。
+	for _, stat := range stats {
+		if err := r.reader.Evict(stat.vol.Name); err != nil {
+			r.warn("关闭旧数据卷 %s 失败: %v", stat.vol.Name, err)
+		}
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			r.removeVolumeFiles(newVols)
+		}
+	}()
+
+	if hook := compactTestHook; hook != nil {
+		if err := hook("after-write", stats[0].vol.Name); err != nil {
+			return fmt.Errorf("[%s] compact 测试钩子失败: %w", r.task.ID, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := r.commitMerge(ctx, stats, oldIndexes, newVols, moved, dead); err != nil {
+		return err
+	}
+	committed = true
+
+	// 事务已提交，先按磁盘实际大小统计，再删除旧卷文件。
+	var deletedBytes, newBytes int64
+	deletedCount := 0
+	for _, stat := range stats {
+		deletedBytes += stat.fileSize
+		deletedCount++
+		for _, iv := range oldIndexes[stat.vol.ID] {
+			deletedBytes += r.volumeFileSize(iv.Name, iv.Size)
+			deletedCount++
+		}
+	}
+	for _, nv := range newVols {
+		newBytes += nv.blockVol.Size + nv.indexVol.Size
+	}
+	for _, stat := range stats {
+		r.removeOldFiles(stat, oldIndexes[stat.vol.ID])
+	}
+
+	r.report.RewrittenVolumes += len(stats)
+	r.report.MovedBlocks += int64(len(moved))
+	r.report.DeletedVolumes += deletedCount
+	r.report.DeletedVolumeBytes += deletedBytes
+	r.report.NewVolumeBytes += newBytes
+	r.report.ReclaimedBytes = r.report.DeletedVolumeBytes - r.report.NewVolumeBytes
+	r.logInfo("compact: 合并 %d 个小卷为 %d 个新卷，迁移 %d 个块，删除旧卷 %d 个",
+		len(stats), len(newVols), len(moved), deletedCount)
+	return nil
+}
+
+// loadMergeIndexes 读取所有待合并小卷的 dindex 关联与 list/<hash> 内容。
+// 索引卷映射不一致时返回错误，避免删除并不覆盖该 dblock 的索引卷。
+func (r *runner) loadMergeIndexes(ctx context.Context, stats []*volumeStat) (map[int64][]index.RemoteVolume, map[string][]byte, error) {
+	perVolume := make(map[int64][]index.RemoteVolume, len(stats))
+	lists := make(map[string][]byte)
+	for _, stat := range stats {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		indexes, volumeLists, err := r.loadOldIndexes(ctx, stat.vol)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, iv := range indexes {
+			if iv.Type != "index" {
+				return nil, nil, fmt.Errorf("[%s] 卷 %s 关联的卷 %s 类型为 %q，期望 index",
+					r.task.ID, stat.vol.Name, iv.Name, iv.Type)
+			}
+		}
+		perVolume[stat.vol.ID] = indexes
+		for hash, data := range volumeLists {
+			if _, exists := lists[hash]; !exists {
+				lists[hash] = data
+			}
+		}
+	}
+	return perVolume, lists, nil
+}
+
+// commitMerge 在单个事务中登记新卷、批量迁移全部存活块，并删除旧卷记录。
+func (r *runner) commitMerge(ctx context.Context, stats []*volumeStat, oldIndexes map[int64][]index.RemoteVolume,
+	newVols []newVolume, moved []index.Block, dead []index.Block) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("[%s] 开始小卷合并事务失败: %w", r.task.ID, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	blockIDs := make(map[blockKey]int64, len(moved))
+	for _, block := range moved {
+		blockIDs[blockKey{hash: block.Hash, size: block.Size}] = block.ID
+	}
+	updates := make([]index.BlockVolumeUpdate, 0, len(moved))
+	for _, nv := range newVols {
+		blockVol := &index.RemoteVolume{
+			Name:      nv.blockVol.Name,
+			Type:      "blocks",
+			Size:      nv.blockVol.Size,
+			Hash:      nv.blockVol.Hash,
+			State:     "uploaded",
+			CreatedAt: r.createdAt,
+		}
+		if err := tx.InsertVolume(ctx, blockVol); err != nil {
+			return err
+		}
+		indexVol := &index.RemoteVolume{
+			Name:      nv.indexVol.Name,
+			Type:      "index",
+			Size:      nv.indexVol.Size,
+			Hash:      nv.indexVol.Hash,
+			State:     "uploaded",
+			CreatedAt: r.createdAt,
+		}
+		if err := tx.InsertVolume(ctx, indexVol); err != nil {
+			return err
+		}
+		for _, ref := range nv.refs {
+			id, ok := blockIDs[blockKey{hash: ref.Hash, size: ref.Size}]
+			if !ok {
+				return fmt.Errorf("[%s] 内部错误：新数据卷中的块 %s 没有对应的索引记录",
+					r.task.ID, ref.Hash)
+			}
+			updates = append(updates, index.BlockVolumeUpdate{BlockID: id, VolumeID: blockVol.ID})
+		}
+		if err := tx.InsertIndexBlockLink(ctx, indexVol.ID, blockVol.ID); err != nil {
+			return err
+		}
+	}
+	if err := tx.UpdateBlockVolumes(ctx, updates); err != nil {
+		return fmt.Errorf("[%s] 批量迁移块归属失败: %w", r.task.ID, err)
+	}
+
+	// 死亡块随旧卷一起消失；仍被版本引用的块只改 volume_id，ID 保持不变。
+	for _, block := range dead {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := tx.DeleteBlock(ctx, block.ID); err != nil && !errors.Is(err, index.ErrNotFound) {
+			return fmt.Errorf("[%s] 删除旧卷 %d 的死亡块 %s 失败: %w",
+				r.task.ID, block.VolumeID, block.Hash, err)
+		}
+	}
+	for _, stat := range stats {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, iv := range oldIndexes[stat.vol.ID] {
+			if _, err := tx.DeleteIndexBlockLinksByVolume(ctx, iv.ID); err != nil {
+				return err
+			}
+			if err := tx.DeleteVolume(ctx, iv.ID); err != nil && !errors.Is(err, index.ErrNotFound) {
+				return fmt.Errorf("[%s] 删除旧索引卷记录 %s 失败: %w", r.task.ID, iv.Name, err)
+			}
+		}
+		if _, err := tx.DeleteIndexBlockLinksByVolume(ctx, stat.vol.ID); err != nil {
+			return err
+		}
+		if err := tx.DeleteVolume(ctx, stat.vol.ID); err != nil && !errors.Is(err, index.ErrNotFound) {
+			return fmt.Errorf("[%s] 删除旧数据卷记录 %s 失败: %w", r.task.ID, stat.vol.Name, err)
+		}
+		if _, err := tx.DeleteDeletedBlocksByVolume(ctx, stat.vol.ID); err != nil {
+			return err
+		}
+	}
+
+	if hook := compactTestHook; hook != nil {
+		if err := hook("before-commit", stats[0].vol.Name); err != nil {
+			return fmt.Errorf("[%s] compact 测试钩子失败: %w", r.task.ID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("[%s] 提交小卷合并事务失败: %w", r.task.ID, err)
 	}
 	committed = true
 	return nil
@@ -717,6 +990,19 @@ func (r *runner) volumePath(name string) (string, error) {
 		return "", fmt.Errorf("卷名 %q 不是安全的文件名", name)
 	}
 	return volume.Path(r.targetDir, name), nil
+}
+
+// volumeFileSize 返回卷文件的实际大小；文件不可访问时回退到索引记录值。
+func (r *runner) volumeFileSize(name string, fallback int64) int64 {
+	path, err := r.volumePath(name)
+	if err != nil {
+		return fallback
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return fallback
+	}
+	return info.Size()
 }
 
 // logInfo 写 Info 日志（含任务 ID）。

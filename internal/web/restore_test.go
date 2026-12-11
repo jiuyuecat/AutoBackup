@@ -301,7 +301,7 @@ func TestRestoreFilesFull(t *testing.T) {
 		t.Fatalf("状态码 = %d，响应 %s", rec.Code, rec.Body.String())
 	}
 	body := restoreWebDecode[filesBody](t, rec)
-	if !body.OK || body.Total != 2 || len(body.Files) != 1 {
+	if !body.OK || body.Total != 1 || body.RecordsTotal != 1 || len(body.Files) != 1 {
 		t.Fatalf("文件响应 = %+v", body)
 	}
 	if body.Files[0].Path != "dir/b.txt" || body.Files[0].Type != "file" || body.Files[0].Size != 5 {
@@ -311,11 +311,13 @@ func TestRestoreFilesFull(t *testing.T) {
 		t.Fatalf("mtime_ns 不应为 0: %+v", body.Files[0])
 	}
 
+	// 根目录按直接子项分页：dir、dir2、root.txt，不再把 dir2 当成 dir 的子项。
 	rec = doRequest(env.server, http.MethodGet,
-		"/api/tasks/"+task.ID+"/files?version="+version+"&path=dir&offset=1&limit=10")
+		"/api/tasks/"+task.ID+"/files?version="+version+"&offset=1&limit=1")
 	body = restoreWebDecode[filesBody](t, rec)
-	if len(body.Files) != 1 || body.Files[0].Path != "dir2/c.txt" {
-		t.Fatalf("第二页 = %+v", body.Files)
+	if body.Total != 3 || body.RecordsTotal != 3 || len(body.Files) != 1 ||
+		body.Files[0].Path != "dir2" || body.Files[0].Type != "dir" {
+		t.Fatalf("根目录第二页 = %+v", body)
 	}
 }
 
@@ -333,7 +335,7 @@ func TestRestoreFilesIncremental(t *testing.T) {
 		t.Fatalf("状态码 = %d，响应 %s", rec.Code, rec.Body.String())
 	}
 	body := restoreWebDecode[filesBody](t, rec)
-	if body.Total != 2 || len(body.Files) != 2 {
+	if body.Total != 2 || body.RecordsTotal != 2 || len(body.Files) != 2 {
 		t.Fatalf("文件响应 = %+v", body)
 	}
 	if body.Files[0].Path != "dir/a.txt" || body.Files[0].Mode != 0o644 || body.Files[0].UID != 1000 {
@@ -343,13 +345,15 @@ func TestRestoreFilesIncremental(t *testing.T) {
 		t.Fatalf("mtime_ns = %d", body.Files[0].MtimeNS)
 	}
 
+	// 根目录只有 dir 与 other.txt 两个直接子项；第二页返回 other.txt。
 	rec = doRequest(env.server, http.MethodGet,
 		"/api/tasks/"+task.ID+"/files?version="+strconv.FormatInt(versionID, 10)+"&offset=1&limit=1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 = %d", rec.Code)
 	}
 	body = restoreWebDecode[filesBody](t, rec)
-	if body.Total != 3 || len(body.Files) != 1 || body.Files[0].Path != "dir/b.txt" {
+	if body.Total != 2 || body.RecordsTotal != 3 || len(body.Files) != 1 ||
+		body.Files[0].Path != "other.txt" {
 		t.Fatalf("分页结果 = %+v", body)
 	}
 }
@@ -482,6 +486,33 @@ func TestRestoreAPIParameterErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRestoreSubmitNotFoundAndInternalError(t *testing.T) {
+	t.Run("任务不存在", func(t *testing.T) {
+		env := restoreWebNewEnv(t)
+		rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks/missing/restore",
+			map[string]any{"target_dir": filepath.Join(env.root, "restore")})
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("状态码 = %d，期望 404，响应 %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("管理器缺少数据目录", func(t *testing.T) {
+		env := restoreWebNewEnv(t)
+		task := env.createTask(nil)
+		// 换成没有 DataDir 的管理器，Submit 会返回内部配置错误。
+		env.server.restore = restorejob.New(restorejob.Options{Store: env.store})
+
+		rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks/"+task.ID+"/restore",
+			map[string]any{"target_dir": filepath.Join(env.root, "restore")})
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("状态码 = %d，期望 500，响应 %s", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "缺少数据目录") {
+			t.Fatalf("响应泄露了内部错误细节: %s", rec.Body.String())
+		}
+	})
 }
 
 func TestRestoreAPIsWithoutManager(t *testing.T) {
@@ -656,6 +687,53 @@ func TestTaskExportFull(t *testing.T) {
 	if got := head.Header().Get("Content-Length"); got != strconv.Itoa(len(original)) {
 		t.Errorf("HEAD Content-Length = %q，期望 %d", got, len(original))
 	}
+}
+
+func TestTaskExportRejectsBusyTask(t *testing.T) {
+	t.Run("任务锁被占用", func(t *testing.T) {
+		env := restoreWebNewEnv(t)
+		task := env.createTask(nil)
+		version := task.ID + "_20261208_030000.zip"
+		restoreWebWriteZip(t, filepath.Join(env.backupDir, version), map[string][]byte{"a.txt": []byte("alpha")})
+
+		lock, err := fsutil.NewLock(filepath.Join(env.dataDir, "locks", task.ID+".lock"))
+		if err != nil {
+			t.Fatalf("创建任务锁失败: %v", err)
+		}
+		if err := lock.Lock(); err != nil {
+			t.Fatalf("获取任务锁失败: %v", err)
+		}
+		defer func() {
+			_ = lock.Unlock()
+			_ = lock.Close()
+		}()
+
+		rec := doRequest(env.server, http.MethodGet,
+			"/api/tasks/"+task.ID+"/export?version="+version)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("任务锁被占用时导出状态码 = %d，期望 409，响应 %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("已有恢复作业", func(t *testing.T) {
+		env := restoreWebNewEnv(t)
+		task := env.createTask(nil)
+		version := task.ID + "_20261208_030000.zip"
+		restoreWebWriteZip(t, filepath.Join(env.backupDir, version), map[string][]byte{"a.txt": []byte("alpha")})
+
+		if _, _, err := env.manager.Submit(restorejob.SubmitRequest{
+			TaskID:    task.ID,
+			TargetDir: filepath.Join(env.root, "restore"),
+		}); err != nil {
+			t.Fatalf("提交恢复作业失败: %v", err)
+		}
+
+		rec := doRequest(env.server, http.MethodGet,
+			"/api/tasks/"+task.ID+"/export?version="+version)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("存在恢复作业时导出状态码 = %d，期望 409，响应 %s", rec.Code, rec.Body.String())
+		}
+	})
 }
 
 func TestTaskExportIncremental(t *testing.T) {
@@ -834,5 +912,186 @@ func TestTaskRestoreIgnoresForeignSourceID(t *testing.T) {
 	body := restoreWebDecode[errorBody](t, rec)
 	if body.OK || !strings.Contains(body.Error, "没有可恢复的全量备份文件") {
 		t.Fatalf("错误响应 = %+v", body)
+	}
+}
+
+// TestTaskFilesIncrementalCacheHit 验证同一目录翻页命中缓存后不再依赖索引库。
+func TestTaskFilesIncrementalCacheHit(t *testing.T) {
+	env := restoreWebNewEnv(t)
+	task := env.createTask(func(task *config.Task) {
+		task.ID = "inc-cache"
+		task.Type = config.TaskTypeIncremental
+	})
+	versionID := restoreWebSeedIncremental(t, env.dataDir, task.ID)
+	target := "/api/tasks/" + task.ID + "/files?version=" + strconv.FormatInt(versionID, 10) + "&path=dir"
+
+	rec := doRequest(env.server, http.MethodGet, target)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("首次请求状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	first := restoreWebDecode[filesBody](t, rec)
+	if len(first.Files) != 2 || first.Total != 2 || first.RecordsTotal != 2 {
+		t.Fatalf("首次响应 = %+v", first)
+	}
+
+	// 缓存命中时不应再打开/检查索引库：删掉 DB 与边文件后仍应成功。
+	dbPath := filepath.Join(env.dataDir, "index", task.ID+".db")
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := os.Remove(dbPath + suffix); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("删除索引库%s失败: %v", suffix, err)
+		}
+	}
+
+	rec = doRequest(env.server, http.MethodGet, target)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("缓存命中请求状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	second := restoreWebDecode[filesBody](t, rec)
+	if len(second.Files) != len(first.Files) || second.Total != first.Total || second.RecordsTotal != first.RecordsTotal {
+		t.Fatalf("缓存命中响应 = %+v，首次 = %+v", second, first)
+	}
+}
+
+// TestTaskFilesCacheInvalidatedByVersionDelete 验证删除版本会主动清掉该任务缓存。
+func TestTaskFilesCacheInvalidatedByVersionDelete(t *testing.T) {
+	env := restoreWebNewEnv(t)
+	task := env.createTask(func(task *config.Task) {
+		task.ID = "inc-invalidate"
+		task.Type = config.TaskTypeIncremental
+	})
+	versions := seedIncrementalVersions(t, env, task.ID, 2)
+	latest := versions[1].id
+	target := "/api/tasks/" + task.ID + "/files?version=" + strconv.FormatInt(latest, 10)
+
+	rec := doRequest(env.server, http.MethodGet, target)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("首次请求状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doRequest(env.server, http.MethodPost,
+		"/api/tasks/"+task.ID+"/versions/"+strconv.FormatInt(versions[0].id, 10)+"/delete")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("删除版本状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+
+	dbPath := filepath.Join(env.dataDir, "index", task.ID+".db")
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := os.Remove(dbPath + suffix); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("删除索引库%s失败: %v", suffix, err)
+		}
+	}
+	rec = doRequest(env.server, http.MethodGet, target)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("删除版本后缓存未失效，状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestTaskFilesFullCacheInvalidatesOnZipChange 验证全量 zip 签名变化后重新解析。
+func TestTaskFilesFullCacheInvalidatesOnZipChange(t *testing.T) {
+	env := restoreWebNewEnv(t)
+	task := env.createTask(nil)
+	version := task.ID + "_20261208_030000.zip"
+	zipPath := filepath.Join(env.backupDir, version)
+	restoreWebWriteZip(t, zipPath, map[string][]byte{"a.txt": []byte("a")})
+	target := "/api/tasks/" + task.ID + "/files?version=" + version
+
+	rec := doRequest(env.server, http.MethodGet, target)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("首次请求状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	first := restoreWebDecode[filesBody](t, rec)
+	if len(first.Files) != 1 || first.Files[0].Path != "a.txt" {
+		t.Fatalf("首次响应 = %+v", first)
+	}
+
+	restoreWebWriteZip(t, zipPath, map[string][]byte{"b.txt": []byte("bravo-bravo")})
+	rec = doRequest(env.server, http.MethodGet, target)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("zip 变化后请求状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	second := restoreWebDecode[filesBody](t, rec)
+	if len(second.Files) != 1 || second.Files[0].Path != "b.txt" {
+		t.Fatalf("zip 变化后仍返回旧缓存: %+v", second)
+	}
+}
+
+// restoreWebAddIncrementalVersion 在同一索引库中追加一个新版本，用于验证
+// version=0 的缓存 key 会随最新 fileset 变化。
+func restoreWebAddIncrementalVersion(t *testing.T, dataDir, taskID string, seq int, paths []string) {
+	t.Helper()
+	dbPath := filepath.Join(dataDir, "index", taskID+".db")
+	db, err := index.Open(dbPath)
+	if err != nil {
+		t.Fatalf("打开索引库失败: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+
+	name := taskID + "-v" + strconv.Itoa(seq) + ".dlist.zip"
+	volume := &index.RemoteVolume{
+		Name:      name,
+		Type:      "files",
+		Size:      10,
+		State:     "uploaded",
+		CreatedAt: "2026-12-09T03:04:05Z",
+	}
+	if err := db.InsertVolume(ctx, volume); err != nil {
+		t.Fatalf("写入卷失败: %v", err)
+	}
+	fileSet := &index.FileSet{
+		VolumeID:  volume.ID,
+		Timestamp: "2026-12-09T03:04:05Z",
+		FileCount: int64(len(paths)),
+		TotalSize: int64(len(paths) * 10),
+		IsFull:    false,
+		SourceOS:  "windows",
+	}
+	if err := db.InsertFileSet(ctx, fileSet); err != nil {
+		t.Fatalf("写入版本失败: %v", err)
+	}
+	for _, path := range paths {
+		lookup := &index.FileLookup{
+			Path:     path,
+			Type:     "file",
+			Size:     10,
+			MtimeNS:  1765000000123000000,
+			MetaHash: "meta-" + path,
+		}
+		if err := db.InsertFileLookup(ctx, lookup); err != nil {
+			t.Fatalf("写入文件记录 %s 失败: %v", path, err)
+		}
+		if err := db.InsertFileSetEntry(ctx, fileSet.ID, lookup.ID); err != nil {
+			t.Fatalf("关联文件 %s 失败: %v", path, err)
+		}
+	}
+}
+
+func TestTaskFilesLatestVersionUsesResolvedCacheKey(t *testing.T) {
+	env := restoreWebNewEnv(t)
+	task := env.createTask(func(task *config.Task) {
+		task.ID = "inc-latest"
+		task.Type = config.TaskTypeIncremental
+	})
+	restoreWebSeedIncremental(t, env.dataDir, task.ID)
+	target := "/api/tasks/" + task.ID + "/files?version=0&path=dir"
+
+	rec := doRequest(env.server, http.MethodGet, target)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("首次请求状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	first := restoreWebDecode[filesBody](t, rec)
+	if len(first.Files) != 2 {
+		t.Fatalf("首次响应 = %+v", first)
+	}
+
+	restoreWebAddIncrementalVersion(t, env.dataDir, task.ID, 2, []string{"dir/new.txt"})
+
+	rec = doRequest(env.server, http.MethodGet, target)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("新版本请求状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	second := restoreWebDecode[filesBody](t, rec)
+	if len(second.Files) != 1 || second.Files[0].Path != "dir/new.txt" {
+		t.Fatalf("version=0 仍返回旧缓存: %+v", second)
 	}
 }

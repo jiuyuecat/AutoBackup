@@ -115,27 +115,6 @@ export interface StateSnapshot {
   warning_count: number
 }
 
-export interface RunRecord {
-  id: string
-  task_id: string
-  kind: string
-  started_at: string
-  finished_at: string
-  status: string
-  files_total: number
-  files_done: number
-  bytes_total: number
-  bytes_done: number
-  output: string
-  error: string
-}
-
-export interface BatchResult {
-  id: string
-  ok: boolean
-  error?: string
-}
-
 // ---- 系统状态（GET /api/system） ----
 
 /** GET /api/system 的历史采样点，服务端保留最近 5 分钟。 */
@@ -253,7 +232,10 @@ export interface RestoreFileEntry {
 
 export interface RestoreFilePage {
   files: RestoreFileEntry[]
+  /** 当前目录的直接子项总数。 */
   total: number
+  /** 当前目录下（含所有层级）的文件记录总数。 */
+  records_total: number
 }
 
 export type RestoreConflict = 'overwrite' | 'skip' | 'rename'
@@ -296,11 +278,13 @@ export interface RestoreJob {
 
 // ---- 未记录卷分析、索引重建与清理（GET /api/tasks/{id}/orphans 等） ----
 
-export type OrphanType = 'dlist' | 'dblock' | 'dindex'
+export type OrphanType = 'dlist' | 'dblock' | 'dindex' | 'other'
 
 /** 目标目录中存在、但索引未记录的卷文件。 */
 export interface OrphanItem {
   name: string
+  /** 相对目标目录的路径，例如 dblock/x.dblock.zip；根目录文件即文件名。 */
+  rel: string
   type: OrphanType
   size: number
 }
@@ -308,8 +292,11 @@ export interface OrphanItem {
 /** GET /api/tasks/{id}/orphans 的报告；recoverable 是未记录 dlist 的数量。 */
 export interface OrphanReport {
   items: OrphanItem[]
+  /** 目标目录中不属于本任务有效卷的其他文件；路径相对目标目录。 */
+  others: OrphanItem[]
   by_type: Record<string, number>
   total_size: number
+  others_size: number
   recoverable: number
   /** 存在未记录 dlist 时的中文说明；否则为空串。 */
   blocked_reason: string

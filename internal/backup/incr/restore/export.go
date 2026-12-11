@@ -79,6 +79,7 @@ func ExportZip(ctx context.Context, opts ExportOptions, w io.Writer) (ExportResu
 	// 出错也要 Close，让已经写入的条目带上完整大小/CRC；调用方会丢弃
 	// 不完整的下载流。
 	closeErr := zw.Close()
+	run.flushSuppressed()
 	if writeErr != nil {
 		return run.result, writeErr
 	}
@@ -100,6 +101,8 @@ type exportRun struct {
 	// cache 缓存本次导出读取的块序列与块记录，生命周期与 run 相同。
 	cache  *blockQueryCache
 	result ExportResult
+
+	suppressedWarnings int
 }
 
 // newExportRun 完成参数校验、索引库打开、版本解析与备份目录检查。
@@ -287,7 +290,8 @@ func (r *exportRun) writeFile(ctx context.Context, zw *zip.Writer, rel string, e
 
 	if entry.BlocksetID == 0 {
 		if entry.Size > 0 {
-			r.warnf("文件 %s 的大小为 %d 但缺少块序列，已写入空文件", entry.Path, entry.Size)
+			// 与恢复一致：非空文件缺少块序列属于索引损坏，不能静默导出空文件。
+			return fmt.Errorf("文件 %s 的大小为 %d 但缺少块序列，无法导出", entry.Path, entry.Size)
 		}
 		r.result.Files++
 		return nil
@@ -375,9 +379,10 @@ func exportSetMtime(header *zip.FileHeader, meta fsutil.Meta, entry index.FileLo
 	}
 }
 
-// normalizeExportPath 校验 zip 条目名：必须是 "/" 分隔的相对路径，拒绝
-// 空段、"."/".."、绝对路径、盘符与反斜杠。zip 是跨平台归档，这里不套用
-// 当前平台的保留名规则，避免导出其他系统备份时丢失合法条目。
+// normalizeExportPath 校验 zip 条目名：先按平台规范化反斜杠（Windows 视为
+// 分隔符、Linux 保留为文件名字符），再要求 "/" 分隔的相对路径，拒绝
+// 空段、"."/".."、绝对路径与盘符。zip 是跨平台归档，这里不套用当前平台的
+// 保留名规则，避免导出其他系统备份时丢失合法条目。
 func normalizeExportPath(path string) (string, error) {
 	if path == "" {
 		return "", errors.New("路径不能为空")
@@ -385,13 +390,11 @@ func normalizeExportPath(path string) (string, error) {
 	if strings.ContainsRune(path, 0) {
 		return "", errors.New("路径包含 NUL 字符")
 	}
-	if strings.Contains(path, `\`) {
-		return "", errors.New(`路径包含反斜杠，清单必须使用 "/" 分隔`)
-	}
+	path = fsutil.NormalizeArchiveName(path)
 	if strings.HasPrefix(path, "/") {
 		return "", errors.New("路径不能是绝对路径")
 	}
-	if len(path) >= 2 && path[1] == ':' {
+	if fsutil.HasDriveLetter(path) {
 		return "", errors.New("路径不能包含盘符")
 	}
 
@@ -409,12 +412,31 @@ func normalizeExportPath(path string) (string, error) {
 	return strings.Join(segments, "/"), nil
 }
 
-// warnf 记录一条警告并写 WARN 日志。
+// warnf 记录一条警告并写 WARN 日志；超过上限后只累计计数，由
+// flushSuppressed 输出一条汇总提示。
 func (r *exportRun) warnf(format string, args ...any) {
+	if len(r.result.Warnings) >= maxReportItems {
+		r.suppressedWarnings++
+		return
+	}
 	msg := fmt.Sprintf(format, args...)
 	r.result.Warnings = append(r.result.Warnings, msg)
 	if r.log != nil {
 		r.log.Warn("%s", msg)
+	}
+}
+
+// flushSuppressed 追加截断提示并写汇总日志。
+func (r *exportRun) flushSuppressed() {
+	if r.suppressedWarnings == 0 {
+		return
+	}
+	r.result.Warnings = append(r.result.Warnings,
+		fmt.Sprintf("另有 %d 条警告未显示（仅保留前 %d 条，详见日志）",
+			r.suppressedWarnings, maxReportItems))
+	if r.log != nil {
+		r.log.Warn("导出警告过多：%d 条未进入报告（仅保留前 %d 条）",
+			r.suppressedWarnings, maxReportItems)
 	}
 }
 

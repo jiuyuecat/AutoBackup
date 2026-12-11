@@ -108,10 +108,9 @@ func TestSettingsDefaultsAndOverrides(t *testing.T) {
 	s := newTestStore(t)
 
 	wantDefaults := map[string]string{
-		"web.host":         "0.0.0.0",
-		"web.port":         "8234",
-		"web.open_browser": "true",
-		"log.level":        "info",
+		"web.host":  "0.0.0.0",
+		"web.port":  "8234",
+		"log.level": "info",
 	}
 	got, err := s.GetSettings(ctx)
 	if err != nil {
@@ -139,6 +138,18 @@ func TestSettingsDefaultsAndOverrides(t *testing.T) {
 	}
 	if got["custom.key"] != "custom-value" {
 		t.Fatalf("custom.key = %q, 期望 custom-value", got["custom.key"])
+	}
+
+	// 旧库遗留的 web.open_browser 不再返回给上层。
+	if err := s.SetSetting(ctx, "web.open_browser", "true"); err != nil {
+		t.Fatalf("写入遗留键失败: %v", err)
+	}
+	got, err = s.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSettings 失败: %v", err)
+	}
+	if _, present := got["web.open_browser"]; present {
+		t.Fatalf("遗留设置 web.open_browser 仍出现在结果中: %#v", got)
 	}
 }
 

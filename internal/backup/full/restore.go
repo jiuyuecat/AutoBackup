@@ -115,6 +115,8 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreReport, error) {
 		target:  target,
 		report:  &report,
 		started: time.Now(),
+
+		verifiedDirs: make(map[string]struct{}),
 	}
 	defer run.clearActive()
 
@@ -159,7 +161,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreReport, error) {
 		}
 
 		if item.kind == restoreKindDir || isDir {
-			if err := restoreMkdirAll(target, rel); err != nil {
+			if err := run.mkdirAll(rel); err != nil {
 				report.Skipped++
 				run.addWarning(fmt.Sprintf("创建目录 %s 失败: %v", rel, err))
 				continue
@@ -247,6 +249,10 @@ type restoreRun struct {
 	filesDone  int64
 	bytesDone  int64
 	lastLog    time.Time
+
+	// verifiedDirs 缓存本次恢复已校验/创建的相对目录 (/ 分隔)。恢复任务单
+	// 写者执行；缓存避免每个文件都从 target 开始逐段 Lstat。
+	verifiedDirs map[string]struct{}
 }
 
 // progress 更新本任务进度；Bus 按 TaskID 原子合并，其他任务条目不受影响。
@@ -264,6 +270,8 @@ func (r *restoreRun) progress(current string) {
 		BytesDone:   r.bytesDone,
 		CurrentFile: current,
 		OutputPath:  r.target,
+		// 恢复时读取备份与写入目标大致同量，写速率直接用已恢复字节数。
+		BytesWritten: r.bytesDone,
 	})
 }
 
@@ -344,7 +352,7 @@ func (r *restoreRun) restoreFile(ctx context.Context, file *zip.File, rel, confl
 		}
 	}
 
-	if err := restoreMkdirAll(r.target, restoreParent(rel)); err != nil {
+	if err := r.mkdirAll(restoreParent(rel)); err != nil {
 		r.addWarning(fmt.Sprintf("创建文件父目录失败 %s: %v", rel, err))
 		return 0, restoreSkipped, nil
 	}
@@ -516,12 +524,14 @@ func restorePrecheck(opts RestoreOptions) (zipPath, target string, err error) {
 }
 
 // restoreEntryKind 判断条目类型；符号链接优先于目录判断，避免名字以 "/" 结尾的
-// 链接条目被误创建成目录。
+// 链接条目被误创建成目录。目录判断使用平台规范化后的名称：Windows 上
+// `dir\` 也应按目录处理，Linux 上反斜杠只是文件名字符。
 func restoreEntryKind(file *zip.File) restoreKind {
 	if file.Mode()&os.ModeSymlink != 0 {
 		return restoreKindSymlink
 	}
-	if strings.HasSuffix(file.Name, "/") || file.FileInfo().IsDir() {
+	name := fsutil.NormalizeArchiveName(file.Name)
+	if strings.HasSuffix(name, "/") || file.FileInfo().IsDir() {
 		return restoreKindDir
 	}
 	return restoreKindFile
@@ -529,20 +539,21 @@ func restoreEntryKind(file *zip.File) restoreKind {
 
 // restoreRelPath 把 zip 条目名转成安全的 "/" 相对路径。
 //
-// 反斜杠统一按分隔符处理；拒绝空名、绝对路径、盘符、UNC、空段、..、
-// NUL 以及平台非法名称（Windows 非法字符/保留名/结尾点空格，Linux 非 UTF-8）。
+// 反斜杠按目标平台处理（Windows 视为分隔符，Linux 保留为文件名字符）；
+// 拒绝空名、绝对路径、盘符、UNC、空段、..、NUL 以及平台非法名称
+// （Windows 非法字符/保留名/结尾点空格，Linux 非 UTF-8）。
 // 最后用 filepath.Rel + filepath.IsLocal 二次确认目标路径位于 target 内。
 func restoreRelPath(target string, file *zip.File) (rel string, isDir bool, err error) {
 	name := file.Name
-	isDir = strings.HasSuffix(name, "/") || file.FileInfo().IsDir()
 	if name == "" {
-		return "", isDir, errors.New("zip 条目名为空，已跳过")
+		return "", false, errors.New("zip 条目名为空，已跳过")
 	}
 	if strings.ContainsRune(name, 0) {
-		return "", isDir, fmt.Errorf("zip 条目名包含 NUL 字符，已跳过: %q", name)
+		return "", false, fmt.Errorf("zip 条目名包含 NUL 字符，已跳过: %q", name)
 	}
 
-	rel = strings.ReplaceAll(name, "\\", "/")
+	rel = fsutil.NormalizeArchiveName(name)
+	isDir = strings.HasSuffix(rel, "/") || file.FileInfo().IsDir()
 	if isDir {
 		rel = strings.TrimSuffix(rel, "/")
 	}
@@ -552,7 +563,7 @@ func restoreRelPath(target string, file *zip.File) (rel string, isDir bool, err 
 	if strings.HasPrefix(rel, "/") {
 		return "", isDir, fmt.Errorf("zip 条目为绝对路径或 UNC 路径，已跳过: %s", name)
 	}
-	if len(rel) >= 2 && rel[1] == ':' && restoreASCIILetter(rel[0]) {
+	if fsutil.HasDriveLetter(rel) {
 		return "", isDir, fmt.Errorf("zip 条目包含 Windows 盘符，已跳过: %s", name)
 	}
 
@@ -579,10 +590,6 @@ func restoreRelPath(target string, file *zip.File) (rel string, isDir bool, err 
 	return rel, isDir, nil
 }
 
-func restoreASCIILetter(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
 // restoreParent 返回 "/" 相对路径的父目录；顶层文件返回空串。
 func restoreParent(rel string) string {
 	if i := strings.LastIndexByte(rel, '/'); i >= 0 {
@@ -591,15 +598,31 @@ func restoreParent(rel string) string {
 	return ""
 }
 
-// restoreMkdirAll 逐段创建目标目录，拒绝经由已存在的符号链接或非目录组件
-// 写入，保证恢复不会逃出 TargetDir。
-func restoreMkdirAll(target, relDir string) error {
+// mkdirAll 逐段创建目标目录，拒绝经由已存在的符号链接或非目录组件写入，
+// 保证恢复不会逃出 TargetDir。已验证/创建的目录按相对路径缓存在 run 内，
+// 避免每个文件重复从 target 开始 Lstat；恢复任务串行执行，缓存不会跨任务
+// 共享。若恢复期间有外部进程替换目录，缓存本身无法替代最终写入系统调用，
+// 这里依靠任务锁与单写者约束。
+func (r *restoreRun) mkdirAll(relDir string) error {
 	if relDir == "" || relDir == "." {
 		return nil
 	}
-	current := target
+	if _, ok := r.verifiedDirs[relDir]; ok {
+		return nil
+	}
+
+	current := r.target
+	prefix := ""
 	for _, segment := range strings.Split(relDir, "/") {
+		if prefix == "" {
+			prefix = segment
+		} else {
+			prefix += "/" + segment
+		}
 		current = filepath.Join(current, segment)
+		if _, ok := r.verifiedDirs[prefix]; ok {
+			continue
+		}
 
 		info, err := os.Lstat(current)
 		if err == nil {
@@ -609,6 +632,7 @@ func restoreMkdirAll(target, relDir string) error {
 			if !info.IsDir() {
 				return fmt.Errorf("路径不是目录: %s", current)
 			}
+			r.verifiedDirs[prefix] = struct{}{}
 			continue
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
@@ -617,10 +641,12 @@ func restoreMkdirAll(target, relDir string) error {
 		if err := os.Mkdir(current, 0o755); err != nil {
 			// 并发恢复可能刚好创建了同一目录；以最终状态为准。
 			if info, statErr := os.Lstat(current); statErr == nil && info.IsDir() {
+				r.verifiedDirs[prefix] = struct{}{}
 				continue
 			}
 			return fmt.Errorf("创建目录失败 %s: %w", current, err)
 		}
+		r.verifiedDirs[prefix] = struct{}{}
 	}
 	return nil
 }

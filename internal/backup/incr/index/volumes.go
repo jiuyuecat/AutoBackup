@@ -96,6 +96,17 @@ func (q *Queries) UpdateVolumeName(ctx context.Context, id int64, name string) e
 	return checkAffected(res, fmt.Sprintf("卷 %d", id))
 }
 
+// UpdateVolumeSizeHash 用磁盘实际大小与整体哈希更新卷记录；用于修复陈旧
+// 的 remotevolume 元数据。卷不存在时返回 ErrNotFound。
+func (q *Queries) UpdateVolumeSizeHash(ctx context.Context, id, size int64, hash string) error {
+	res, err := q.q.ExecContext(ctx,
+		`UPDATE remotevolume SET size = ?, hash = ? WHERE id = ?`, size, hash, id)
+	if err != nil {
+		return fmt.Errorf("更新卷 %d 的大小/哈希失败: %w", id, err)
+	}
+	return checkAffected(res, fmt.Sprintf("卷 %d", id))
+}
+
 // UpdateVolumeState 更新卷状态；卷不存在时返回 ErrNotFound。
 func (q *Queries) UpdateVolumeState(ctx context.Context, id int64, state string) error {
 	res, err := q.q.ExecContext(ctx, `UPDATE remotevolume SET state = ? WHERE id = ?`, state, id)
@@ -129,27 +140,6 @@ func scanVolume(scanner interface{ Scan(dest ...any) error }) (*RemoteVolume, er
 		return nil, err
 	}
 	return &v, nil
-}
-
-// ------------------------------- deletedblock -------------------------------
-
-// InsertDeletedBlock 写入已删除块记录并回填 ID。
-// 不设外键：记录允许指向已被删除的卷。
-func (q *Queries) InsertDeletedBlock(ctx context.Context, b *DeletedBlock) error {
-	if b == nil {
-		return errors.New("已删除块记录不能为空")
-	}
-	res, err := q.q.ExecContext(ctx, `INSERT INTO deletedblock (hash, size, volume_id)
-		VALUES (?, ?, ?)`, b.Hash, b.Size, b.VolumeID)
-	if err != nil {
-		return fmt.Errorf("写入已删除块 %q 失败: %w", b.Hash, err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return fmt.Errorf("读取已删除块 %q 的 ID 失败: %w", b.Hash, err)
-	}
-	b.ID = id
-	return nil
 }
 
 // ------------------------------ indexblocklink ------------------------------

@@ -10,63 +10,6 @@ import (
 	"autobackup/internal/backup/incr/core"
 )
 
-func TestReadBlock(t *testing.T) {
-	dir := t.TempDir()
-	w, err := NewBlockWriter(BlockWriterOptions{
-		TargetDir:  dir,
-		TaskID:     "read-block",
-		Blocksize:  8,
-		DblockSize: 1024,
-		SourceOS:   "windows",
-		Now:        testNow,
-	})
-	if err != nil {
-		t.Fatalf("NewBlockWriter: %v", err)
-	}
-	alpha := []byte("abcdefgh")
-	beta := []byte("ijkl")
-	if err := w.Add(core.HashBase64(alpha), alpha); err != nil {
-		t.Fatalf("Add alpha: %v", err)
-	}
-	if err := w.Add(core.HashBase64(beta), beta); err != nil {
-		t.Fatalf("Add beta: %v", err)
-	}
-	vol, err := w.Seal()
-	if err != nil {
-		t.Fatalf("Seal: %v", err)
-	}
-
-	got, err := ReadBlock(vol.Path, core.HashBase64(alpha))
-	if err != nil {
-		t.Fatalf("ReadBlock: %v", err)
-	}
-	if string(got) != string(alpha) {
-		t.Fatalf("ReadBlock = %q, want %q", got, alpha)
-	}
-
-	_, err = ReadBlock(vol.Path, core.HashBase64([]byte("missing")))
-	requireErrorContains(t, err, "缺少块")
-
-	_, err = ReadBlock(vol.Path, "")
-	requireErrorContains(t, err, "不能为空")
-
-	// 条目名正确但内容与名称哈希不一致。
-	mismatchPath := filepath.Join(dir, "mismatch.dblock.zip")
-	writeTestZip(t, mismatchPath, map[string][]byte{
-		core.HashBase64(alpha): []byte("different"),
-	})
-	_, err = ReadBlock(mismatchPath, core.HashBase64(alpha))
-	requireErrorContains(t, err, "校验失败")
-
-	// 不是 zip。
-	notZip := filepath.Join(dir, "not-a-zip.dblock.zip")
-	if err := os.WriteFile(notZip, []byte("this is not a zip"), 0o644); err != nil {
-		t.Fatalf("写测试文件失败: %v", err)
-	}
-	_, err = ReadBlock(notZip, core.HashBase64(alpha))
-	requireErrorContains(t, err, "打开数据卷失败")
-}
-
 func TestReadCorruptVolumes(t *testing.T) {
 	dir := t.TempDir()
 

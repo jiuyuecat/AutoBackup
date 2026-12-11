@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"unicode/utf8"
+
+	"autobackup/internal/fsutil"
 )
 
 type scanStats struct {
@@ -40,18 +42,37 @@ func (e *Engine) scan(ctx context.Context, source string, maxDepth int, filters 
 // maxDepth=1 只备份根目录文件，maxDepth=2 再包含一层子目录。
 //
 // 符号链接按参考实现跟随目标（os.Stat / ReadDir 会解析链接），因此必须防护
-// 目录循环与同一真实目录的重复遍历。fsutil 当前没有 inode/文件 ID API，
-// 这里用 filepath.EvalSymlinks 得到真实路径字符串集合作 visited 集合：
-// 对循环链接 EvalSymlinks 会返回 ELOOP 或已访问的真实路径，直接跳过。
-// 不用 inode 的另一个原因：Windows 与 Linux 的 inode 抽象不同，而业务层
-// 不允许按平台分支，真实路径集合在两端行为一致。
+// 目录循环与同一真实目录的重复遍历。visited 集合优先使用 fsutil.FileID
+// （Linux Dev+Ino，Windows 卷序列号+文件索引）；FileID 不可用时回退到
+// filepath.EvalSymlinks 的真实路径字符串，保持原有兼容行为。两者都跟随
+// 符号链接，语义与 os.Stat 一致。
 func (e *Engine) walk(ctx context.Context, source string, maxDepth int, filters *filterSet, rs *runState, hooks walkHooks) error {
-	rootReal, err := filepath.EvalSymlinks(source)
+	rootKey, err := directoryVisitKey(source)
 	if err != nil {
-		return fmt.Errorf("解析源目录真实路径失败 %s: %w", source, err)
+		return fmt.Errorf("解析源目录身份失败 %s: %w", source, err)
 	}
-	seen := map[string]struct{}{filepath.Clean(rootReal): {}}
+	seen := map[string]struct{}{rootKey: {}}
 	return e.walkDir(ctx, source, "", 1, maxDepth, filters, seen, rs, hooks)
+}
+
+// directoryVisitKey 返回目录的 visited 键。优先使用文件 ID；Windows 上
+// 某些特殊文件系统/权限场景 GetFileInformationByHandle 可能失败，此时回退
+// 到 EvalSymlinks 的真实路径，避免把可备份目录误跳过。
+func directoryVisitKey(path string) (string, error) {
+	id, fileIDErr := fsutil.FileID(path)
+	if fileIDErr == nil {
+		// 某些网络/虚拟文件系统可能返回全零 ID；把它当作不可用，避免所有
+		// 目录共用同一个 visited 键而互相跳过。
+		if id.Volume != 0 || id.Index != 0 {
+			return fmt.Sprintf("id:%d:%d", id.Volume, id.Index), nil
+		}
+		fileIDErr = fmt.Errorf("文件 ID 为空")
+	}
+	real, evalErr := filepath.EvalSymlinks(path)
+	if evalErr != nil {
+		return "", fmt.Errorf("%v；回退解析真实路径失败: %w", fileIDErr, evalErr)
+	}
+	return "path:" + filepath.Clean(real), nil
 }
 
 func (e *Engine) walkDir(ctx context.Context, absDir, relDir string, depth, maxDepth int, filters *filterSet, seen map[string]struct{}, rs *runState, hooks walkHooks) error {
@@ -108,12 +129,11 @@ func (e *Engine) walkDir(ctx context.Context, absDir, relDir string, depth, maxD
 			if maxDepth != 0 && depth >= maxDepth {
 				continue
 			}
-			real, err := filepath.EvalSymlinks(abs)
+			key, err := directoryVisitKey(abs)
 			if err != nil {
 				rs.addWarning(fmt.Sprintf("跳过目录 %s: %v", rel, err))
 				continue
 			}
-			key := filepath.Clean(real)
 			if _, ok := seen[key]; ok {
 				rs.addWarning(fmt.Sprintf("跳过目录 %s: 检测到符号链接循环或重复目录", rel))
 				continue

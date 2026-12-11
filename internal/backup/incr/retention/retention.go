@@ -338,29 +338,11 @@ func deleteVersions(ctx context.Context, db *index.DB, task config.Task, targetD
 		return Report{}, fmt.Errorf("[%s] 清理孤儿块序列失败: %w", task.ID, err)
 	}
 
-	blocks, err := tx.ListUnreferencedBlocks(ctx)
+	// 集合操作一次完成“记录已删除块 + 删除 block 行”，避免大版本删除时
+	// 逐块执行两条语句导致事务过长。
+	deletedBlocks, err := tx.MoveUnreferencedBlocksToDeleted(ctx)
 	if err != nil {
-		return Report{}, fmt.Errorf("[%s] 查询未引用块失败: %w", task.ID, err)
-	}
-	var deletedBlocks int64
-	for _, block := range blocks {
-		if err := ctx.Err(); err != nil {
-			return Report{}, err
-		}
-		if err := tx.InsertDeletedBlockIgnore(ctx, &index.DeletedBlock{
-			Hash:     block.Hash,
-			Size:     block.Size,
-			VolumeID: block.VolumeID,
-		}); err != nil {
-			return Report{}, fmt.Errorf("[%s] 记录已删除块 %s 失败: %w", task.ID, block.Hash, err)
-		}
-		if err := tx.DeleteBlock(ctx, block.ID); err != nil {
-			if errors.Is(err, index.ErrNotFound) {
-				continue
-			}
-			return Report{}, fmt.Errorf("[%s] 删除未引用块 %s 失败: %w", task.ID, block.Hash, err)
-		}
-		deletedBlocks++
+		return Report{}, fmt.Errorf("[%s] 清理未引用块失败: %w", task.ID, err)
 	}
 
 	if err := tx.Commit(); err != nil {

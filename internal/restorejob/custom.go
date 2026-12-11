@@ -25,7 +25,7 @@ const customCacheDir = "restore-cache"
 
 var (
 	customDListRE = regexp.MustCompile(`^([A-Za-z0-9_.-]{1,64})_\d{8}_\d{6}(?:_\d+)?\.dlist\.zip$`)
-	customFullRE  = regexp.MustCompile(`^([A-Za-z0-9_.-]{1,64})_\d{8}_\d{6}\.zip$`)
+	customFullRE  = regexp.MustCompile(`^([A-Za-z0-9_.-]{1,64})_\d{8}_\d{6}(?:_\d+)?\.zip$`)
 )
 
 // CustomSource 是一个未注册为任务的自定义恢复目录。

@@ -247,6 +247,15 @@ onMounted(() => {
   </Teleport>
 
   <div class="settings-page">
+    <div v-if="loadError" class="inline-banner settings-load-error" role="alert">
+      <span>
+        设置加载失败：{{ loadError }}。当前表单显示的不是服务端实际配置，保存已禁用。
+      </span>
+      <button type="button" class="link-btn" :disabled="loading" @click="load">
+        {{ loading ? '重试中…' : '重试' }}
+      </button>
+    </div>
+
     <div v-if="banner" class="banner" :class="`banner-${banner.kind}`" role="status">
       <span class="banner-text">{{ banner.text }}</span>
       <button type="button" class="banner-close" aria-label="关闭提示" @click="banner = null">
@@ -265,7 +274,7 @@ onMounted(() => {
               type="text"
               class="text-input"
               placeholder="0.0.0.0"
-              :disabled="loading || saving"
+              :disabled="loading || saving || loadError !== ''"
             />
             <div class="hint">0.0.0.0 监听所有 IPv4 地址；:: 监听所有 IPv6。</div>
           </div>
@@ -278,7 +287,7 @@ onMounted(() => {
               class="text-input"
               min="1"
               max="65535"
-              :disabled="loading || saving"
+              :disabled="loading || saving || loadError !== ''"
             />
           </div>
         </div>
@@ -292,7 +301,7 @@ onMounted(() => {
               id="settings-log-level"
               v-model="form.logLevel"
               class="text-input"
-              :disabled="loading || saving"
+              :disabled="loading || saving || loadError !== ''"
             >
               <option v-for="level in LOG_LEVELS" :key="level.value" :value="level.value">
                 {{ level.label }}
@@ -406,6 +415,14 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.settings-load-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
 }
 
 .settings-card .form-grid {

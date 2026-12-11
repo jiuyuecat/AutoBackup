@@ -98,6 +98,9 @@ type restoreFixture struct {
 	specs      []restoreSpec
 	canSymlink bool
 
+	// sourceOS 只影响 fileset.SourceOS（元数据应用）；默认留空表示未知来源，
+	// 保持原有 uid/gid=0/0 跳过的行为。
+	sourceOS  string
 	filesetID int64
 }
 
@@ -132,6 +135,11 @@ func restoreNewFixture(t *testing.T) *restoreFixture {
 	f.canSymlink = restoreProbeSymlink(t, base)
 	t.Logf("当前环境支持创建符号链接: %v", f.canSymlink)
 	return f
+}
+
+// setSourceOS 设置构造版本的来源系统，影响元数据恢复的属主告警。
+func (f *restoreFixture) setSourceOS(sourceOS string) {
+	f.sourceOS = sourceOS
 }
 
 // addRaw 直接追加一个条目。
@@ -427,7 +435,7 @@ func (f *restoreFixture) build() {
 		FileCount: fileCount,
 		TotalSize: totalSize,
 		IsFull:    true,
-		SourceOS:  "linux",
+		SourceOS:  f.sourceOS,
 	}
 	f.must(f.db.InsertFileSet(ctx, fileSet))
 	f.filesetID = fileSet.ID

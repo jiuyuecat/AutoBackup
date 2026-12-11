@@ -1,7 +1,6 @@
 package volume
 
 import (
-	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -102,15 +101,6 @@ func ValidName(name string) bool {
 		return false
 	}
 	return filepath.Base(name) == name && filepath.IsLocal(name)
-}
-
-// SafePath 校验卷名后返回它在目标目录布局中的正式路径。卷名非法时返回
-// 错误，调用方不得再自行拼接路径。
-func SafePath(targetDir, name string) (string, error) {
-	if !ValidName(name) {
-		return "", fmt.Errorf("卷名 %q 不是合法的本地文件名", name)
-	}
-	return Path(targetDir, name), nil
 }
 
 // matchRandomVolume 判断 rest（任务前缀之后的部分）是否为

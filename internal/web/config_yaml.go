@@ -28,7 +28,7 @@ type configTaskYAML struct {
 	ID               string       `yaml:"id"`
 	Name             string       `yaml:"name"`
 	Type             string       `yaml:"type"`
-	Enabled          bool         `yaml:"enabled"`
+	Enabled          *bool        `yaml:"enabled"`
 	SourcePath       string       `yaml:"source_path"`
 	TargetPath       string       `yaml:"target_path"`
 	Depth            int          `yaml:"depth"`
@@ -174,6 +174,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 				out.Errors = append(out.Errors, configImportError{ID: task.ID, Error: "更新任务失败"})
 				continue
 			}
+			s.filesCache.invalidateTask(task.ID)
 			out.Imported = append(out.Imported, configImportItem{ID: task.ID, Action: "updated"})
 		case errors.Is(err, config.ErrNotFound):
 			if err := s.store.CreateTask(ctx, &task); err != nil {
@@ -197,7 +198,7 @@ func taskToYAML(task config.Task) configTaskYAML {
 		ID:               task.ID,
 		Name:             task.Name,
 		Type:             task.Type,
-		Enabled:          task.Enabled,
+		Enabled:          boolPtr(task.Enabled),
 		SourcePath:       task.SourcePath,
 		TargetPath:       task.TargetPath,
 		Depth:            task.Depth,
@@ -219,11 +220,15 @@ func taskToYAML(task config.Task) configTaskYAML {
 }
 
 func taskFromYAML(item configTaskYAML) config.Task {
+	enabled := true
+	if item.Enabled != nil {
+		enabled = *item.Enabled
+	}
 	task := config.Task{
 		ID:               item.ID,
 		Name:             item.Name,
 		Type:             item.Type,
-		Enabled:          item.Enabled,
+		Enabled:          enabled,
 		SourcePath:       item.SourcePath,
 		TargetPath:       item.TargetPath,
 		Depth:            item.Depth,
@@ -247,26 +252,13 @@ func taskFromYAML(item configTaskYAML) config.Task {
 			})
 		}
 	}
+	normalizeTaskDefaults(&task)
 	return task
 }
 
-// validateImportedTask 复用 config.ValidateTask 与 Web 任务的增强校验。
-// 全量任务不使用块参数：校验时补默认值，与 POST /api/tasks 的口径一致。
+// validateImportedTask 复用 Web 任务的统一校验；默认值已在 taskFromYAML
+// 归一，不再单独为全量任务补块参数。
 func validateImportedTask(task config.Task) string {
-	base := task
-	if base.Type == config.TaskTypeFull {
-		if base.Blocksize <= 0 {
-			base.Blocksize = 1
-		}
-		if base.DblockSize <= 0 {
-			base.DblockSize = 1
-		}
-		base.KeepVersions = 0
-		base.KeepTime = ""
-	}
-	if err := config.ValidateTask(base); err != nil {
-		return err.Error()
-	}
 	if verr := validateTaskInput(task); verr != nil {
 		return verr.Msg
 	}

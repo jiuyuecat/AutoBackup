@@ -169,37 +169,6 @@ body {
   font-size: 12.5px;
 }
 
-.sidebar-about {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 40px;
-  padding: 8px 8px;
-  border-radius: 8px;
-  color: var(--sidebar-text);
-  font-size: 14px;
-}
-
-.sidebar-about:hover {
-  background: var(--sidebar-hover);
-  color: var(--sidebar-text);
-}
-
-.sidebar-about[aria-current='page'] {
-  background: var(--sidebar-active);
-}
-
-.sidebar-divider {
-  height: 1px;
-  margin: 4px 6px 6px;
-  background: var(--sidebar-border);
-}
-
-.sidebar-connection {
-  padding: 0 8px;
-  font-size: 12px;
-}
-
 .sidebar-build {
   padding: 0 8px;
   font-size: 13.5px;
@@ -250,10 +219,6 @@ body {
 
 .card {
   border-radius: 12px;
-}
-
-.task-card-bar {
-  border-radius: 12px 12px 0 0;
 }
 
 .wizard {

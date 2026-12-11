@@ -47,6 +47,18 @@ func writeTestFile(t *testing.T, dir, name string, data string) string {
 	return path
 }
 
+// writeRawFile 在指定路径写入文件，用于构造放错子目录的卷。
+func writeRawFile(t *testing.T, path, data string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("创建父目录失败: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatalf("写入测试文件 %s 失败: %v", path, err)
+	}
+	return path
+}
+
 func insertTestVolume(t *testing.T, db *index.DB, name, volumeType string) {
 	t.Helper()
 	v := &index.RemoteVolume{
@@ -80,6 +92,14 @@ func itemNames(items []Item) []string {
 		names = append(names, item.Name)
 	}
 	return names
+}
+
+func itemRels(items []Item) []string {
+	rels := make([]string, 0, len(items))
+	for _, item := range items {
+		rels = append(rels, item.Rel)
+	}
+	return rels
 }
 
 func mustExist(t *testing.T, path string) {
@@ -131,7 +151,8 @@ func TestAnalyzeSelectsUnrecordedAndSorts(t *testing.T) {
 	writeTestFile(t, target, recorded, "recorded")
 	insertTestVolume(t, db, recorded, "blocks")
 
-	// 其他任务卷、同前缀但不严格匹配的卷名、普通文件、目录形态的卷名都应被忽略。
+	// 其他任务卷、同前缀但不严格匹配的卷名、普通文件、目录形态的卷名都应被
+	// 忽略 Items；前三类属于 Others（目录不是普通文件，不参与分析）。
 	writeTestFile(t, target, blockName("task02", 'e'), "other")
 	writeTestFile(t, target, "task01_bad.dblock.zip", "loose-name")
 	writeTestFile(t, target, "task01_notes.txt", "notes")
@@ -147,6 +168,15 @@ func TestAnalyzeSelectsUnrecordedAndSorts(t *testing.T) {
 	wantNames := []string{list, blockA, blockB, idx}
 	if got := itemNames(report.Items); !reflect.DeepEqual(got, wantNames) {
 		t.Errorf("Items = %v，期望 %v", got, wantNames)
+	}
+	wantRels := []string{
+		list,
+		"dblock/" + blockA,
+		"dblock/" + blockB,
+		"dindex/" + idx,
+	}
+	if got := itemRels(report.Items); !reflect.DeepEqual(got, wantRels) {
+		t.Errorf("Items Rel = %v，期望 %v", got, wantRels)
 	}
 	wantTypes := []Type{TypeList, TypeBlock, TypeBlock, TypeIndex}
 	for i, item := range report.Items {
@@ -168,6 +198,77 @@ func TestAnalyzeSelectsUnrecordedAndSorts(t *testing.T) {
 	if report.BlockedReason == "" {
 		t.Error("BlockedReason 为空，存在未记录 dlist 时应给出说明")
 	}
+
+	wantOtherRels := []string{
+		"dblock/" + "task01_bad.dblock.zip",
+		"dblock/" + blockName("task02", 'e'),
+		"task01_notes.txt",
+	}
+	if got := itemRels(report.Others); !reflect.DeepEqual(got, wantOtherRels) {
+		t.Errorf("Others Rel = %v，期望 %v", got, wantOtherRels)
+	}
+	wantOtherTypes := []Type{TypeBlock, TypeBlock, TypeOther}
+	for i, item := range report.Others {
+		if item.Type != wantOtherTypes[i] {
+			t.Errorf("Others[%d].Type = %q，期望 %q", i, item.Type, wantOtherTypes[i])
+		}
+	}
+	wantOthersSize := int64(len("loose-name") + len("other") + len("notes"))
+	if report.OthersSize != wantOthersSize {
+		t.Errorf("OthersSize = %d，期望 %d", report.OthersSize, wantOthersSize)
+	}
+	// ByType/TotalSize 只统计 Items，不能混入 Others。
+	if _, ok := report.ByType["other"]; ok {
+		t.Errorf("ByType 不应包含 other 键: %v", report.ByType)
+	}
+}
+
+// TestAnalyzeRecordedNameInWrongDirIsOther 验证已记录名字的错位副本与放错
+// 子目录的卷都进入 Others，而不是被当作已记录文件忽略。
+func TestAnalyzeRecordedNameInWrongDirIsOther(t *testing.T) {
+	target := t.TempDir()
+	db := testDB(t)
+	task := testTask("task01", target)
+
+	recorded := blockName(task.ID, 'a')
+	writeTestFile(t, target, recorded, "recorded")
+	insertTestVolume(t, db, recorded, "blocks")
+
+	// 同名副本放在 dindex/ 下（错误子目录），名字虽然已记录，磁盘副本仍是
+	// 不属于本任务正式布局的文件。
+	writeRawFile(t, filepath.Join(target, "dindex", recorded), "misplaced-copy")
+	strayBlock := blockName(task.ID, 'b')
+	writeRawFile(t, filepath.Join(target, strayBlock), "root-block")
+	writeTestFile(t, target, "readme.txt", "hello")
+
+	report, err := Analyze(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("Analyze 失败: %v", err)
+	}
+	if len(report.Items) != 0 {
+		t.Errorf("Items = %v，期望为空（正确位置的卷已记录）", itemNames(report.Items))
+	}
+	wantOthers := []string{
+		"dindex/" + recorded,
+		"readme.txt",
+		strayBlock,
+	}
+	if got := itemRels(report.Others); !reflect.DeepEqual(got, wantOthers) {
+		t.Errorf("Others = %v，期望 %v", got, wantOthers)
+	}
+	wantTypes := []Type{TypeBlock, TypeOther, TypeBlock}
+	for i, item := range report.Others {
+		if item.Type != wantTypes[i] {
+			t.Errorf("Others[%d].Type = %q，期望 %q", i, item.Type, wantTypes[i])
+		}
+	}
+	if report.TotalSize != 0 || report.Recoverable != 0 || report.BlockedReason != "" {
+		t.Errorf("Items 为空时统计应为零值: %+v", report)
+	}
+	wantOthersSize := int64(len("misplaced-copy") + len("hello") + len("root-block"))
+	if report.OthersSize != wantOthersSize {
+		t.Errorf("OthersSize = %d，期望 %d", report.OthersSize, wantOthersSize)
+	}
 }
 
 func TestAnalyzeEmptyAndMissingTarget(t *testing.T) {
@@ -184,7 +285,10 @@ func TestAnalyzeEmptyAndMissingTarget(t *testing.T) {
 			if report.Items == nil || len(report.Items) != 0 {
 				t.Errorf("Items = %v，期望空切片", report.Items)
 			}
-			if report.TotalSize != 0 || report.Recoverable != 0 || report.BlockedReason != "" {
+			if report.Others == nil || len(report.Others) != 0 {
+				t.Errorf("Others = %v，期望空切片", report.Others)
+			}
+			if report.TotalSize != 0 || report.OthersSize != 0 || report.Recoverable != 0 || report.BlockedReason != "" {
 				t.Errorf("Report = %+v，期望零值统计", report)
 			}
 			for _, typ := range []string{"dlist", "dblock", "dindex"} {
@@ -301,7 +405,7 @@ func TestCleanupAllowProtectedQuarantinesList(t *testing.T) {
 	}
 	mustNotExist(t, volume.Path(target, block))
 	mustNotExist(t, listPath)
-	mustExist(t, filepath.Join(wantDir, block))
+	mustExist(t, filepath.Join(wantDir, volume.DirBlocks, block))
 	mustExist(t, filepath.Join(wantDir, list))
 
 	// dlist 已隔离，再次分析时不再有可恢复版本。
@@ -377,10 +481,12 @@ func TestCleanupQuarantineAndRepeat(t *testing.T) {
 	if len(result.Skipped) != 0 {
 		t.Errorf("Skipped = %v，期望为空", result.Skipped)
 	}
-	for _, name := range []string{blockA, blockB, idx} {
+	for _, name := range []string{blockA, blockB} {
 		mustNotExist(t, volume.Path(target, name))
-		mustExist(t, filepath.Join(wantDir, name))
+		mustExist(t, filepath.Join(wantDir, volume.DirBlocks, name))
 	}
+	mustNotExist(t, volume.Path(target, idx))
+	mustExist(t, filepath.Join(wantDir, volume.DirIndexes, idx))
 
 	// 再调用一次：文件都已不在顶层，应返回 ErrNothingToClean。
 	result2, err := Cleanup(context.Background(), CleanupOptions{
@@ -426,7 +532,7 @@ func TestCleanupQuarantineDirCollision(t *testing.T) {
 	if result.QuarantineDir != wantDir {
 		t.Errorf("QuarantineDir = %q，期望 %q", result.QuarantineDir, wantDir)
 	}
-	mustExist(t, filepath.Join(wantDir, block))
+	mustExist(t, filepath.Join(wantDir, volume.DirBlocks, block))
 }
 
 func TestCleanupDelete(t *testing.T) {
@@ -501,7 +607,7 @@ func TestCleanupNamesSubsetAndSkipped(t *testing.T) {
 	if dirs := orphanDirs(t, target); len(dirs) != 1 {
 		t.Fatalf("隔离目录 = %v，期望 1 个", dirs)
 	}
-	mustExist(t, filepath.Join(target, filepath.Join(orphanDirs(t, target)[0]), selectedIndex))
+	mustExist(t, filepath.Join(target, filepath.Join(orphanDirs(t, target)[0]), volume.DirIndexes, selectedIndex))
 
 	// 未点名的未记录卷必须保留。
 	mustExist(t, volume.Path(target, unrecordedBlock))
@@ -558,5 +664,218 @@ func TestCleanupCancelledContext(t *testing.T) {
 	_, err := Cleanup(ctx, CleanupOptions{Task: task, Mode: ModeQuarantine})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v，期望 context.Canceled", err)
+	}
+}
+
+// ------------------------------ Others 清理 -------------------------------
+
+// TestCleanupOthersOnlyLeavesItems 验证只点名 Others 时绝不顺带处理未记录卷。
+func TestCleanupOthersOnlyLeavesItems(t *testing.T) {
+	target := t.TempDir()
+	db := testDB(t)
+	task := testTask("task01", target)
+	block := blockName(task.ID, 'a')
+	writeTestFile(t, target, block, "block")
+	writeTestFile(t, target, "notes.txt", "notes")
+
+	result, err := Cleanup(context.Background(), CleanupOptions{
+		Task:   task,
+		DB:     db,
+		Mode:   ModeQuarantine,
+		Others: []string{"notes.txt"},
+	})
+	if err != nil {
+		t.Fatalf("Cleanup 失败: %v", err)
+	}
+	if result.Quarantined != 1 || result.Deleted != 0 {
+		t.Errorf("Result = %+v，期望只隔离 1 个文件", result)
+	}
+	mustExist(t, volume.Path(target, block))
+	mustNotExist(t, filepath.Join(target, "notes.txt"))
+	dirs := orphanDirs(t, target)
+	if len(dirs) != 1 {
+		t.Fatalf("隔离目录 = %v，期望 1 个", dirs)
+	}
+	mustExist(t, filepath.Join(target, dirs[0], "notes.txt"))
+}
+
+// TestCleanupOthersOnlyNotProtectedByDlist 验证只清理 Others 时不因未记录 dlist
+// 被 ErrProtected 拒绝。
+func TestCleanupOthersOnlyNotProtectedByDlist(t *testing.T) {
+	target := t.TempDir()
+	db := testDB(t)
+	task := testTask("task01", target)
+	list := listName(task.ID, "20261210_030000")
+	writeTestFile(t, target, list, "list")
+	writeTestFile(t, target, "stray.bin", "stray")
+
+	report, err := Analyze(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("Analyze 失败: %v", err)
+	}
+	if report.Recoverable != 1 {
+		t.Fatalf("Recoverable = %d，期望 1", report.Recoverable)
+	}
+
+	result, err := Cleanup(context.Background(), CleanupOptions{
+		Task:   task,
+		DB:     db,
+		Mode:   ModeDelete,
+		Others: []string{"stray.bin"},
+	})
+	if err != nil {
+		t.Fatalf("只清理 Others 不应受 dlist 保护: %v", err)
+	}
+	if result.Deleted != 1 {
+		t.Errorf("Deleted = %d，期望 1", result.Deleted)
+	}
+	mustExist(t, volume.Path(target, list))
+	mustNotExist(t, filepath.Join(target, "stray.bin"))
+}
+
+// TestCleanupOthersQuarantineKeepsLayout 验证 Others 隔离保留相对目录结构。
+func TestCleanupOthersQuarantineKeepsLayout(t *testing.T) {
+	target := t.TempDir()
+	db := testDB(t)
+	task := testTask("task01", target)
+	writeTestFile(t, target, "notes.txt", "notes")
+	writeRawFile(t, filepath.Join(target, volume.DirBlocks, "ignore.bin"), "ignored")
+	writeRawFile(t, filepath.Join(target, volume.DirIndexes, "custom.dat"), "custom")
+
+	report, err := Analyze(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("Analyze 失败: %v", err)
+	}
+	wantRels := []string{
+		"dblock/ignore.bin",
+		"dindex/custom.dat",
+		"notes.txt",
+	}
+	if got := itemRels(report.Others); !reflect.DeepEqual(got, wantRels) {
+		t.Fatalf("Others = %v，期望 %v", got, wantRels)
+	}
+
+	fixed := time.Date(2026, 12, 10, 15, 4, 5, 0, time.Local)
+	result, err := Cleanup(context.Background(), CleanupOptions{
+		Task:   task,
+		DB:     db,
+		Mode:   ModeQuarantine,
+		Others: wantRels,
+		Now:    func() time.Time { return fixed },
+	})
+	if err != nil {
+		t.Fatalf("Cleanup 失败: %v", err)
+	}
+	if result.Quarantined != 3 {
+		t.Errorf("Quarantined = %d，期望 3", result.Quarantined)
+	}
+	wantDir := filepath.Join(target, "orphan-20261210_150405")
+	if result.QuarantineDir != wantDir {
+		t.Errorf("QuarantineDir = %q，期望 %q", result.QuarantineDir, wantDir)
+	}
+	mustExist(t, filepath.Join(wantDir, volume.DirBlocks, "ignore.bin"))
+	mustExist(t, filepath.Join(wantDir, volume.DirIndexes, "custom.dat"))
+	mustExist(t, filepath.Join(wantDir, "notes.txt"))
+	mustNotExist(t, filepath.Join(target, volume.DirBlocks, "ignore.bin"))
+	mustNotExist(t, filepath.Join(target, volume.DirIndexes, "custom.dat"))
+}
+
+// TestCleanupOthersUnknownRelSkipped 验证客户端传来的未知 rel（含路径穿越）
+// 一律跳过，不触碰任何客户端拼接的路径。
+func TestCleanupOthersUnknownRelSkipped(t *testing.T) {
+	target := t.TempDir()
+	db := testDB(t)
+	task := testTask("task01", target)
+	writeTestFile(t, target, "stray.bin", "stray")
+	writeTestFile(t, target, "escape.bin", "escape")
+
+	_, err := Cleanup(context.Background(), CleanupOptions{
+		Task:   task,
+		DB:     db,
+		Mode:   ModeDelete,
+		Others: []string{"../escape.bin", "missing.bin"},
+	})
+	if !errors.Is(err, ErrNothingToClean) {
+		t.Fatalf("err = %v，期望 ErrNothingToClean", err)
+	}
+	mustExist(t, filepath.Join(target, "escape.bin"))
+	mustExist(t, filepath.Join(target, "stray.bin"))
+
+	// 混入一个真实 Others 时只处理它，未知 rel 仍进 Skipped。
+	result, err := Cleanup(context.Background(), CleanupOptions{
+		Task:   task,
+		DB:     db,
+		Mode:   ModeDelete,
+		Others: []string{"stray.bin", "../escape.bin", "missing.bin"},
+	})
+	if err != nil {
+		t.Fatalf("Cleanup 失败: %v", err)
+	}
+	if result.Deleted != 1 {
+		t.Errorf("Deleted = %d，期望 1", result.Deleted)
+	}
+	wantSkipped := []string{"../escape.bin", "missing.bin"}
+	if !reflect.DeepEqual(result.Skipped, wantSkipped) {
+		t.Errorf("Skipped = %v，期望 %v", result.Skipped, wantSkipped)
+	}
+	mustNotExist(t, filepath.Join(target, "stray.bin"))
+	mustExist(t, filepath.Join(target, "escape.bin"))
+}
+
+// TestCleanupNamesAndOthersTogether 验证点名 Items 时可同时带 Others。
+func TestCleanupNamesAndOthersTogether(t *testing.T) {
+	target := t.TempDir()
+	db := testDB(t)
+	task := testTask("task01", target)
+	block := blockName(task.ID, 'a')
+	untouched := indexName(task.ID, 'b')
+	writeTestFile(t, target, block, "block")
+	writeTestFile(t, target, untouched, "index")
+	writeTestFile(t, target, "stray.bin", "stray")
+
+	result, err := Cleanup(context.Background(), CleanupOptions{
+		Task:   task,
+		DB:     db,
+		Mode:   ModeDelete,
+		Names:  []string{block},
+		Others: []string{"stray.bin"},
+	})
+	if err != nil {
+		t.Fatalf("Cleanup 失败: %v", err)
+	}
+	if result.Deleted != 2 {
+		t.Errorf("Deleted = %d，期望 2（点名卷 + Other）", result.Deleted)
+	}
+	mustNotExist(t, volume.Path(target, block))
+	mustNotExist(t, filepath.Join(target, "stray.bin"))
+	mustExist(t, volume.Path(target, untouched))
+}
+
+// TestAnalyzeIgnoresLegacyCorruptFiles 验证旧版 repair 原地隔离的
+// xxx.corrupt-时间戳 文件不会出现在 Items 或 Others 中。
+func TestAnalyzeIgnoresLegacyCorruptFiles(t *testing.T) {
+	target := t.TempDir()
+	db := testDB(t)
+	task := testTask("task01", target)
+
+	writeTestFile(t, target, listName(task.ID, "20261210_030000")+".corrupt-20261210_030000", "list")
+	writeRawFile(t, filepath.Join(target, volume.DirBlocks,
+		blockName(task.ID, 'a')+".corrupt-20261210_030000"), "block")
+	writeRawFile(t, filepath.Join(target, volume.DirIndexes,
+		indexName(task.ID, 'b')+".corrupt-20261210_030000"), "index")
+	writeTestFile(t, target, "notes.txt.corrupt-20261210_030000", "notes")
+
+	report, err := Analyze(context.Background(), Options{Task: task, DB: db})
+	if err != nil {
+		t.Fatalf("Analyze 失败: %v", err)
+	}
+	if len(report.Items) != 0 {
+		t.Errorf("历史隔离文件不应进入 Items: %v", itemRels(report.Items))
+	}
+	if len(report.Others) != 0 {
+		t.Errorf("历史隔离文件不应进入 Others: %v", itemRels(report.Others))
+	}
+	if report.TotalSize != 0 || report.OthersSize != 0 {
+		t.Errorf("统计不应包含历史隔离文件: total=%d others=%d", report.TotalSize, report.OthersSize)
 	}
 }

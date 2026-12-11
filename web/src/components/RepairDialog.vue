@@ -34,10 +34,12 @@ const emit = defineEmits<{
 const POLL_INTERVAL_MS = 500
 const RETRY_INTERVAL_MS = 1000
 const DELETE_CONFIRM_MS = 2000
+const OTHERS_DELETE_CONFIRM_MS = 4000
 const MAX_AFFECTED_FILES = 200
 const MAX_UNRECOVERABLE_FILES = 10
 const MAX_BAD_VOLUMES = 20
 const MAX_REPORT_ITEMS = 50
+const ORPHAN_DISPLAY_LIMIT = 200
 
 type VerifyMode = 'verify' | 'repair'
 
@@ -51,7 +53,11 @@ const expandedDirs = ref<Set<string>>(new Set())
 const orphans = ref<OrphanReport | null>(null)
 const orphansLoading = ref(false)
 const orphansError = ref('')
-const deleteConfirm = ref(false)
+/** 未记录卷/其他文件列表默认只渲染前 200 条，避免误选大目录时卡死。 */
+const showAllOrphans = ref(false)
+/** 两组文件的删除确认各自独立，避免点错组时误删。 */
+type DeleteConfirmGroup = 'items' | 'others'
+const deleteConfirmGroup = ref<DeleteConfirmGroup | null>(null)
 const lastCleanupMode = ref<CleanupMode | null>(null)
 const dialogRef = ref<HTMLElement | null>(null)
 
@@ -103,6 +109,19 @@ const cleanupIsDelete = computed(() => {
 })
 /** 存在未记录 dlist 时服务端要求清理请求显式带上 allow_dlist。 */
 const orphanHasDlist = computed(() => (orphans.value?.recoverable ?? 0) > 0)
+/** 目标目录中不属于本任务有效卷的其他文件。 */
+const orphanItems = computed(() => orphans.value?.items ?? [])
+const otherFiles = computed(() => orphans.value?.others ?? [])
+const visibleOrphanItems = computed(() =>
+  showAllOrphans.value
+    ? orphanItems.value
+    : orphanItems.value.slice(0, ORPHAN_DISPLAY_LIMIT),
+)
+const visibleOtherFiles = computed(() =>
+  showAllOrphans.value
+    ? otherFiles.value
+    : otherFiles.value.slice(0, ORPHAN_DISPLAY_LIMIT),
+)
 const orphanJobWarnings = computed(() => {
   const current = job.value
   if (current === null) return []
@@ -137,6 +156,17 @@ const summary = computed(() => {
     ),
     unrecoveredBlocks: details?.unrecovered_blocks ?? 0,
   }
+})
+
+const summaryLine = computed(() => {
+  const current = job.value
+  if (current === null) return ''
+  const checked = report.value?.volumes_checked ?? current.volumes_checked
+  const repaired = report.value?.repaired_metadata.length ?? 0
+  let line =
+    `本轮共校验 ${formatCount(checked)} 个卷，发现 ${formatCount(summary.value.badVolumes)} 个坏卷`
+  if (repaired > 0) line += `，已修复 ${formatCount(repaired)} 项`
+  return line
 })
 
 const affectedFiles = computed(() =>
@@ -291,7 +321,7 @@ function stopDeleteConfirm(): void {
     window.clearTimeout(deleteConfirmTimer)
     deleteConfirmTimer = undefined
   }
-  deleteConfirm.value = false
+  deleteConfirmGroup.value = null
 }
 
 function resetState(): void {
@@ -309,6 +339,7 @@ function resetState(): void {
   orphans.value = null
   orphansLoading.value = false
   orphansError.value = ''
+  showAllOrphans.value = false
   lastCleanupMode.value = null
 }
 
@@ -441,32 +472,41 @@ async function beginRebuild(): Promise<void> {
   }
 }
 
-function requestDeleteAll(): void {
+function requestDeleteGroup(group: DeleteConfirmGroup): void {
   if (starting.value || orphans.value === null) return
-  if (deleteConfirm.value) {
-    void beginCleanup('delete')
+  if (deleteConfirmGroup.value === group) {
+    void beginCleanup('delete', group)
     return
   }
   stopDeleteConfirm()
-  deleteConfirm.value = true
+  deleteConfirmGroup.value = group
   deleteConfirmTimer = window.setTimeout(() => {
     deleteConfirmTimer = undefined
-    deleteConfirm.value = false
-  }, DELETE_CONFIRM_MS)
+    deleteConfirmGroup.value = null
+  }, group === 'others' ? OTHERS_DELETE_CONFIRM_MS : DELETE_CONFIRM_MS)
 }
 
-async function beginCleanup(mode: CleanupMode): Promise<void> {
+async function beginCleanup(
+  mode: CleanupMode,
+  group: DeleteConfirmGroup = 'items',
+): Promise<void> {
   if (starting.value || job.value !== null || jobId.value !== '') return
-  const names = orphans.value?.items.map((item) => item.name) ?? []
-  if (names.length === 0) return
+  // 两组文件必须分开传参：只传 names 时服务端会清理全部未记录卷。
+  const names =
+    group === 'items' ? (orphans.value?.items.map((item) => item.name) ?? []) : []
+  const others =
+    group === 'others' ? (orphans.value?.others.map((item) => item.rel) ?? []) : []
+  const targets = group === 'items' ? names : others
+  if (targets.length === 0) return
   stopDeleteConfirm()
   lastCleanupMode.value = mode
   const mySession = session
   const taskId = props.taskId
+  const allowDlist = group === 'items' && orphanHasDlist.value
   starting.value = true
   error.value = ''
   try {
-    const started = await startCleanup(taskId, mode, names, orphanHasDlist.value)
+    const started = await startCleanup(taskId, mode, names, others, allowDlist)
     if (mySession !== session || !props.open) return
     applyStartedJob(started)
   } catch (err) {
@@ -595,9 +635,6 @@ onBeforeUnmount(() => {
             </span>
             <div class="repair-head-copy">
               <h3 id="repair-dialog-title" class="modal-title">校验与修复</h3>
-              <p class="repair-task-name">
-                检查任务的目标卷与索引是否一致；修复会在此基础上重建损坏的元数据，并尽量恢复可读块。
-              </p>
             </div>
             <span v-if="job" class="status-pill" :class="`tone-${status.tone}`">
               <span class="status-dot"></span>{{ status.label }}
@@ -673,15 +710,15 @@ onBeforeUnmount(() => {
             </p>
 
             <section
-              v-if="orphans !== null && orphans.items.length > 0"
+              v-if="orphanItems.length > 0"
               class="repair-orphans"
             >
               <h4 class="repair-orphans-title">
-                未记录的卷（{{ formatCount(orphans.items.length) }}）
+                未记录的卷（{{ formatCount(orphanItems.length) }}）
               </h4>
               <ul class="repair-orphan-list">
                 <li
-                  v-for="(item, index) in orphans.items"
+                  v-for="(item, index) in visibleOrphanItems"
                   :key="`${item.name}:${index}`"
                   class="repair-orphan-item"
                 >
@@ -695,6 +732,17 @@ onBeforeUnmount(() => {
                   <span class="repair-orphan-size">{{ formatBytes(item.size) }}</span>
                 </li>
               </ul>
+
+              <p
+                v-if="orphanItems.length > ORPHAN_DISPLAY_LIMIT"
+                class="hint repair-orphans-hint"
+              >
+                仅显示前 {{ ORPHAN_DISPLAY_LIMIT }} 条，共
+                {{ formatCount(orphanItems.length) }} 条。
+                <button type="button" class="link-btn" @click="showAllOrphans = !showAllOrphans">
+                  {{ showAllOrphans ? '收起' : '显示全部' }}
+                </button>
+              </p>
 
               <p v-if="orphanHasDlist" class="hint repair-orphans-hint">
                 包含未记录的版本清单，删除后该版本将无法恢复
@@ -714,7 +762,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="btn btn-ghost btn-sm"
                   :disabled="starting"
-                  @click="beginCleanup('quarantine')"
+                  @click="beginCleanup('quarantine', 'items')"
                 >
                   仅移动到隔离目录
                 </button>
@@ -722,9 +770,64 @@ onBeforeUnmount(() => {
                   type="button"
                   class="btn btn-danger btn-sm"
                   :disabled="starting"
-                  @click="requestDeleteAll"
+                  @click="requestDeleteGroup('items')"
                 >
-                  {{ deleteConfirm ? '确认删除？' : '删除多余的' }}
+                  {{ deleteConfirmGroup === 'items' ? '确认删除？' : '删除' }}
+                </button>
+              </div>
+            </section>
+
+            <section v-if="otherFiles.length > 0" class="repair-orphans">
+              <h4 class="repair-orphans-title">
+                其他文件（{{ formatCount(otherFiles.length) }}）
+              </h4>
+              <ul class="repair-orphan-list">
+                <li
+                  v-for="(item, index) in visibleOtherFiles"
+                  :key="`${item.rel}:${index}`"
+                  class="repair-orphan-item"
+                >
+                  <span
+                    class="tag repair-orphan-type"
+                    :class="`repair-orphan-type-${item.type}`"
+                  >
+                    {{ item.type }}
+                  </span>
+                  <span class="repair-orphan-name" :title="item.rel || item.name">
+                    {{ item.rel || item.name }}
+                  </span>
+                  <span class="repair-orphan-size">{{ formatBytes(item.size) }}</span>
+                </li>
+              </ul>
+
+              <p v-if="otherFiles.length > ORPHAN_DISPLAY_LIMIT" class="hint repair-orphans-hint">
+                仅显示前 {{ ORPHAN_DISPLAY_LIMIT }} 条，共
+                {{ formatCount(otherFiles.length) }} 条。
+                <button type="button" class="link-btn" @click="showAllOrphans = !showAllOrphans">
+                  {{ showAllOrphans ? '收起' : '显示全部' }}
+                </button>
+              </p>
+
+              <p class="hint repair-orphans-hint">
+                这些文件不属于当前任务的有效卷，可能属于其他任务或手工放入，删除后不可恢复
+              </p>
+
+              <div class="repair-orphan-actions">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  :disabled="starting"
+                  @click="beginCleanup('quarantine', 'others')"
+                >
+                  仅移动到隔离目录
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-danger btn-sm"
+                  :disabled="starting"
+                  @click="requestDeleteGroup('others')"
+                >
+                  {{ deleteConfirmGroup === 'others' ? '确认删除？' : '删除' }}
                 </button>
               </div>
             </section>
@@ -829,12 +932,12 @@ onBeforeUnmount(() => {
                       class="repair-message repair-message-ok"
                     >
                       <AppIcon name="check-circle" :size="16" />
-                      已删除 {{ formatCount(cleanupReport.deleted) }} 个卷（共
+                      已删除 {{ formatCount(cleanupReport.deleted) }} 个文件（共
                       {{ formatCount(cleanupTotal) }}）
                     </p>
                     <p v-else class="repair-message repair-message-ok">
                       <AppIcon name="check-circle" :size="16" />
-                      已隔离 {{ formatCount(cleanupReport.quarantined) }} 个卷（共
+                      已隔离 {{ formatCount(cleanupReport.quarantined) }} 个文件（共
                       {{ formatCount(cleanupTotal) }}）到
                       <span class="repair-mono">
                         {{ cleanupReport.quarantine_dir || '—' }}
@@ -883,63 +986,58 @@ onBeforeUnmount(() => {
               </template>
 
               <template v-else>
-                <p
-                  v-if="job.status === 'done' && summary.badVolumes === 0"
-                  class="repair-message repair-message-ok"
-                >
-                  <AppIcon name="check-circle" :size="16" />
-                  校验完成，未发现损坏的卷。
+                <p v-if="job.status === 'cancelled'" class="repair-message">
+                  作业已取消，以下为已完成的检查结果。
                 </p>
-              <p
-                v-else-if="job.status === 'done'"
-                class="repair-message repair-message-warn"
-              >
-                <AppIcon name="alert" :size="16" />
-                校验完成，共发现 {{ formatCount(summary.badVolumes) }} 个坏卷。
-              </p>
-              <p v-else-if="job.status === 'cancelled'" class="repair-message">
-                作业已取消，以下为已完成的检查结果。
-              </p>
-
-              <div class="repair-summary">
-                <div class="repair-stat">
-                  <span
-                    class="repair-stat-num"
-                    :class="{ 'repair-stat-warn': summary.badVolumes > 0 }"
-                  >
-                    {{ formatCount(summary.badVolumes) }}
-                  </span>
-                  <span class="repair-stat-label">坏卷</span>
+                <p
+                  v-if="job.status !== 'error'"
+                  class="repair-message"
+                  :class="summary.badVolumes > 0 ? 'repair-message-warn' : 'repair-message-ok'"
+                >
+                  <AppIcon
+                    :name="summary.badVolumes > 0 ? 'alert' : 'check-circle'"
+                    :size="16"
+                  />
+                  {{ summaryLine }}
+                </p>
+                <div class="repair-summary">
+                  <div class="repair-stat">
+                    <span
+                      class="repair-stat-num"
+                      :class="{ 'repair-stat-warn': summary.badVolumes > 0 }"
+                    >
+                      {{ formatCount(summary.badVolumes) }}
+                    </span>
+                    <span class="repair-stat-label">坏卷</span>
+                  </div>
+                  <div class="repair-stat">
+                    <span class="repair-stat-num">
+                      {{ formatCount(summary.affectedFiles) }}
+                    </span>
+                    <span class="repair-stat-label">受影响文件</span>
+                  </div>
+                  <div class="repair-stat">
+                    <span class="repair-stat-num">
+                      {{ formatCount(summary.affectedVersions) }}
+                    </span>
+                    <span class="repair-stat-label">受影响版本</span>
+                  </div>
+                  <div class="repair-stat">
+                    <span class="repair-stat-num">
+                      {{ formatCount(summary.recoveredBlocks) }}
+                    </span>
+                    <span class="repair-stat-label">已恢复块</span>
+                  </div>
+                  <div class="repair-stat">
+                    <span
+                      class="repair-stat-num"
+                      :class="{ 'repair-stat-err': summary.unrecoveredBlocks > 0 }"
+                    >
+                      {{ formatCount(summary.unrecoveredBlocks) }}
+                    </span>
+                    <span class="repair-stat-label">未恢复块</span>
+                  </div>
                 </div>
-                <div class="repair-stat">
-                  <span class="repair-stat-num">{{ formatCount(summary.affectedFiles) }}</span>
-                  <span class="repair-stat-label">受影响文件</span>
-                </div>
-                <div class="repair-stat">
-                  <span class="repair-stat-num">{{ formatCount(summary.affectedVersions) }}</span>
-                  <span class="repair-stat-label">受影响版本</span>
-                </div>
-                <div class="repair-stat">
-                  <span class="repair-stat-num">{{ formatCount(summary.recoveredBlocks) }}</span>
-                  <span class="repair-stat-label">已恢复块</span>
-                </div>
-                <div class="repair-stat">
-                  <span
-                    class="repair-stat-num"
-                    :class="{ 'repair-stat-err': summary.unrecoveredBlocks > 0 }"
-                  >
-                    {{ formatCount(summary.unrecoveredBlocks) }}
-                  </span>
-                  <span class="repair-stat-label">未恢复块</span>
-                </div>
-              </div>
-
-              <p v-if="report" class="hint repair-report-meta">
-                本次{{ modeLabel }}检查了 {{ formatCount(report.volumes_checked) }} 个卷。
-                <template v-if="report.repaired_metadata.length > 0">
-                  · 已修复 {{ formatCount(report.repaired_metadata.length) }} 项
-                </template>
-              </p>
 
               <template v-if="report">
                 <section v-if="report.bad_volumes.length > 0" class="repair-section">
@@ -1160,14 +1258,6 @@ onBeforeUnmount(() => {
   margin: 0;
 }
 
-.repair-task-name {
-  margin: 4px 0 0;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-}
-
 .repair-options {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1311,6 +1401,12 @@ onBeforeUnmount(() => {
 
 .repair-orphan-type-dindex {
   background: var(--panel);
+  color: var(--muted);
+}
+
+.repair-orphan-type-other {
+  background: var(--panel);
+  border-color: var(--border);
   color: var(--muted);
 }
 
@@ -1478,10 +1574,6 @@ onBeforeUnmount(() => {
   font-size: 10.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.repair-report-meta {
-  margin: 9px 0 0;
 }
 
 .repair-section {
