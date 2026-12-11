@@ -6,18 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"time"
 
-	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
-	"golang.org/x/sys/windows/svc/mgr"
 )
 
 const (
-	// serviceDescription 是安装时写入 SCM 的服务描述。
-	serviceDescription = "AutoBackup 自动备份服务"
 	// stopTimeout 是 SCM 请求停止后等待 run 回调完成清理的上限。
 	// 与 deploy/autobackup.service 的 TimeoutStopSec=30 保持一致。
 	stopTimeout = 30 * time.Second
@@ -134,108 +128,4 @@ func (h *handler) finish(err error) (bool, uint32) {
 		return false, 0
 	}
 	return true, 1
-}
-
-// Install 创建自动启动的 Windows 服务。
-//
-// 说明：当前 cmd/autobackup 入口不调用 Install/Uninstall；实际发布使用
-// scripts/install-service.ps1（sc.exe）。这两个函数仅由测试覆盖，保留为
-// 后续 CLI/运维工具化入口，如无规划可整体删除。
-//
-// dataDir 非空时作为 --data-dir 参数写入服务命令行；为空则使用程序默认的
-// “可执行文件同级目录”。安装需要管理员权限，Run 不会提权。
-func Install(name, displayName, exePath, dataDir string) error {
-	if err := validateName(name); err != nil {
-		return err
-	}
-	if displayName == "" {
-		displayName = name
-	}
-
-	if exePath == "" {
-		return errors.New("可执行文件路径不能为空")
-	}
-	absExe, err := filepath.Abs(exePath)
-	if err != nil {
-		return fmt.Errorf("解析可执行文件路径 %q 失败: %w", exePath, err)
-	}
-	info, err := os.Stat(absExe)
-	if err != nil {
-		return fmt.Errorf("可执行文件 %q 不可用: %w", absExe, err)
-	}
-	if info.IsDir() {
-		return fmt.Errorf("可执行文件路径 %q 是目录", absExe)
-	}
-
-	var args []string
-	if dataDir != "" {
-		absData, err := filepath.Abs(dataDir)
-		if err != nil {
-			return fmt.Errorf("解析数据目录 %q 失败: %w", dataDir, err)
-		}
-		args = append(args, "--data-dir="+absData)
-	}
-
-	m, err := mgr.Connect()
-	if err != nil {
-		return scmError("连接 Windows 服务控制管理器", err)
-	}
-	defer func() { _ = m.Disconnect() }()
-
-	cfg := mgr.Config{
-		DisplayName:  displayName,
-		Description:  serviceDescription,
-		StartType:    mgr.StartAutomatic,
-		ErrorControl: mgr.ErrorNormal,
-	}
-	s, err := m.CreateService(name, absExe, cfg, args...)
-	if err != nil {
-		switch {
-		case errors.Is(err, windows.ERROR_SERVICE_EXISTS):
-			return fmt.Errorf("Windows 服务 %q 已存在，请先卸载或改用其他名称", name)
-		case errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE):
-			return fmt.Errorf("Windows 服务 %q 正在删除中，请稍后重试", name)
-		default:
-			return scmError(fmt.Sprintf("创建 Windows 服务 %q", name), err)
-		}
-	}
-	_ = s.Close()
-	return nil
-}
-
-// Uninstall 删除指定的 Windows 服务。服务不存在时返回包装 ErrNotExist 的错误。
-// 服务正在运行时 SCM 会将删除标记延迟到停止之后，调用方应先停止服务。
-// 当前 cmd 入口不调用该函数，实际卸载使用 scripts/uninstall-service.ps1。
-func Uninstall(name string) error {
-	if err := validateName(name); err != nil {
-		return err
-	}
-
-	m, err := mgr.Connect()
-	if err != nil {
-		return scmError("连接 Windows 服务控制管理器", err)
-	}
-	defer func() { _ = m.Disconnect() }()
-
-	s, err := m.OpenService(name)
-	if err != nil {
-		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-			return fmt.Errorf("Windows 服务 %q 不存在: %w", name, ErrNotExist)
-		}
-		return scmError(fmt.Sprintf("打开 Windows 服务 %q", name), err)
-	}
-	defer func() { _ = s.Close() }()
-
-	if err := s.Delete(); err != nil {
-		return scmError(fmt.Sprintf("删除 Windows 服务 %q", name), err)
-	}
-	return nil
-}
-
-// scmError 为常见 SCM 错误补充可操作的提示。
-func scmError(action string, err error) error {
-	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		return fmt.Errorf("%s 失败（需要管理员权限运行）: %w", action, err)
-	}
-	return fmt.Errorf("%s 失败: %w", action, err)
 }

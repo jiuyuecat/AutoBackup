@@ -13,6 +13,7 @@ import (
 
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
+	"autobackup/internal/scheduler"
 )
 
 const (
@@ -53,6 +54,7 @@ type taskDTO struct {
 	Filters          []filterDTO `json:"filters"`
 	CreatedAt        string      `json:"created_at"`
 	UpdatedAt        string      `json:"updated_at"`
+	SortOrder        int         `json:"sort_order"`
 
 	// 以下字段由服务端根据调度器与 task_state 填充，写入时忽略。
 	Status      string `json:"status"`
@@ -146,6 +148,8 @@ func (s *Server) handleTaskPath(w http.ResponseWriter, r *http.Request) {
 			s.batchRun(w, r)
 		case id == "cancel" && r.Method == http.MethodPost:
 			s.batchCancel(w, r)
+		case id == "order" && r.Method == http.MethodPut:
+			s.reorderTasks(w, r)
 		default:
 			s.handleTaskItem(w, r, id)
 		}
@@ -237,12 +241,12 @@ func (s *Server) refreshScheduler(ctx context.Context) {
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	tasks, err := s.store.ListTasks(r.Context())
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "读取任务列表失败")
+		writeInternalError(w, r, "读取任务列表失败", err, "读取任务列表失败")
 		return
 	}
 	states, err := s.store.ListTaskStates(r.Context())
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "读取任务状态失败")
+		writeInternalError(w, r, "读取任务状态失败", err, "读取任务状态失败")
 		return
 	}
 	out := make([]taskDTO, 0, len(tasks))
@@ -265,7 +269,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	dto, err := s.taskDTO(r.Context(), task)
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "读取任务状态失败")
+		writeInternalError(w, r, "读取任务状态失败", err, "读取任务状态失败")
 		return
 	}
 	writeJSON(w, r, http.StatusOK, taskBody{OK: true, Task: dto})
@@ -295,6 +299,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, r, verr)
 		return
 	}
+	if verr := normalizeScheduleForWrite(&task); verr != nil {
+		writeValidationError(w, r, verr)
+		return
+	}
 
 	ctx := r.Context()
 	_, err = s.store.GetTask(ctx, task.ID)
@@ -307,7 +315,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	case !errors.Is(err, config.ErrNotFound):
-		writeError(w, r, http.StatusInternalServerError, "检查任务 ID 失败")
+		writeInternalError(w, r, "检查任务 ID 失败", err, "检查任务 ID 失败")
 		return
 	}
 
@@ -320,19 +328,19 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		writeError(w, r, http.StatusInternalServerError, "创建任务失败")
+		writeInternalError(w, r, "创建任务失败", err, "创建任务失败")
 		return
 	}
 	s.refreshScheduler(ctx)
 
 	saved, err := s.store.GetTask(ctx, task.ID)
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "读取新建任务失败")
+		writeInternalError(w, r, "读取新建任务失败", err, "读取新建任务失败")
 		return
 	}
 	dto, err := s.taskDTO(ctx, saved)
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "读取任务状态失败")
+		writeInternalError(w, r, "读取任务状态失败", err, "读取任务状态失败")
 		return
 	}
 	writeJSON(w, r, http.StatusCreated, taskBody{OK: true, Task: dto})
@@ -364,13 +372,17 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request, id string) {
 		writeValidationError(w, r, verr)
 		return
 	}
+	if verr := normalizeScheduleForWrite(&task); verr != nil {
+		writeValidationError(w, r, verr)
+		return
+	}
 
 	if err := s.store.UpdateTask(ctx, &task); err != nil {
 		if errors.Is(err, config.ErrNotFound) {
 			writeError(w, r, http.StatusNotFound, fmt.Sprintf("任务 %q 不存在", id))
 			return
 		}
-		writeError(w, r, http.StatusInternalServerError, "更新任务失败")
+		writeInternalError(w, r, "更新任务失败", err, "更新任务失败")
 		return
 	}
 	s.filesCache.invalidateTask(id)
@@ -378,12 +390,12 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request, id string) {
 
 	saved, err := s.store.GetTask(ctx, id)
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "读取更新后的任务失败")
+		writeInternalError(w, r, "读取更新后的任务失败", err, "读取更新后的任务失败")
 		return
 	}
 	dto, err := s.taskDTO(ctx, saved)
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "读取任务状态失败")
+		writeInternalError(w, r, "读取任务状态失败", err, "读取任务状态失败")
 		return
 	}
 	writeJSON(w, r, http.StatusOK, taskBody{OK: true, Task: dto})
@@ -425,7 +437,7 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request, id string) {
 	if removeData {
 		tasks, err := s.store.ListTasks(r.Context())
 		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, "读取任务列表失败")
+			writeInternalError(w, r, "读取任务列表失败", err, "读取任务列表失败")
 			return
 		}
 		resolvedTarget, err = validateTaskDataRemoval(task, s.dataDir, tasks)
@@ -563,26 +575,23 @@ func (s *Server) batchRun(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	existing, err := s.store.ExistingTaskIDs(r.Context(), ids)
+	if err != nil {
+		writeInternalError(w, r, "批量查询任务 ID 失败", err, "读取任务失败")
+		return
+	}
 	results := make([]batchResult, 0, len(ids))
 	for _, id := range ids {
 		result := batchResult{ID: id}
 		switch {
 		case strings.TrimSpace(id) == "":
 			result.Error = "任务 ID 不能为空"
+		case !existing[id]:
+			result.Error = fmt.Sprintf("任务 %q 不存在", id)
+		case s.sched.Enqueue(id):
+			result.OK = true
 		default:
-			if _, err := s.store.GetTask(r.Context(), id); err != nil {
-				if errors.Is(err, config.ErrNotFound) {
-					result.Error = fmt.Sprintf("任务 %q 不存在", id)
-				} else {
-					result.Error = "读取任务失败"
-				}
-				break
-			}
-			if s.sched.Enqueue(id) {
-				result.OK = true
-			} else {
-				result.Error = "任务已在运行或排队中，或调度器尚未加载该任务"
-			}
+			result.Error = "任务已在运行或排队中，或调度器尚未加载该任务"
 		}
 		results = append(results, result)
 	}
@@ -603,30 +612,75 @@ func (s *Server) batchCancel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	existing, err := s.store.ExistingTaskIDs(r.Context(), ids)
+	if err != nil {
+		writeInternalError(w, r, "批量查询任务 ID 失败", err, "读取任务失败")
+		return
+	}
 	results := make([]batchResult, 0, len(ids))
 	for _, id := range ids {
 		result := batchResult{ID: id}
 		switch {
 		case strings.TrimSpace(id) == "":
 			result.Error = "任务 ID 不能为空"
+		case !existing[id]:
+			result.Error = fmt.Sprintf("任务 %q 不存在", id)
+		case s.sched.Cancel(id):
+			result.OK = true
 		default:
-			if _, err := s.store.GetTask(r.Context(), id); err != nil {
-				if errors.Is(err, config.ErrNotFound) {
-					result.Error = fmt.Sprintf("任务 %q 不存在", id)
-				} else {
-					result.Error = "读取任务失败"
-				}
-				break
-			}
-			if s.sched.Cancel(id) {
-				result.OK = true
-			} else {
-				result.Error = "任务不在调度器中"
-			}
+			result.Error = "任务不在调度器中"
 		}
 		results = append(results, result)
 	}
 	writeJSON(w, r, http.StatusOK, batchBody{OK: true, Results: results})
+}
+
+// reorderTasks 处理 PUT /api/tasks/order：按给定 id 顺序一次性保存 sort_order。
+// 与批量运行/取消不同，重复 id 是不合法请求（顺序有歧义），必须返回 400。
+func (s *Server) reorderTasks(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		s.storeUnavailable(w, r)
+		return
+	}
+	var body batchRequest
+	if !decodeJSONBody(w, r, &body) {
+		return
+	}
+	if len(body.IDs) == 0 {
+		writeError(w, r, http.StatusBadRequest, "ids 不能为空")
+		return
+	}
+	if len(body.IDs) > maxBatchIDs {
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("ids 数量不能超过 %d", maxBatchIDs))
+		return
+	}
+	ids := make([]string, 0, len(body.IDs))
+	seen := make(map[string]struct{}, len(body.IDs))
+	for _, raw := range body.IDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			writeError(w, r, http.StatusBadRequest, "任务 ID 不能为空")
+			return
+		}
+		if _, exists := seen[id]; exists {
+			writeError(w, r, http.StatusBadRequest, fmt.Sprintf("任务 ID %q 重复", id))
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+
+	ctx := r.Context()
+	if err := s.store.ReorderTasks(ctx, ids); err != nil {
+		if errors.Is(err, config.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, "排序任务不存在")
+			return
+		}
+		writeInternalError(w, r, "保存任务顺序失败", err, "保存任务顺序失败")
+		return
+	}
+	s.refreshScheduler(ctx)
+	writeJSON(w, r, http.StatusOK, okBody{OK: true})
 }
 
 func decodeBatchIDs(w http.ResponseWriter, r *http.Request) ([]string, bool) {
@@ -675,7 +729,7 @@ func (s *Server) writeStoreError(w http.ResponseWriter, r *http.Request, err err
 		writeError(w, r, http.StatusNotFound, notFoundMsg)
 		return
 	}
-	writeError(w, r, http.StatusInternalServerError, "读取任务失败")
+	writeInternalError(w, r, "读取任务失败", err, "读取任务失败")
 }
 
 // taskDTO 把数据库任务与调度器/task_state 信息合并为 API 表示。
@@ -715,6 +769,7 @@ func (s *Server) taskDTOWithState(task config.Task, ts *config.TaskState) taskDT
 	return dto
 }
 
+// taskFromDTO 只读取可写字段；sort_order 由 DAO 维护，写入请求携带时不生效。
 func taskFromDTO(dto taskDTO) config.Task {
 	enabled := true
 	if dto.Enabled != nil {
@@ -782,6 +837,21 @@ func normalizeTaskDefaults(task *config.Task) {
 	}
 }
 
+// normalizeScheduleForWrite 让多时间点固定计划以升序去重的格式落库。
+// 校验已在调用前完成，这里只负责规范化；sort_order 不属于写入字段，不受影响。
+func normalizeScheduleForWrite(task *config.Task) *validationError {
+	normalized, err := scheduler.NormalizeSchedule(task.Schedule)
+	if err != nil {
+		return &validationError{
+			Field: "schedule",
+			Step:  4,
+			Msg:   fmt.Sprintf("调度计划 %q 无效: %v", task.Schedule, err),
+		}
+	}
+	task.Schedule = normalized
+	return nil
+}
+
 func boolPtr(value bool) *bool {
 	return &value
 }
@@ -806,6 +876,7 @@ func taskFromConfig(task config.Task) taskDTO {
 		DblockSize:       task.DblockSize,
 		CreatedAt:        task.CreatedAt,
 		UpdatedAt:        task.UpdatedAt,
+		SortOrder:        task.SortOrder,
 		Filters:          make([]filterDTO, 0, len(task.Filters)),
 	}
 	for _, f := range task.Filters {

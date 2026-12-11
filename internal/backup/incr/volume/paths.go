@@ -25,8 +25,6 @@ const (
 	// DirTemp 是增量卷写入时的临时目录名。临时目录不以 "." 开头，避免
 	// 在 Windows 资源管理器/部分同步工具中被当作隐藏目录忽略。
 	DirTemp = "tmp"
-	// LegacyDirTemp 是旧版本使用的临时目录名；启动时迁移到 DirTemp。
-	LegacyDirTemp = ".tmp"
 )
 
 // TempDir 返回目标的临时目录绝对路径。
@@ -43,36 +41,6 @@ func RemoveEmptyTempDir(targetDir string) {
 		return
 	}
 	_ = os.Remove(path)
-}
-
-// MigrateLegacyTempDir 把旧版 .tmp 目录迁移到 tmp。
-//
-//   - 只有旧目录存在且新目录不存在时，优先整体改名，保留 pending 清单等
-//     需要参与下次清理的文件；
-//   - 两个目录都存在时，只在旧目录为空时删除旧目录，绝不覆盖新目录；
-//   - 任何错误（权限、跨设备改名失败等）都静默忽略，调用方继续使用 tmp。
-func MigrateLegacyTempDir(targetDir string) {
-	legacy := filepath.Join(targetDir, LegacyDirTemp)
-	info, err := os.Lstat(legacy)
-	if err != nil || !info.IsDir() {
-		return
-	}
-
-	current := TempDir(targetDir)
-	if _, err := os.Lstat(current); err != nil {
-		if os.IsNotExist(err) {
-			_ = os.Rename(legacy, current)
-		}
-		return
-	}
-
-	entries, err := os.ReadDir(legacy)
-	if err != nil {
-		return
-	}
-	if len(entries) == 0 {
-		_ = os.Remove(legacy)
-	}
 }
 
 // SubdirForVolume 返回卷名对应的子目录（相对目标目录）；dlist 与无法识别

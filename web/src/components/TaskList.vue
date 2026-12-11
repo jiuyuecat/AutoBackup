@@ -18,8 +18,10 @@ const props = withDefaults(
     rows: TaskRow[]
     active: ActiveProgress[]
     busy?: boolean
+    /** 任务详情加载完成后才允许排序。 */
+    sortable?: boolean
   }>(),
-  { busy: false },
+  { busy: false, sortable: false },
 )
 
 const emit = defineEmits<{
@@ -30,9 +32,12 @@ const emit = defineEmits<{
   (e: 'restore', id: string): void
   (e: 'repair', id: string): void
   (e: 'logs', id: string): void
+  (e: 'reorder', ids: string[]): void
 }>()
 
 const expandedIds = ref<string[]>([])
+const dragId = ref<string | null>(null)
+const dragOverId = ref<string | null>(null)
 
 function isExpanded(id: string): boolean {
   return expandedIds.value.includes(id)
@@ -76,17 +81,137 @@ function percentOf(id: string): number {
   const item = activeOf(id)
   return item === undefined ? 0 : progressPercent(item.bytes_done, item.bytes_total)
 }
+
+function orderedIDs(): string[] {
+  return props.rows.map((row) => row.id)
+}
+
+function canSort(): boolean {
+  return props.sortable && !props.busy
+}
+
+function onDragStart(event: DragEvent, id: string): void {
+  if (!canSort()) {
+    event.preventDefault()
+    return
+  }
+  dragId.value = id
+  if (event.dataTransfer !== null) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', id)
+  }
+}
+
+function onDragOver(event: DragEvent, id: string): void {
+  if (!canSort() || dragId.value === null || dragId.value === id) return
+  event.preventDefault()
+  if (event.dataTransfer !== null) event.dataTransfer.dropEffect = 'move'
+  dragOverId.value = id
+}
+
+function onDragLeave(id: string): void {
+  if (dragOverId.value === id) dragOverId.value = null
+}
+
+function onDragEnd(): void {
+  dragId.value = null
+  dragOverId.value = null
+}
+
+function onDrop(event: DragEvent, targetId: string): void {
+  event.preventDefault()
+  if (!canSort()) return
+  const source = dragId.value ?? event.dataTransfer?.getData('text/plain') ?? ''
+  onDragEnd()
+  if (source === '' || source === targetId) return
+  const ids = orderedIDs()
+  const from = ids.indexOf(source)
+  const to = ids.indexOf(targetId)
+  if (from < 0 || to < 0) return
+  const [moved] = ids.splice(from, 1)
+  ids.splice(to, 0, moved)
+  emit('reorder', ids)
+}
+
+/** 上移/下移既服务触屏，也服务键盘方向键（HTML5 drag 在触屏不可用）。 */
+function move(id: string, delta: number): void {
+  if (!canSort()) return
+  const ids = orderedIDs()
+  const from = ids.indexOf(id)
+  const to = from + delta
+  if (from < 0 || to < 0 || to >= ids.length) return
+  const target = ids[to]
+  ids[to] = ids[from]
+  ids[from] = target
+  emit('reorder', ids)
+}
 </script>
 
 <template>
   <div class="tasklist">
     <article
-      v-for="row in rows"
+      v-for="(row, index) in rows"
       :key="row.id"
       class="task-item"
-      :class="{ open: isExpanded(row.id), disabled: !row.enabled }"
+      :class="{
+        open: isExpanded(row.id),
+        disabled: !row.enabled,
+        dragging: dragId === row.id,
+        'drag-over': dragOverId === row.id,
+      }"
+      @dragover="onDragOver($event, row.id)"
+      @dragleave="onDragLeave(row.id)"
+      @drop="onDrop($event, row.id)"
     >
       <div class="task-head">
+        <div class="task-sort" role="group" :aria-label="`调整任务 ${row.name} 的顺序`">
+          <button
+            type="button"
+            class="task-drag-handle"
+            :draggable="sortable && !busy"
+            :disabled="!sortable || busy"
+            :aria-label="`拖动排序任务 ${row.name}，也可用上下方向键移动`"
+            title="拖动排序（也可用上下方向键）"
+            @dragstart="onDragStart($event, row.id)"
+            @dragend="onDragEnd"
+            @keydown.up.prevent="move(row.id, -1)"
+            @keydown.down.prevent="move(row.id, 1)"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+              <circle cx="5" cy="3" r="1.25" />
+              <circle cx="11" cy="3" r="1.25" />
+              <circle cx="5" cy="8" r="1.25" />
+              <circle cx="11" cy="8" r="1.25" />
+              <circle cx="5" cy="13" r="1.25" />
+              <circle cx="11" cy="13" r="1.25" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="task-sort-btn"
+            :disabled="index === 0 || busy || !sortable"
+            :aria-label="`上移任务 ${row.name}`"
+            title="上移"
+            @click="move(row.id, -1)"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
+              <path d="M4 10l4-4 4 4" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="task-sort-btn"
+            :disabled="index === rows.length - 1 || busy || !sortable"
+            :aria-label="`下移任务 ${row.name}`"
+            title="下移"
+            @click="move(row.id, 1)"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
+              <path d="M4 6l4 4 4-4" />
+            </svg>
+          </button>
+        </div>
+
         <button
           type="button"
           class="task-toggle"
@@ -353,6 +478,78 @@ function percentOf(id: string): number {
 
 .task-item.open > .task-head {
   background: var(--panel-2);
+}
+
+.task-sort {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 1px;
+  padding-left: 6px;
+}
+
+.task-drag-handle,
+.task-sort-btn {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  transition:
+    background 0.15s ease,
+    color 0.15s ease;
+}
+
+.task-drag-handle {
+  cursor: grab;
+}
+
+.task-drag-handle:active {
+  cursor: grabbing;
+}
+
+.task-drag-handle svg {
+  fill: currentColor;
+}
+
+.task-sort-btn svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.task-drag-handle:hover:not(:disabled),
+.task-sort-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-2);
+}
+
+.task-drag-handle:focus-visible,
+.task-sort-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.task-drag-handle:disabled,
+.task-sort-btn:disabled {
+  color: #58585e;
+  cursor: not-allowed;
+}
+
+.task-item.dragging {
+  opacity: 0.55;
+}
+
+.task-item.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-soft);
 }
 
 .task-toggle {

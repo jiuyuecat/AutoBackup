@@ -8,6 +8,7 @@ import TaskList from '../components/TaskList.vue'
 import {
   cancelTask as apiCancelTask,
   deleteTask as apiDeleteTask,
+  reorderTasks as apiReorderTasks,
   runTask as apiRunTask,
 } from '../api/client'
 import type { TaskRow } from '../api/types'
@@ -28,32 +29,31 @@ const deleteData = ref(false)
 const repairTask = ref<{ id: string; name: string } | null>(null)
 
 const rows = computed<TaskRow[]>(() => {
+  // 行与顺序只来自任务详情；SSE 快照仅补充实时运行状态。
   const runtimeById = new Map(store.snapshot.tasks.map((task) => [task.id, task]))
-  const fullById = new Map(store.tasks.map((task) => [task.id, task]))
-  const ids = new Set<string>([
-    ...store.tasks.map((task) => task.id),
-    ...store.snapshot.tasks.map((task) => task.id),
-  ])
-  return [...ids]
-    .sort((a, b) => a.localeCompare(b))
-    .map((id) => {
-      const full = fullById.get(id)
-      const runtime = runtimeById.get(id)
+  return [...store.tasks]
+    .sort((a, b) => a.sort_order - b.sort_order)
+    .map((task) => {
+      const runtime = runtimeById.get(task.id)
       return {
-        id,
-        name: full?.name ?? runtime?.name ?? id,
-        type: full?.type ?? runtime?.type ?? 'full',
-        schedule: full?.schedule ?? runtime?.schedule ?? '',
-        source: full?.source_path ?? runtime?.source ?? '',
-        target_path: full?.target_path ?? '',
-        next_run: runtime?.next_run ?? full?.next_run ?? '',
-        status: runtime?.status ?? full?.status ?? 'idle',
-        last_run: runtime?.last_run ?? full?.last_run ?? '',
-        last_elapsed: runtime?.last_elapsed ?? full?.last_elapsed ?? '',
-        enabled: full?.enabled ?? true,
+        id: task.id,
+        sort_order: task.sort_order,
+        name: task.name,
+        type: task.type,
+        schedule: task.schedule,
+        source: task.source_path,
+        target_path: task.target_path,
+        next_run: runtime?.next_run ?? task.next_run,
+        status: runtime?.status ?? task.status,
+        last_run: runtime?.last_run ?? task.last_run,
+        last_elapsed: runtime?.last_elapsed ?? task.last_elapsed,
+        enabled: task.enabled,
       }
     })
 })
+
+/** 任务详情加载完成前不提供排序操作，避免用不完整的顺序写回服务端。 */
+const sortable = computed(() => !store.tasksLoading && store.tasks.length > 0)
 
 const activeRows = computed(() => store.snapshot.active)
 
@@ -124,6 +124,17 @@ async function handleCancel(id: string): Promise<void> {
       setBanner('error', `取消任务失败：${messageOf(err)}`)
     }
     await Promise.allSettled([refreshState(), refreshTasks()])
+  })
+}
+
+async function handleReorder(ids: string[]): Promise<void> {
+  await withBusy(async () => {
+    try {
+      await apiReorderTasks(ids)
+      await refreshTasks()
+    } catch (err) {
+      setBanner('error', `保存任务顺序失败：${messageOf(err)}`)
+    }
   })
 }
 
@@ -247,6 +258,7 @@ async function confirmDelete(): Promise<void> {
         :rows="rows"
         :active="activeRows"
         :busy="busy"
+        :sortable="sortable"
         @run="handleRun"
         @cancel="handleCancel"
         @edit="openEdit"
@@ -254,6 +266,7 @@ async function confirmDelete(): Promise<void> {
         @restore="openRestore"
         @repair="openRepair"
         @logs="openLogs"
+        @reorder="handleReorder"
       />
     </section>
 

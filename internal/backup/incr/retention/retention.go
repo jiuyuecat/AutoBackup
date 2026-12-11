@@ -17,9 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -35,9 +33,6 @@ import (
 // 删除后 WebUI 的“最新版本”语义会突然跳变，因此默认拒绝；需要强制删除
 // 时由调用方先显式选择新的默认恢复点（后续版本再提供参数）。
 var ErrLatestVersion = errors.New("不能删除最新版本")
-
-// keepTimePattern 与 P1-2 的任务校验一致：正整数 + m/h/d。
-var keepTimePattern = regexp.MustCompile(`^([0-9]+)[mhd]$`)
 
 // Report 汇总一次保留清理的结果。
 //
@@ -68,7 +63,7 @@ func VersionsToDelete(sets []index.FileSet, task config.Task, now time.Time) ([]
 		return nil, fmt.Errorf("保留版本数 %d 无效：不能为负数", task.KeepVersions)
 	}
 
-	keepDuration, useTime, err := parseKeepTime(task.KeepTime)
+	keepDuration, useTime, err := config.ParseKeepTime(task.KeepTime)
 	if err != nil {
 		return nil, err
 	}
@@ -105,37 +100,6 @@ func VersionsToDelete(sets []index.FileSet, task config.Task, now time.Time) ([]
 		toDelete = append(toDelete, entry.set.ID)
 	}
 	return toDelete, nil
-}
-
-// parseKeepTime 把 Nm/Nh/Nd 解析为 time.Duration；空值返回 useTime=false。
-func parseKeepTime(value string) (time.Duration, bool, error) {
-	s := strings.TrimSpace(value)
-	if s == "" {
-		return 0, false, nil
-	}
-	m := keepTimePattern.FindStringSubmatch(s)
-	if m == nil {
-		return 0, false, fmt.Errorf("保留时间 %q 无效：应为 Nm、Nh 或 Nd（如 30d）", value)
-	}
-	n, err := strconv.ParseInt(m[1], 10, 64)
-	if err != nil || n <= 0 {
-		return 0, false, fmt.Errorf("保留时间 %q 无效：间隔必须为正整数", value)
-	}
-
-	var unit time.Duration
-	switch s[len(s)-1] {
-	case 'm':
-		unit = time.Minute
-	case 'h':
-		unit = time.Hour
-	case 'd':
-		unit = 24 * time.Hour
-	}
-	// 防止 n*unit 溢出为负数。
-	if n > int64(1<<62)/int64(unit) {
-		return 0, false, fmt.Errorf("保留时间 %q 过大", value)
-	}
-	return time.Duration(n) * unit, true, nil
 }
 
 // parseVersions 解析并排序版本时间。排序规则与 ListFileSets 一致：

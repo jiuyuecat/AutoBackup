@@ -21,22 +21,20 @@ import (
 	"time"
 
 	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/restorecommon"
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
 	"autobackup/internal/state"
 )
 
-// 冲突策略取值，与 DEVELOPMENT 15.1/15.2 一致。
+// 冲突策略取值，与 DEVELOPMENT 15.1/15.2 一致；具体行为与上限由
+// restorecommon 统一定义。
 const (
-	ConflictOverwrite = "overwrite"
-	ConflictSkip      = "skip"
-	ConflictRename    = "rename"
+	ConflictOverwrite = restorecommon.ConflictOverwrite
+	ConflictSkip      = restorecommon.ConflictSkip
+	ConflictRename    = restorecommon.ConflictRename
 )
-
-// restoreTmpPattern 是恢复文件的临时文件前缀，与目标文件同目录，保证
-// 后续 fsutil.AtomicRename 在同一文件系统内完成。
-const restoreTmpPattern = ".autobackup-restore-*.tmp"
 
 // restoreLogInterval 控制逐文件进度日志的节流间隔。
 const restoreLogInterval = 3 * time.Second
@@ -44,10 +42,6 @@ const restoreLogInterval = 3 * time.Second
 // maxReportItems 限制报告里警告/错误列表的条目数；超出部分只在日志中汇总，
 // 避免坏索引或大量不可写文件把报告和 API 响应撑大。
 const maxReportItems = 500
-
-// blockQueryHook 在缓存未命中、真正查询索引库前调用，参数为查询类别
-// （"blockset"/"blocksetentry"/"block"）；仅本包测试用于统计查询次数。
-var blockQueryHook func(kind string)
 
 // blockQueryCache 缓存一次恢复/导出运行内读取的块序列与块记录。
 //
@@ -61,14 +55,18 @@ type blockQueryCache struct {
 	blockSets map[int64]*index.BlockSet
 	sequences map[int64][]index.BlockSetEntry
 	blocks    map[int64]*index.Block
+
+	// hook 由本包测试注入，生产入口恒为 nil，不常驻包级状态。
+	hook func(kind string)
 }
 
-// newBlockQueryCache 创建空缓存。
-func newBlockQueryCache() *blockQueryCache {
+// newBlockQueryCache 创建空缓存；hook 仅测试注入，生产传 nil。
+func newBlockQueryCache(hook func(kind string)) *blockQueryCache {
 	return &blockQueryCache{
 		blockSets: make(map[int64]*index.BlockSet),
 		sequences: make(map[int64][]index.BlockSetEntry),
 		blocks:    make(map[int64]*index.Block),
+		hook:      hook,
 	}
 }
 
@@ -79,8 +77,8 @@ func (c *blockQueryCache) blockSet(ctx context.Context, db *index.DB, id int64) 
 	if cached, ok := c.blockSets[id]; ok {
 		return cached, nil
 	}
-	if blockQueryHook != nil {
-		blockQueryHook("blockset")
+	if c.hook != nil {
+		c.hook("blockset")
 	}
 	blockSet, err := db.GetBlockSet(ctx, id)
 	if err != nil {
@@ -97,8 +95,8 @@ func (c *blockQueryCache) blockSetEntries(ctx context.Context, db *index.DB, id 
 	if cached, ok := c.sequences[id]; ok {
 		return cached, nil
 	}
-	if blockQueryHook != nil {
-		blockQueryHook("blocksetentry")
+	if c.hook != nil {
+		c.hook("blocksetentry")
 	}
 	entries, err := db.ListBlockSetEntries(ctx, id)
 	if err != nil {
@@ -115,8 +113,8 @@ func (c *blockQueryCache) block(ctx context.Context, db *index.DB, id int64) (*i
 	if cached, ok := c.blocks[id]; ok {
 		return cached, nil
 	}
-	if blockQueryHook != nil {
-		blockQueryHook("block")
+	if c.hook != nil {
+		c.hook("block")
 	}
 	block, err := db.GetBlock(ctx, id)
 	if err != nil {
@@ -148,6 +146,11 @@ type Engine struct {
 	conflict  string
 	log       *logfile.Logger
 	bus       *state.Bus
+
+	// blockQueryHook/blockReadHook 由本包测试通过同包字段注入，生产路径恒为
+	// nil；不作为包级状态常驻。
+	blockQueryHook func(kind string)
+	blockReadHook  func()
 }
 
 // New 创建恢复引擎。Conflict 为空时按 overwrite 处理；非法值由 Restore
@@ -271,7 +274,8 @@ func (e *Engine) prepare(ctx context.Context, req Request, task config.Task) (*r
 		dirRemap:        make(map[string]string),
 		checked:         make(map[string]bool),
 		blocks:          newBlockStore(volumeDir),
-		cache:           newBlockQueryCache(),
+		cache:           newBlockQueryCache(e.blockQueryHook),
+		blockHook:       e.blockReadHook,
 	}
 	for _, f := range selected {
 		if f.Type != "file" {
@@ -473,8 +477,14 @@ type restoreRun struct {
 	blocks *blockStore
 	// cache 缓存本次运行读取的块序列与块记录，生命周期与 run 相同。
 	cache *blockQueryCache
+	// blockHook 由本包测试注入（块读取前调用），生产路径恒为 nil。
+	blockHook func()
 
 	lastLog time.Time
+
+	// activeAt/activeBytes 记录上次进度上报的时间与字节数，用于逐块节流。
+	activeAt    time.Time
+	activeBytes int64
 
 	suppressedWarnings int
 	suppressedErrors   int
@@ -493,7 +503,7 @@ func (r *restoreRun) run(ctx context.Context) (Report, error) {
 	started := time.Now()
 	r.info("[恢复] 版本 %d（%s），选中 %d 个文件，目标 %s",
 		r.fileSet.ID, r.fileSet.Timestamp, r.filesTotal, r.root)
-	r.updateActive("")
+	r.updateActive("", true)
 	defer r.clearActive()
 
 	for _, entry := range r.entries {

@@ -612,6 +612,41 @@ func TestTaskCreateAppliesDefaults(t *testing.T) {
 	}
 }
 
+func TestTaskScheduleNormalizedOnWrite(t *testing.T) {
+	env := newTaskEnv(t)
+	input := sampleTask("schedule-normalize", t.TempDir(), t.TempDir())
+	input.Schedule = " 20:00 , 08:00 , 08:00 "
+
+	rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks", input)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("创建状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	created := decodeTaskBody(t, rec)
+	if created.Schedule != "08:00,20:00" {
+		t.Fatalf("创建后 schedule = %q，期望 %q", created.Schedule, "08:00,20:00")
+	}
+	stored, err := env.store.GetTask(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("读取创建后任务失败: %v", err)
+	}
+	if stored.Schedule != "08:00,20:00" {
+		t.Fatalf("落库 schedule = %q，期望升序去重", stored.Schedule)
+	}
+
+	update := created
+	update.Schedule = "05:00,01:30"
+	if rec := doJSONRequest(t, env.server, http.MethodPut, "/api/tasks/"+created.ID, update); rec.Code != http.StatusOK {
+		t.Fatalf("更新状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	stored, err = env.store.GetTask(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("读取更新后任务失败: %v", err)
+	}
+	if stored.Schedule != "01:30,05:00" {
+		t.Fatalf("更新后落库 schedule = %q，期望 %q", stored.Schedule, "01:30,05:00")
+	}
+}
+
 func TestTaskIncrementalValidationAccepted(t *testing.T) {
 	env := newTaskEnv(t)
 	input := sampleTask("inc-ok", t.TempDir(), t.TempDir())
@@ -795,6 +830,107 @@ func TestTaskBatchOperations(t *testing.T) {
 	}
 }
 
+func TestTaskReorderAPI(t *testing.T) {
+	env := newTaskEnv(t)
+	for _, id := range []string{"a", "b", "c"} {
+		env.createTask(id)
+	}
+
+	listIDs := func() ([]string, []int) {
+		t.Helper()
+		rec := doJSONRequest(t, env.server, http.MethodGet, "/api/tasks", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/tasks 状态码 = %d", rec.Code)
+		}
+		var body tasksBody
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("解析任务列表失败: %v", err)
+		}
+		ids := make([]string, 0, len(body.Tasks))
+		orders := make([]int, 0, len(body.Tasks))
+		for _, task := range body.Tasks {
+			ids = append(ids, task.ID)
+			orders = append(orders, task.SortOrder)
+		}
+		return ids, orders
+	}
+
+	// 创建顺序即初始顺序。
+	ids, orders := listIDs()
+	if strings.Join(ids, ",") != "a,b,c" || orders[0] != 10 || orders[1] != 20 || orders[2] != 30 {
+		t.Fatalf("初始顺序 = %v/%v，期望 a,b,c 与 10,20,30", ids, orders)
+	}
+
+	rec := doJSONRequest(t, env.server, http.MethodPut, "/api/tasks/order",
+		batchRequest{IDs: []string{"c", "a", "b"}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("排序状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	ids, orders = listIDs()
+	if strings.Join(ids, ",") != "c,a,b" || orders[0] != 0 || orders[1] != 10 || orders[2] != 20 {
+		t.Fatalf("排序后 = %v/%v，期望 c,a,b 与 0,10,20", ids, orders)
+	}
+
+	// 编辑请求不带 sort_order（或带零值）时不能清零。
+	detail := decodeTaskBody(t, doJSONRequest(t, env.server, http.MethodGet, "/api/tasks/c", nil))
+	update := detail
+	update.Name = "改名后"
+	update.SortOrder = 0
+	if rec := doJSONRequest(t, env.server, http.MethodPut, "/api/tasks/c", update); rec.Code != http.StatusOK {
+		t.Fatalf("编辑状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	ids, orders = listIDs()
+	if strings.Join(ids, ",") != "c,a,b" || orders[0] != 0 {
+		t.Fatalf("编辑后顺序被改变: %v/%v", ids, orders)
+	}
+
+	// YAML 导入更新也不能清零。
+	exported := doRequest(env.server, http.MethodGet, "/api/config/export")
+	if exported.Code != http.StatusOK {
+		t.Fatalf("导出状态码 = %d", exported.Code)
+	}
+	rec = doYAMLRequest(t, env.server, http.MethodPost, "/api/config/import",
+		exported.Body.String(), "application/yaml")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("导入状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	ids, orders = listIDs()
+	if strings.Join(ids, ",") != "c,a,b" || orders[0] != 0 || orders[1] != 10 || orders[2] != 20 {
+		t.Fatalf("YAML 导入后顺序被改变: %v/%v", ids, orders)
+	}
+
+	// 校验失败与事务回滚。
+	cases := []struct {
+		name string
+		body any
+		code int
+	}{
+		{"空 ids", batchRequest{IDs: []string{}}, http.StatusBadRequest},
+		{"重复 id", batchRequest{IDs: []string{"a", "a"}}, http.StatusBadRequest},
+		{"空白 id", batchRequest{IDs: []string{"a", "  "}}, http.StatusBadRequest},
+		{"不存在 id", batchRequest{IDs: []string{"a", "missing"}}, http.StatusNotFound},
+		{"超量 ids", batchRequest{IDs: make([]string, maxBatchIDs+1)}, http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doJSONRequest(t, env.server, http.MethodPut, "/api/tasks/order", tc.body)
+			if rec.Code != tc.code {
+				t.Fatalf("状态码 = %d，期望 %d，响应 %s", rec.Code, tc.code, rec.Body.String())
+			}
+		})
+	}
+	if rec := doRawRequest(t, env.server, http.MethodPut, "/api/tasks/order", "{"); rec.Code != http.StatusBadRequest {
+		t.Errorf("非法 JSON 状态码 = %d，期望 400", rec.Code)
+	}
+	if rec := doJSONRequest(t, env.server, http.MethodPost, "/api/tasks/order", nil); rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST 排序状态码 = %d，期望 405", rec.Code)
+	}
+	ids, orders = listIDs()
+	if strings.Join(ids, ",") != "c,a,b" || orders[0] != 0 || orders[1] != 10 || orders[2] != 20 {
+		t.Fatalf("失败请求污染了顺序: %v/%v", ids, orders)
+	}
+}
+
 func TestTaskStateFieldsInDTO(t *testing.T) {
 	env := newTaskEnv(t)
 	env.createTask("stateful")
@@ -864,6 +1000,7 @@ func TestTaskAPIsWithoutDependencies(t *testing.T) {
 		{http.MethodPost, "/api/tasks/alpha/cancel"},
 		{http.MethodPost, "/api/tasks/run"},
 		{http.MethodPost, "/api/tasks/cancel"},
+		{http.MethodPut, "/api/tasks/order"},
 	}
 	for _, tc := range cases {
 		rec := doJSONRequest(t, s, tc.method, tc.target, nil)

@@ -42,8 +42,8 @@ func TestOpenCreatesParentDirectoryAndSchema(t *testing.T) {
 	if err := d.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("读取 schema_migrations 失败: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("迁移版本 = %d，期望 2", version)
+	if version != 1 {
+		t.Fatalf("迁移版本 = %d，期望 1", version)
 	}
 
 	wantTables := []string{
@@ -118,8 +118,8 @@ func TestOpenIsIdempotentAndKeepsConfig(t *testing.T) {
 	if err := d2.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("统计迁移记录失败: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("迁移记录数 = %d，期望 2（重复打开不得重复应用迁移）", count)
+	if count != 1 {
+		t.Fatalf("迁移记录数 = %d，期望 1（重复打开不得重复应用迁移）", count)
 	}
 }
 

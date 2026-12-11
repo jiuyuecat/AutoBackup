@@ -29,6 +29,8 @@ export interface TaskDTO {
   filters: TaskFilter[]
   created_at: string
   updated_at: string
+  /** 主页拖动排序序号，由任务列表接口返回并作为唯一排序依据。 */
+  sort_order: number
   status: string
   next_run: string
   last_run: string
@@ -168,6 +170,8 @@ export interface TaskRow {
   id: string
   name: string
   type: string
+  /** 拖动排序值，唯一来源是任务详情的 sort_order。 */
+  sort_order: number
   schedule: string
   source: string
   target_path: string
@@ -226,8 +230,6 @@ export interface RestoreFileEntry {
   uid: number
   gid: number
   link_target: string
-  blockhash?: string
-  blocklists?: number[]
 }
 
 export interface RestoreFilePage {

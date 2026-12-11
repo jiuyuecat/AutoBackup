@@ -100,6 +100,7 @@ func (s *Server) taskOrphanCleanup(w http.ResponseWriter, r *http.Request, id st
 	job, err := s.repair.SubmitRequest(repairjob.SubmitRequest{
 		TaskID:      id,
 		Mode:        repairjob.ModeCleanup,
+		Context:     r.Context(),
 		Names:       body.Names,
 		Others:      body.Others,
 		CleanupMode: mode,

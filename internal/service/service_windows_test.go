@@ -5,7 +5,6 @@ package service
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -137,27 +136,6 @@ func TestHandlerStopCancels(t *testing.T) {
 			}
 			assertStatusSequence(t, changes, []svc.State{svc.StartPending, svc.Running, svc.StopPending})
 		})
-	}
-}
-
-// TestInstallValidatesInput 只覆盖不接触 SCM 的参数校验分支。
-func TestInstallValidatesInput(t *testing.T) {
-	if err := Install("", "AutoBackup", "unused.exe", ""); err == nil {
-		t.Fatal("空服务名未报错")
-	}
-	missing := filepath.Join(t.TempDir(), "missing.exe")
-	if err := Install("AutoBackupTest", "AutoBackup", missing, ""); err == nil {
-		t.Fatal("不存在的可执行文件未报错")
-	}
-}
-
-// TestUninstallValidatesInput 只覆盖不接触 SCM 的参数校验分支。
-func TestUninstallValidatesInput(t *testing.T) {
-	if err := Uninstall(""); err == nil {
-		t.Fatal("空服务名未报错")
-	}
-	if err := Uninstall("bad/name"); err == nil {
-		t.Fatal("包含斜杠的服务名未报错")
 	}
 }
 

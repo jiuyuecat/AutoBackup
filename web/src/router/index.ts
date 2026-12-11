@@ -1,5 +1,4 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import AboutView from '../views/AboutView.vue'
 import DashboardView from '../views/DashboardView.vue'
 import LogsView from '../views/LogsView.vue'
 import RestoreView from '../views/RestoreView.vue'
@@ -17,7 +16,6 @@ const router = createRouter({
     { path: '/system', name: 'system', component: SystemStatusView },
     { path: '/logs', name: 'logs', component: LogsView },
     { path: '/settings', name: 'settings', component: SettingsView },
-    { path: '/about', name: 'about', component: AboutView },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })

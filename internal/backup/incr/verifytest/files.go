@@ -326,11 +326,6 @@ type verifyBlockKey struct {
 	hash   string
 }
 
-// blockListContentHook 在 checkBlockListContents 取得 blocklist 块内容后调用，
-// source 为 "cache"（复用 checkDBlock 已读取的内容）或 "disk"（BlockReader
-// 回退读取）；仅本包测试用于确认 blocklist 块没有被重复读取。
-var blockListContentHook func(source, hash string)
-
 // collectBlockListHashes 在 checkDBlock 读取卷之前登记本次 run 需要复核内容的
 // blocklist 块。只登记确实会进入内容比对的块，避免缓存无关数据。
 func (v *verifier) collectBlockListHashes(infos map[int64]*verifyBlockSetInfo) {
@@ -445,8 +440,8 @@ func (v *verifier) checkBlockListContents(infos map[int64]*verifyBlockSetInfo) e
 				continue
 			}
 			if data, ok := v.cachedBlockListContent(vol.Name, h.Hash); ok {
-				if blockListContentHook != nil {
-					blockListContentHook("cache", h.Hash)
+				if v.blockListContentHook != nil {
+					v.blockListContentHook("cache", h.Hash)
 				}
 				if !bytes.Equal(data, expected) {
 					v.errorf("blocklist 块 %s 的内容与块序列 %d 的数据块哈希序列不一致", h.Hash, info.id)
@@ -461,8 +456,8 @@ func (v *verifier) checkBlockListContents(infos map[int64]*verifyBlockSetInfo) e
 					return err
 				}
 			}
-			if blockListContentHook != nil {
-				blockListContentHook("disk", h.Hash)
+			if v.blockListContentHook != nil {
+				v.blockListContentHook("disk", h.Hash)
 			}
 			data, err := reader.ReadBlock(vol.Name, h.Hash)
 			if err != nil {

@@ -48,8 +48,8 @@ func TestOpenCreatesSchemaAndIsIdempotent(t *testing.T) {
 	if err := s1.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("查询迁移记录失败: %v", err)
 	}
-	if count != 6 {
-		t.Fatalf("迁移记录数 = %d, 期望 6", count)
+	if count != 1 {
+		t.Fatalf("迁移记录数 = %d, 期望 1", count)
 	}
 	var appliedAt string
 	if err := s1.db.QueryRow(
@@ -98,8 +98,8 @@ func TestOpenCreatesSchemaAndIsIdempotent(t *testing.T) {
 	if err := s2.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("再次查询迁移记录失败: %v", err)
 	}
-	if count != 6 {
-		t.Fatalf("再次 Open 后迁移记录数 = %d, 期望 6", count)
+	if count != 1 {
+		t.Fatalf("再次 Open 后迁移记录数 = %d, 期望 1", count)
 	}
 }
 
@@ -140,7 +140,7 @@ func TestSettingsDefaultsAndOverrides(t *testing.T) {
 		t.Fatalf("custom.key = %q, 期望 custom-value", got["custom.key"])
 	}
 
-	// 旧库遗留的 web.open_browser 不再返回给上层。
+	// web.open_browser 不再被特殊过滤：写入后按普通键原样返回。
 	if err := s.SetSetting(ctx, "web.open_browser", "true"); err != nil {
 		t.Fatalf("写入遗留键失败: %v", err)
 	}
@@ -148,8 +148,8 @@ func TestSettingsDefaultsAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSettings 失败: %v", err)
 	}
-	if _, present := got["web.open_browser"]; present {
-		t.Fatalf("遗留设置 web.open_browser 仍出现在结果中: %#v", got)
+	if got["web.open_browser"] != "true" {
+		t.Fatalf("web.open_browser = %q，期望 true（不再特殊过滤）: %#v", got["web.open_browser"], got)
 	}
 }
 

@@ -46,9 +46,6 @@ const (
 const (
 	// quarantinePrefix 是目标目录下隔离目录的前缀。
 	quarantinePrefix = "orphan-"
-	// legacyCorruptMarker 是旧版 repair 原地隔离坏卷时追加到文件名中的标记。
-	// 这类文件是历史隔离产物，不属于“未记录卷”或“其他文件”。
-	legacyCorruptMarker = ".corrupt-"
 	// timeLayout 与全量任务命名一致：本地时间 YYYYMMDD_HHMMSS。
 	timeLayout = "20060102_150405"
 
@@ -307,11 +304,6 @@ func scanFiles(ctx context.Context, target, taskID string, recorded map[string]s
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		if isLegacyCorrupt(file.Name) {
-			// 旧版 repair 把坏卷原地改名为 xxx.corrupt-时间戳；它们是用户
-			// 有意保留的历史产物，既不是未记录卷，也不应出现在“其他文件”。
-			continue
-		}
 		typ, classified := classifyVolume(file.Name)
 		if classified && volume.MatchTaskName(taskID, file.Name) &&
 			relDir(file.Rel) == volume.SubdirForVolume(file.Name) {
@@ -335,11 +327,6 @@ func scanFiles(ctx context.Context, target, taskID string, recorded map[string]s
 	})
 	sort.Slice(others, func(i, j int) bool { return others[i].Rel < others[j].Rel })
 	return items, others, nil
-}
-
-// isLegacyCorrupt 判断文件名是否为旧版 repair 的历史隔离产物。
-func isLegacyCorrupt(name string) bool {
-	return strings.Contains(name, legacyCorruptMarker)
 }
 
 // classifyVolume 按文件名判断卷类型，不校验任务前缀与所在目录。

@@ -1,6 +1,6 @@
 # AutoBackup 部署与使用
 
-本文面向最终部署：Windows 与 Linux 的单文件运行、Windows 服务、systemd、升级与故障排查。
+本文面向最终部署：Windows 与 Linux 的单文件运行、Windows 服务、systemd 与故障排查。
 开发规格见 [DEVELOPMENT.md](DEVELOPMENT.md)，进度见 [PROGRESS.md](PROGRESS.md)。
 
 ## 1. 产物与运行要求
@@ -107,17 +107,7 @@ unit 默认：
 
 完整步骤与权限说明见 [deploy/install-linux.md](../deploy/install-linux.md)。
 
-### 3.3 升级与卸载
-
-升级：停止服务 → 替换二进制 → 启动；数据目录与索引库保留。
-
-```bash
-sudo systemctl stop autobackup
-sudo install -m 0755 autobackup_linux_x64 /usr/local/bin/autobackup
-sudo systemctl start autobackup
-```
-
-卸载：
+### 3.3 卸载
 
 ```bash
 sudo systemctl disable --now autobackup
@@ -159,6 +149,8 @@ sudo systemctl daemon-reload
   {taskid}_i{hex}.dindex.zip         增量索引卷
   {taskid}_{时间}.dlist.zip          增量版本清单
 ```
+
+应用库与索引库均为单 v1 schema；不兼容旧版本数据，旧库不自动升级，需重建数据目录并重新备份。
 
 常见问题：
 

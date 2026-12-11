@@ -1,13 +1,83 @@
 #!/usr/bin/env bash
-# 构建前端并交叉编译 Windows/Linux x64 两个产物。
-# 用法: scripts/build.sh [--skip-web]
+# 构建前端并交叉编译。默认构建 Windows/Linux x64 两个产物；
+# --all 构建全部 7 个目标；--target=NAME 只构建指定目标。
+# 用法: scripts/build.sh [--all] [--target=NAME] [--skip-web]
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# 目标表: 名称|GOOS|GOARCH|GOARM|产物文件名（GOARM 仅 arm 需要，其余留空）
+TARGETS=(
+  "win_x64|windows|amd64||autobackup_win_x64.exe"
+  "win_arm64|windows|arm64||autobackup_win_arm64.exe"
+  "win_x86|windows|386||autobackup_win_x86.exe"
+  "linux_x64|linux|amd64||autobackup_linux_x64"
+  "linux_arm64|linux|arm64||autobackup_linux_arm64"
+  "linux_x86|linux|386||autobackup_linux_x86"
+  "linux_arm32v7|linux|arm|7|autobackup_linux_arm32v7"
+)
+DEFAULT_TARGETS=(win_x64 linux_x64)
+
+usage() {
+  cat <<'EOF'
+用法: scripts/build.sh [选项]
+  （无参数）      构建默认的 Windows/Linux x64 两个产物
+  --all           构建全部 7 个产物
+  --target=NAME   只构建指定目标（见下方名称列表）
+  --skip-web      跳过前端构建，使用已提交的 web/dist
+  -h, --help      显示本帮助
+
+可用目标: win_x64 win_arm64 win_x86 linux_x64 linux_arm64 linux_x86 linux_arm32v7
+EOF
+}
+
+all=0
 skip_web=0
-if [ "${1:-}" = "--skip-web" ] || [ "${SKIP_WEB:-0}" = "1" ]; then
+want_target=""
+for arg in "$@"; do
+  case "$arg" in
+    --all) all=1 ;;
+    --skip-web) skip_web=1 ;;
+    --target=*) want_target="${arg#--target=}" ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "未知参数: $arg" >&2; usage >&2; exit 1 ;;
+  esac
+done
+if [ "${SKIP_WEB:-0}" = "1" ]; then
   skip_web=1
+fi
+if [ "$all" -eq 1 ] && [ -n "$want_target" ]; then
+  echo "--all 与 --target 不能同时使用" >&2
+  exit 1
+fi
+
+# 按名称查找目标规格；找不到返回 1。
+find_target() {
+  local want="$1" spec
+  for spec in "${TARGETS[@]}"; do
+    if [ "${spec%%|*}" = "$want" ]; then
+      printf '%s' "$spec"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# 选择要构建的目标规格列表。
+selected_specs=()
+if [ "$all" -eq 1 ]; then
+  selected_specs=("${TARGETS[@]}")
+elif [ -n "$want_target" ]; then
+  spec="$(find_target "$want_target")" || {
+    echo "未知目标: $want_target" >&2
+    usage >&2
+    exit 1
+  }
+  selected_specs=("$spec")
+else
+  for name in "${DEFAULT_TARGETS[@]}"; do
+    selected_specs+=("$(find_target "$name")")
+  done
 fi
 
 if [ "$skip_web" -eq 0 ] && [ -f web/package.json ]; then
@@ -30,12 +100,25 @@ ldflags="-s -w \
 
 mkdir -p bin
 
-echo "==> Windows x64"
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$ldflags" \
-  -o bin/autobackup_win_x64.exe ./cmd/autobackup
+# 构建一个目标: 名称|GOOS|GOARCH|GOARM|产物
+build_target() {
+  local name="$1" goos="$2" goarch="$3" goarm="$4" out="$5"
+  echo "==> ${name} (${goos}/${goarch}${goarm:+, GOARM=${goarm}})"
+  if [ -n "$goarm" ]; then
+    CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" \
+      go build -trimpath -ldflags "$ldflags" -o "bin/$out" ./cmd/autobackup
+  else
+    CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+      go build -trimpath -ldflags "$ldflags" -o "bin/$out" ./cmd/autobackup
+  fi
+}
 
-echo "==> Linux x64"
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$ldflags" \
-  -o bin/autobackup_linux_x64 ./cmd/autobackup
+built=()
+for spec in "${selected_specs[@]}"; do
+  IFS='|' read -r name goos goarch goarm out <<< "$spec"
+  build_target "$name" "$goos" "$goarch" "$goarm" "$out"
+  built+=("bin/$out")
+done
 
-echo "==> 完成: bin/autobackup_win_x64.exe, bin/autobackup_linux_x64"
+echo "==> 完成:"
+printf '  %s\n' "${built[@]}"

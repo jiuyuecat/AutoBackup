@@ -123,28 +123,21 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   return (data ?? {}) as T
 }
 
-// /api/state 是裸快照（没有 ok 包装）；同时兼容未来可能包一层 snapshot 的实现。
-type StateResponse = Partial<StateSnapshot> & {
-  ok?: boolean
-  snapshot?: Partial<StateSnapshot>
-}
-
 function asArray<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : []
 }
 
-/** 统一 /api/state 与 SSE 帧的形状，避免服务端字段缺失导致页面崩溃。 */
+/** /api/state 返回裸快照；字段缺失时按空值/0 处理，避免页面崩溃。 */
 export function normalizeSnapshot(raw: unknown): StateSnapshot {
-  const record = raw !== null && typeof raw === 'object' ? (raw as StateResponse) : {}
-  const source = record.snapshot ?? record
+  const record = raw !== null && typeof raw === 'object' ? (raw as Partial<StateSnapshot>) : {}
   return {
-    tasks: asArray(source.tasks),
-    active: asArray(source.active),
-    logs: asArray(source.logs),
-    warnings: asArray(source.warnings),
-    message: typeof source.message === 'string' ? source.message : '',
-    error_count: Number(source.error_count) || 0,
-    warning_count: Number(source.warning_count) || 0,
+    tasks: asArray(record.tasks),
+    active: asArray(record.active),
+    logs: asArray(record.logs),
+    warnings: asArray(record.warnings),
+    message: typeof record.message === 'string' ? record.message : '',
+    error_count: Number(record.error_count) || 0,
+    warning_count: Number(record.warning_count) || 0,
   }
 }
 
@@ -157,7 +150,7 @@ function normalizeTask(raw: TaskDTO): TaskDTO {
 }
 
 export async function fetchState(signal?: AbortSignal): Promise<StateSnapshot> {
-  const data = await request<StateResponse>('/state', { signal })
+  const data = await request<StateSnapshot>('/state', { signal })
   return normalizeSnapshot(data)
 }
 export async function listTasks(signal?: AbortSignal): Promise<TaskDTO[]> {
@@ -187,6 +180,11 @@ export async function updateTask(id: string, payload: TaskPayload): Promise<Task
     { method: 'PUT', body: payload },
   )
   return normalizeTask(data.task)
+}
+
+/** 保存主页任务拖动排序；ids 必须是完整顺序，服务端在单事务中写入。 */
+export async function reorderTasks(ids: string[]): Promise<void> {
+  await request<{ ok: true }>('/tasks/order', { method: 'PUT', body: { ids } })
 }
 
 export interface DeleteTaskOptions {
@@ -283,32 +281,16 @@ function numberField(record: Record<string, unknown>, key: string): number {
   return Number.isFinite(value) ? value : 0
 }
 
-/** 兼容数量字段直接给数组的实现；数组取长度，其余按数字解析。 */
-function countOrLengthField(record: Record<string, unknown>, key: string): number {
-  const value = record[key]
-  return Array.isArray(value) ? value.length : numberField(record, key)
-}
-
-/** 字符串数组字段；也兼容 [{message: string}] 形式的旧响应。 */
+/** 字符串数组字段；非数组或空串元素按缺失处理。 */
 function stringArrayField(record: Record<string, unknown>, key: string): string[] {
   const value = record[key]
   if (!Array.isArray(value)) return []
-  const out: string[] = []
-  for (const item of value) {
-    if (typeof item === 'string') {
-      if (item !== '') out.push(item)
-      continue
-    }
-    const detail = asRecord(item)
-    const message = textField(detail, 'message') || textField(detail, 'text')
-    if (message !== '') out.push(message)
-  }
-  return out
+  return value.filter((item): item is string => typeof item === 'string' && item !== '')
 }
 
 function normalizeVersion(raw: unknown): RestoreVersion | null {
   const record = asRecord(raw)
-  if (record.kind === 'incremental' || (record.kind === undefined && record.id !== undefined)) {
+  if (record.kind === 'incremental') {
     const id = numberField(record, 'id')
     if (id <= 0) return null
     return {
@@ -321,6 +303,7 @@ function normalizeVersion(raw: unknown): RestoreVersion | null {
       source_os: textField(record, 'source_os'),
     }
   }
+  if (record.kind !== 'full') return null
   const name = textField(record, 'name')
   if (name === '') return null
   return {
@@ -354,34 +337,17 @@ function normalizeFileEntry(raw: unknown): RestoreFileEntry | null {
 const JOB_STATUSES: RestoreJobStatus[] = ['queued', 'running', 'done', 'error', 'cancelled']
 
 function normalizeJobStatus(value: unknown): RestoreJobStatus {
-  if (value === 'canceled') return 'cancelled'
-  if (value === 'success' || value === 'complete' || value === 'completed') return 'done'
-  if (value === 'failed' || value === 'failure') return 'error'
+  // 只接受服务端真实状态；未知值显式落到 error，避免作业看起来一直运行。
   return JOB_STATUSES.includes(value as RestoreJobStatus)
     ? (value as RestoreJobStatus)
-    : 'running'
+    : 'error'
 }
 
 function normalizeRestoreJob(raw: unknown): RestoreJob {
   const record = asRecord(raw)
   const status = normalizeJobStatus(record.status)
-  const warnings: string[] = []
-  let warningCount = 0
-  if (Array.isArray(record.warnings)) {
-    for (const item of record.warnings) {
-      if (typeof item === 'string' && item !== '') {
-        warnings.push(item)
-        continue
-      }
-      const detail = asRecord(item)
-      const message = textField(detail, 'message') || textField(detail, 'text')
-      if (message !== '') warnings.push(message)
-    }
-    warningCount = record.warnings.length
-  } else {
-    warningCount = numberField(record, 'warnings')
-  }
-  warningCount = Math.max(warningCount, numberField(record, 'warning_count'))
+  const warnings = stringArrayField(record, 'warnings')
+  const warningCount = Math.max(warnings.length, numberField(record, 'warning_count'))
   return {
     id: textField(record, 'id'),
     task_id: textField(record, 'task_id'),
@@ -423,8 +389,8 @@ function normalizeRepairBadVolume(raw: unknown): RepairBadVolume | null {
     name,
     type: textField(record, 'type'),
     problem: textField(record, 'problem'),
-    blocks: countOrLengthField(record, 'blocks'),
-    affected_files: countOrLengthField(record, 'affected_files'),
+    blocks: numberField(record, 'blocks'),
+    affected_files: numberField(record, 'affected_files'),
   }
 }
 
@@ -490,8 +456,7 @@ function normalizeRepairJob(raw: unknown): RepairJob {
     phase: textField(record, 'phase') || status,
     volumes_total: numberField(record, 'volumes_total'),
     volumes_checked: numberField(record, 'volumes_checked'),
-    // 兼容服务端把坏卷明细直接放在作业对象上的实现。
-    bad_volumes: countOrLengthField(record, 'bad_volumes'),
+    bad_volumes: numberField(record, 'bad_volumes'),
     blocks_total: numberField(record, 'blocks_total'),
     blocks_checked: numberField(record, 'blocks_checked'),
     blocks_recovered: numberField(record, 'blocks_recovered'),
@@ -700,14 +665,13 @@ function normalizeOrphanItem(raw: unknown): OrphanItem | null {
   const rel = textField(record, 'rel')
   return {
     name,
-    // 旧服务端没有 rel；回退为文件名，保证列表与清理入参可用。
-    rel: rel === '' ? name : rel,
+    rel,
     type: normalizeOrphanType(record.type),
     size: numberField(record, 'size'),
   }
 }
 
-/** 未记录卷报告；字段缺失时回退到由 items/others 推算的统计值。 */
+/** 未记录卷报告；统计值直接取服务端字段，不在前端重复推算。 */
 function normalizeOrphanReport(raw: unknown): OrphanReport {
   const record = asRecord(raw)
   const items = Array.isArray(record.items)
@@ -715,45 +679,22 @@ function normalizeOrphanReport(raw: unknown): OrphanReport {
         .map((item) => normalizeOrphanItem(item))
         .filter((item): item is OrphanItem => item !== null)
     : []
-  // 兼容旧服务端把“其他文件”命名为 other 的响应；优先使用 others。
-  const rawOthers = Array.isArray(record.others)
-    ? record.others
-    : Array.isArray(record.other)
-      ? record.other
-      : []
-  const others = rawOthers
+  const others = asArray<unknown>(record.others)
     .map((item) => normalizeOrphanItem(item))
     .filter((item): item is OrphanItem => item !== null)
 
   const byType: Record<string, number> = {}
-  const rawByType = asRecord(record.by_type)
-  for (const [key, value] of Object.entries(rawByType)) {
+  for (const [key, value] of Object.entries(asRecord(record.by_type))) {
     const count = Number(value)
     if (Number.isFinite(count) && count >= 0) byType[key] = count
   }
-  if (Object.keys(byType).length === 0) {
-    for (const item of items) byType[item.type] = (byType[item.type] ?? 0) + 1
-  }
-
-  const totalSize = Number(record.total_size)
-  const othersSize = Number(record.others_size)
-  const recoverable = Number(record.recoverable)
   return {
     items,
     others,
     by_type: byType,
-    total_size:
-      Number.isFinite(totalSize) && totalSize >= 0
-        ? totalSize
-        : items.reduce((sum, item) => sum + item.size, 0),
-    others_size:
-      Number.isFinite(othersSize) && othersSize >= 0
-        ? othersSize
-        : others.reduce((sum, item) => sum + item.size, 0),
-    recoverable:
-      Number.isFinite(recoverable) && recoverable >= 0
-        ? recoverable
-        : items.filter((item) => item.type === 'dlist').length,
+    total_size: numberField(record, 'total_size'),
+    others_size: numberField(record, 'others_size'),
+    recoverable: numberField(record, 'recoverable'),
     blocked_reason: textField(record, 'blocked_reason'),
   }
 }
@@ -838,8 +779,6 @@ function normalizeSystemHistory(raw: unknown): SystemHistoryPoint[] {
       read_speed: numberField(record, 'read_speed'),
     })
   }
-  // 服务端已按时间正序返回；这里再排一次，避免旧版本代理或缓存打乱顺序。
-  points.sort((a, b) => a.time - b.time)
   return points
 }
 

@@ -40,6 +40,9 @@ type ExportOptions struct {
 	TargetDir string // 备份目标目录
 	VersionID int64  // 0=最新
 	Log       *logfile.Logger
+
+	// queryHook 由本包测试注入块查询计数，生产路径恒为 nil。
+	queryHook func(kind string)
 }
 
 // ExportResult 汇总一次导出的结果。
@@ -157,7 +160,7 @@ func newExportRun(ctx context.Context, opts ExportOptions) (*exportRun, error) {
 		log:     opts.Log,
 		entries: entries,
 		blocks:  newBlockStore(volumeDir),
-		cache:   newBlockQueryCache(),
+		cache:   newBlockQueryCache(opts.queryHook),
 		result:  ExportResult{Warnings: []string{}},
 	}, nil
 }

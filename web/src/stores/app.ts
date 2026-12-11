@@ -153,23 +153,11 @@ function stopPolling(): void {
   }
 }
 
-async function pollOnce(): Promise<void> {
-  const seq = ++stateRequestSeq
-  try {
-    const snapshot = await fetchState()
-    if (seq !== stateRequestSeq) return
-    applySnapshot(snapshot, 'poll')
-  } catch {
-    if (seq !== stateRequestSeq) return
-    if (state.connection !== 'sse') state.connection = 'offline'
-  }
-}
-
 function startPolling(): void {
   if (pollTimer !== undefined) return
-  void pollOnce()
+  void refreshState()
   pollTimer = window.setInterval(() => {
-    void pollOnce()
+    void refreshState()
   }, 2000)
 }
 

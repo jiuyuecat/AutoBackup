@@ -546,13 +546,11 @@ func TestRestoreCancel(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		restoreBlockHook = func() {
-			cancel()
-			restoreBlockHook = nil
-		}
-		defer func() { restoreBlockHook = nil }()
-
 		engine := New(Options{IndexDir: f.indexDir, TaskID: f.task.ID, TargetDir: dir})
+		engine.blockReadHook = func() {
+			cancel()
+			engine.blockReadHook = nil
+		}
 		report, err := engine.Restore(ctx, Request{Paths: []string{"big.bin"}}, f.task)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("错误 = %v，期望 context.Canceled", err)

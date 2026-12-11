@@ -61,8 +61,7 @@ func TestRunReusesBlockListContentAndBlockQueries(t *testing.T) {
 	env := verifyBuildEnv(t, verifyTestOptions{})
 
 	var cacheHits, diskReads int
-	oldContentHook := blockListContentHook
-	blockListContentHook = func(source, hash string) {
+	contentHook := func(source, hash string) {
 		if hash != env.blockListHash {
 			return
 		}
@@ -73,14 +72,11 @@ func TestRunReusesBlockListContentAndBlockQueries(t *testing.T) {
 			diskReads++
 		}
 	}
-	t.Cleanup(func() { blockListContentHook = oldContentHook })
 
 	var queryCounts []int64
-	oldQueryHook := volumeBlocksQueryHook
-	volumeBlocksQueryHook = func(volumeID int64) { queryCounts = append(queryCounts, volumeID) }
-	t.Cleanup(func() { volumeBlocksQueryHook = oldQueryHook })
+	queryHook := func(volumeID int64) { queryCounts = append(queryCounts, volumeID) }
 
-	report, err := Run(context.Background(), Options{Task: env.task, IndexPath: env.indexPath})
+	report, err := runWith(context.Background(), Options{Task: env.task, IndexPath: env.indexPath}, contentHook, queryHook)
 	if err != nil {
 		t.Fatalf("Run 返回错误: %v", err)
 	}
@@ -115,15 +111,13 @@ func TestRunTamperedBlockListContent(t *testing.T) {
 	verifyTamperDBlockEntry(t, env.dblock.Path, env.blockListHash, tampered)
 
 	var diskReads int
-	oldHook := blockListContentHook
-	blockListContentHook = func(source, hash string) {
+	contentHook := func(source, hash string) {
 		if hash == env.blockListHash && source == "disk" {
 			diskReads++
 		}
 	}
-	t.Cleanup(func() { blockListContentHook = oldHook })
 
-	report, err := Run(context.Background(), Options{Task: env.task, IndexPath: env.indexPath})
+	report, err := runWith(context.Background(), Options{Task: env.task, IndexPath: env.indexPath}, contentHook, nil)
 	if err != nil {
 		t.Fatalf("Run 返回错误: %v", err)
 	}

@@ -41,7 +41,7 @@ func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
 
 	roots, err := fsutil.ListRoots()
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "枚举文件系统根目录失败")
+		writeInternalError(w, r, "枚举文件系统根目录失败", err, "枚举文件系统根目录失败")
 		return
 	}
 	if roots == nil {
@@ -72,7 +72,7 @@ func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, os.ErrPermission):
 			writeError(w, r, http.StatusBadRequest, "没有权限访问该目录")
 		default:
-			writeError(w, r, http.StatusInternalServerError, "读取目录信息失败")
+			writeInternalError(w, r, "读取目录信息失败", err, "读取目录信息失败")
 		}
 		return
 	}
@@ -87,7 +87,7 @@ func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusBadRequest, "没有权限读取该目录")
 			return
 		}
-		writeError(w, r, http.StatusInternalServerError, "读取目录失败")
+		writeInternalError(w, r, "读取目录失败", err, "读取目录失败")
 		return
 	}
 

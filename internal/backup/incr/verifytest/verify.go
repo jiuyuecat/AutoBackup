@@ -93,6 +93,15 @@ type verifier struct {
 	// 的块内容，避免内容复核阶段再次打开 zip。
 	blockListHashes map[string]bool
 	blockListCache  map[verifyBlockKey][]byte
+
+	// 以下两个 hook 由本包测试通过 runWith 注入，生产入口 Run 恒为 nil，
+	// 不常驻包级状态。
+	// blockListContentHook 在取得 blocklist 块内容后调用，source 为 "cache"
+	// （复用 checkDBlock 已读取的内容）或 "disk"（BlockReader 回退读取）。
+	blockListContentHook func(source, hash string)
+	// volumeBlocksQueryHook 在真正执行 ListBlocksByVolume 前调用，用于统计
+	// 每个卷的块列表查询次数。
+	volumeBlocksQueryHook func(volumeID int64)
 }
 
 // Run 校验一个增量任务的卷与索引库。
@@ -101,6 +110,12 @@ type verifier struct {
 // 继续检查。索引库没有任何版本时返回空 Report 和 nil。ctx 取消时返回包装
 // 过的 context.Canceled。
 func Run(ctx context.Context, opts Options) (Report, error) {
+	return runWith(ctx, opts, nil, nil)
+}
+
+// runWith 是 Run 的实现，两个 hook 只由本包测试通过 runWith 注入，生产入口
+// Run 传 nil。
+func runWith(ctx context.Context, opts Options, blockListContentHook func(source, hash string), volumeBlocksQueryHook func(volumeID int64)) (Report, error) {
 	var report Report
 	if err := ctx.Err(); err != nil {
 		return report, verifyCancelError(err)
@@ -176,9 +191,11 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		actualVolume: make(map[int64]verifyVolumeFile),
 		dindexCache:  make(map[int64]*verifyDIndexResult),
 
-		volumeBlocks:    make(map[int64][]index.Block),
-		blockListHashes: make(map[string]bool),
-		blockListCache:  make(map[verifyBlockKey][]byte),
+		volumeBlocks:          make(map[int64][]index.Block),
+		blockListHashes:       make(map[string]bool),
+		blockListCache:        make(map[verifyBlockKey][]byte),
+		blockListContentHook:  blockListContentHook,
+		volumeBlocksQueryHook: volumeBlocksQueryHook,
 	}
 	v.checkConfig()
 

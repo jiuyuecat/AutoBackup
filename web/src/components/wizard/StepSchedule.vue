@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { FieldErrors, TaskForm } from './form'
-import { ALL_DAYS } from './form'
+import { ALL_DAYS, addScheduleTime, isValidClockTime, removeScheduleTime } from './form'
 
 defineProps<{
   form: TaskForm
@@ -15,6 +15,10 @@ const DAY_LABELS: Record<string, string> = {
   '5': '周五',
   '6': '周六',
   '7': '周日',
+}
+
+function canAddTime(form: TaskForm): boolean {
+  return isValidClockTime(form.schedule_time) && !form.schedule_times.includes(form.schedule_time.trim())
 }
 
 function toggleDay(form: TaskForm, day: string): void {
@@ -51,14 +55,38 @@ function selectWorkdays(form: TaskForm): void {
 
     <div v-if="form.schedule_mode === 'fixed'" class="form-grid">
       <div class="field" :class="{ invalid: errors.schedule }">
-        <label class="field-label" for="field-schedule">运行时间</label>
-        <input
-          id="field-schedule"
-          v-model="form.schedule_time"
-          type="time"
-          class="text-input"
-          :aria-invalid="Boolean(errors.schedule)"
-        />
+        <label class="field-label" for="field-schedule">运行时间（可添加多个）</label>
+        <div class="chip-input">
+          <input
+            id="field-schedule"
+            v-model="form.schedule_time"
+            type="time"
+            class="text-input"
+            :aria-invalid="Boolean(errors.schedule)"
+            @keydown.enter.prevent="addScheduleTime(form)"
+          />
+          <button
+            type="button"
+            class="btn btn-ghost"
+            :disabled="!canAddTime(form)"
+            @click="addScheduleTime(form)"
+          >
+            添加时间
+          </button>
+        </div>
+        <div v-if="form.schedule_times.length" class="chips">
+          <span v-for="time in form.schedule_times" :key="time" class="chip">
+            <code class="chip-text">{{ time }}</code>
+            <button
+              type="button"
+              class="chip-remove"
+              :aria-label="`删除时间 ${time}`"
+              @click="removeScheduleTime(form, time)"
+            >
+              ×
+            </button>
+          </span>
+        </div>
         <div v-if="errors.schedule" class="field-error">{{ errors.schedule }}</div>
       </div>
     </div>

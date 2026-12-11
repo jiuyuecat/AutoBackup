@@ -1,7 +1,7 @@
 // Package reconcile 实现增量任务的启动对账。
 //
 // 对账范围见 docs/DEVELOPMENT.md 第 12 节：
-//  1. 把旧版 <target>/.tmp 迁移为 <target>/tmp，并删除本任务的残留临时文件；
+//  1. 删除本任务的残留临时文件；
 //  2. 扫描 <target> 布局中的正式卷文件（根目录 dlist、dblock/、dindex/），
 //     与索引库 remotevolume 对比；
 //  3. 清理 remotevolume.state=temporary 的卷记录与卷文件；
@@ -114,11 +114,6 @@ func (r *runner) run(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// 先迁移旧版 .tmp：pending 清单只有落到新目录后才会被下面的清理步骤读取。
-	if targetUsable {
-		volume.MigrateLegacyTempDir(r.target)
-	}
-
 	if err := r.cleanTemporaryFiles(ctx, targetUsable); err != nil {
 		return err
 	}

@@ -5,17 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
 	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
 	"autobackup/internal/scheduler"
 )
-
-var keepTimePattern = regexp.MustCompile(`^([0-9]+)[mhd]$`)
 
 // validationError 是任务字段校验失败，Field/Step 对应前端向导的字段与步骤。
 type validationError struct {
@@ -89,86 +85,30 @@ func validateTaskInput(t config.Task) *validationError {
 	if info, err := os.Stat(t.TargetPath); err == nil && !info.IsDir() {
 		return fail("target_path", 3, "目标路径 %q 已存在但不是目录", t.TargetPath)
 	}
-	if samePath(t.SourcePath, t.TargetPath) {
-		return fail("target_path", 3, "目标目录不能与源目录相同")
-	}
 	// 目标在源内会导致备份产物被再次扫描；源在目标内同样不允许。
-	if within(t.SourcePath, t.TargetPath) {
-		return fail("target_path", 3, "目标目录 %q 不能位于源目录 %q 之内", t.TargetPath, t.SourcePath)
-	}
-	if within(t.TargetPath, t.SourcePath) {
-		return fail("source_path", 2, "源目录 %q 不能位于目标目录 %q 之内", t.SourcePath, t.TargetPath)
+	// 路径关系与符号链接解析统一由 fsutil 处理，避免 Web 与两个引擎各写一套。
+	if err := fsutil.CheckSourceTargetOverlap(t.SourcePath, t.TargetPath); err != nil {
+		switch {
+		case errors.Is(err, fsutil.ErrSameSourceTarget):
+			return fail("target_path", 3, "目标目录不能与源目录相同")
+		case errors.Is(err, fsutil.ErrTargetInsideSource):
+			return fail("target_path", 3, "目标目录 %q 不能位于源目录 %q 之内", t.TargetPath, t.SourcePath)
+		case errors.Is(err, fsutil.ErrSourceInsideTarget):
+			return fail("source_path", 2, "源目录 %q 不能位于目标目录 %q 之内", t.SourcePath, t.TargetPath)
+		default:
+			return fail("target_path", 3, "校验源目录与目标目录失败: %v", err)
+		}
 	}
 
-	if _, err := scheduler.NextRun(t.Schedule, "all", time.Now(), time.Time{}); err != nil {
+	if _, err := scheduler.NormalizeSchedule(t.Schedule); err != nil {
 		return fail("schedule", 4, "调度计划 %q 无效: %v", t.Schedule, err)
 	}
-	if err := validateScheduleDays(t.ScheduleDays); err != nil {
+	if err := config.ValidateScheduleDays(t.ScheduleDays); err != nil {
 		return fail("schedule_days", 4, "%v", err)
 	}
-
-	if t.Type == config.TaskTypeIncremental {
-		if err := validateKeepTime(t.KeepTime); err != nil {
-			return fail("keep_time", 5, "%v", err)
-		}
-	}
+	// keep_time 的格式与上限校验已统一在 config.ValidateTask 中完成，Web 层
+	// 不再单独实现，避免两处规则漂移。
 	return nil
-}
-
-// validateScheduleDays 校验星期过滤：空或 all 表示每天，否则为 1-7 的逗号列表。
-func validateScheduleDays(days string) error {
-	s := strings.TrimSpace(days)
-	if s == "" || strings.EqualFold(s, "all") {
-		return nil
-	}
-	for _, part := range strings.Split(s, ",") {
-		item := strings.TrimSpace(part)
-		if item == "" {
-			return fmt.Errorf("计划星期 %q 无效：存在空项", days)
-		}
-		n, err := strconv.Atoi(item)
-		if err != nil || n < 1 || n > 7 {
-			return fmt.Errorf("计划星期 %q 无效：必须是 all 或 1-7 的逗号分隔列表（1=周一，7=周日）", days)
-		}
-	}
-	return nil
-}
-
-// validateKeepTime 校验保留时间：空或正整数的 Nm/Nh/Nd。
-func validateKeepTime(value string) error {
-	s := strings.TrimSpace(value)
-	if s == "" {
-		return nil
-	}
-	m := keepTimePattern.FindStringSubmatch(s)
-	if m == nil {
-		return fmt.Errorf("保留时间 %q 无效：应为 Nm、Nh 或 Nd（如 30d）", value)
-	}
-	n, err := strconv.ParseInt(m[1], 10, 64)
-	if err != nil || n <= 0 {
-		return fmt.Errorf("保留时间 %q 无效：间隔必须为正整数", value)
-	}
-	return nil
-}
-
-// samePath 判断两个路径是否指向同一位置；filepath.Rel 在 Windows 下按平台
-// 规则忽略大小写。
-func samePath(a, b string) bool {
-	rel, err := filepath.Rel(a, b)
-	return err == nil && rel == "."
-}
-
-// within 判断 child 是否位于 parent 之内或与 parent 相同。路径比较交给
-// filepath.Rel，Windows 下按平台规则忽略大小写；不同卷返回 false。
-func within(parent, child string) bool {
-	rel, err := filepath.Rel(parent, child)
-	if err != nil || filepath.IsAbs(rel) {
-		return false
-	}
-	if rel == "." {
-		return true
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // normalizeTimestamp 把空值替换为 now，其余值规范化为 UTC RFC3339。

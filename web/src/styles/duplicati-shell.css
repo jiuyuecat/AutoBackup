@@ -1,4 +1,6 @@
-/* Duplicati ngclient 风格外壳：圆角面板、外框间隙、侧栏尺寸与字号。 */
+/* Duplicati ngclient 风格外壳：圆角面板、外框间隙、侧栏尺寸与字号。
+   外壳布局只在本文件定义；main.css 保留通用组件样式，加载顺序为
+   main.css → duplicati-shell.css → duplicati-light.css。 */
 :root {
   --sidebar-w: 280px;
   --header-h: 73px;
@@ -37,12 +39,24 @@ body,
 #app {
   width: 100%;
   height: 100%;
+  margin: 0;
+  padding: 0;
 }
 
 body {
+  min-height: 100vh;
   overflow: hidden;
   background: var(--frame-bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei",
+    "PingFang SC", sans-serif;
   font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  min-height: 100vh;
 }
 
 .app-shell {
@@ -59,6 +73,9 @@ body {
 .app-sidebar {
   position: relative;
   inset: auto;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
   align-self: stretch;
   flex-shrink: 0;
   width: var(--sidebar-w);
@@ -71,6 +88,7 @@ body {
 }
 
 .sidebar-top {
+  display: flex;
   align-items: center;
   gap: 10px;
   height: 72px;
@@ -79,10 +97,18 @@ body {
 }
 
 .sidebar-brand {
+  display: flex;
+  align-items: center;
   gap: 10px;
+  flex: 1;
+  min-width: 0;
+  color: inherit;
 }
 
 .sidebar-logo {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
   width: 32px;
   height: 32px;
   border: 0;
@@ -93,10 +119,13 @@ body {
 }
 
 .sidebar-title {
+  overflow: hidden;
   color: var(--sidebar-text);
   font-size: 22px;
   font-weight: 600;
   letter-spacing: -0.4px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sidebar-theme {
@@ -125,11 +154,15 @@ body {
 .sidebar-nav {
   display: flex;
   flex-direction: column;
+  flex: 1;
   gap: 8px;
+  overflow-y: auto;
   padding: 8px 16px;
 }
 
 .nav-item {
+  display: flex;
+  align-items: center;
   gap: 10px;
   min-height: 36px;
   padding: 8px 12px;
@@ -137,6 +170,10 @@ body {
   border-radius: 8px;
   color: var(--sidebar-muted);
   font-size: 14px;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease,
+    border-color 0.12s ease;
 }
 
 .nav-item .app-icon {
@@ -160,6 +197,8 @@ body {
 }
 
 .sidebar-foot {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
   margin-top: auto;
   padding: 12px 14px 18px;
@@ -170,7 +209,12 @@ body {
 }
 
 .sidebar-build {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
   padding: 0 8px;
+  color: var(--sidebar-muted);
   font-size: 13.5px;
 }
 
@@ -191,20 +235,34 @@ body {
 
 .app-header {
   position: static;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 14px;
   flex-shrink: 0;
   min-height: var(--header-h);
   padding: 0 24px;
+  border-bottom: 1px solid var(--border-soft);
   background: var(--header-bg);
 }
 
 .header-title h1 {
+  margin: 0;
+  overflow: hidden;
   color: var(--text);
   font-size: 20px;
   font-weight: 600;
+  letter-spacing: 0.2px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .app-main {
+  display: flex;
   flex: 1;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
   min-height: 0;
   max-width: none;
   margin: 0;
@@ -213,20 +271,45 @@ body {
 }
 
 .app-main-fixed {
+  min-height: 0;
   overflow: hidden;
   padding-bottom: 20px;
 }
 
 .card {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border-soft);
   border-radius: 12px;
+  background: var(--panel);
 }
 
 .wizard {
+  display: flex;
+  flex-direction: column;
   gap: 0;
 }
 
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid #4a4a52;
   border-radius: 8px;
+  background: #333338;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease,
+    box-shadow 0.16s ease,
+    transform 0.14s ease;
 }
 
 html[data-theme='dark'] .text-input {
@@ -235,6 +318,10 @@ html[data-theme='dark'] .text-input {
 }
 
 .wizard-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
   margin-top: 24px;
   padding-top: 0;
   border-top: 0;
@@ -243,10 +330,12 @@ html[data-theme='dark'] .text-input {
 .app-body-fixed {
   height: auto;
   min-height: 0;
+  overflow: hidden;
 }
 
 .app-body-fixed .app-header {
   position: static;
+  flex-shrink: 0;
 }
 
 @media (max-width: 900px) {

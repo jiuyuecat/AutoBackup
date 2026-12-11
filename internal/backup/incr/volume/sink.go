@@ -24,9 +24,24 @@ type zipSink struct {
 	file      *os.File
 	hash      hash.Hash
 	zw        *zip.Writer
+	// counter 累加真正写入临时文件的压缩后字节。每块 Flush+Stat 会把
+	// deflate 缓冲反复刷盘并做系统调用，封卷判断只需量级，计数即可。
+	counter *writeCounter
 
 	closed bool
 	size   int64
+}
+
+// writeCounter 统计写入底层 writer 的字节数。
+type writeCounter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *writeCounter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // newZipSink 创建临时目录与临时文件。临时文件名由 os.CreateTemp 追加随机
@@ -45,12 +60,14 @@ func newZipSink(targetDir, finalName string) (*zipSink, error) {
 	_ = file.Chmod(0o644)
 
 	h := sha256.New()
+	counter := &writeCounter{w: file}
 	return &zipSink{
 		targetDir: targetDir,
 		tmpPath:   file.Name(),
 		file:      file,
 		hash:      h,
-		zw:        zip.NewWriter(io.MultiWriter(file, h)),
+		counter:   counter,
+		zw:        zip.NewWriter(io.MultiWriter(counter, h)),
 	}, nil
 }
 
@@ -76,22 +93,12 @@ func (s *zipSink) addJSON(name string, value any) error {
 	return s.addEntry(name, data)
 }
 
-// currentSize 刷新当前条目后返回临时文件的压缩后大小。
+// currentSize 返回已写入临时文件的压缩后字节数，供封卷判断使用。
 //
-// Flush 只把 deflate 缓冲区里的数据推到文件，不关闭条目，后续仍可继续 Add。
+// 计数器不包含 deflate 尚未刷出的少量缓冲字节，是实际大小的下界；精确
+// 大小只在 finalize 时 Stat 一次。计数路径没有 Flush/Stat 系统调用。
 func (s *zipSink) currentSize() (int64, error) {
-	if s.closed {
-		return s.size, nil
-	}
-	if err := s.zw.Flush(); err != nil {
-		return 0, fmt.Errorf("刷新 zip 流失败: %w", err)
-	}
-	info, err := s.file.Stat()
-	if err != nil {
-		return 0, fmt.Errorf("读取临时卷大小失败 %s: %w", s.tmpPath, err)
-	}
-	s.size = info.Size()
-	return s.size, nil
+	return s.counter.n, nil
 }
 
 // finalize 依次执行 Close zip、fsync、Close 文件、原子改名、SyncDir，

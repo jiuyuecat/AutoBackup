@@ -357,6 +357,7 @@ func TestQueuedCancelRecomputesNext(t *testing.T) {
 	}{
 		{name: "间隔任务", schedule: "1h", want: now.Add(time.Hour)},
 		{name: "固定任务", schedule: "12:00", want: at(2026, 12, 8, 12, 0)},
+		{name: "多时间点固定任务", schedule: "08:00,20:00", want: at(2026, 12, 8, 20, 0)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -583,6 +584,70 @@ func TestFixedScheduleIgnoresStaleStoredNextRun(t *testing.T) {
 	}
 	if want := at(2026, 12, 8, 15, 0); !next.Equal(want) {
 		t.Fatalf("下次运行时间 = %v, 期望 %v", next, want)
+	}
+}
+
+// TestFixedScheduleMultipleTimesCatchUpOnce 验证多时间点任务的补跑只入队一次，
+// 运行结束后按剩余候选时刻继续调度。
+func TestFixedScheduleMultipleTimesCatchUpOnce(t *testing.T) {
+	now := at(2026, 12, 8, 8, 3)
+	clock := newFakeClock(now)
+	store := newTestStore(t)
+	createTestTask(t, store, "a", true, "08:00,20:00")
+	setTestState(t, store, config.TaskState{
+		TaskID:  "a",
+		NextRun: at(2026, 12, 8, 8, 0).UTC().Format(time.RFC3339),
+	})
+
+	runner := newChannelRunner()
+	scheduler := New(testOptions(store, clock, runner))
+	startScheduler(t, scheduler)
+
+	receiveTask(t, runner.started, 2*time.Second, "a")
+	waitFor(t, "任务完成", 2*time.Second, func() bool {
+		state, err := store.GetTaskState(context.Background(), "a")
+		return err == nil && state.LastStatus == runStatusDone
+	})
+
+	next, ok := scheduler.NextRun("a")
+	if !ok || !next.Equal(at(2026, 12, 8, 20, 0)) {
+		t.Fatalf("下次运行时间 = %v/%v, 期望 %v", next, ok, at(2026, 12, 8, 20, 0))
+	}
+	state := taskState(t, store, "a")
+	if state.NextRun != at(2026, 12, 8, 20, 0).UTC().Format(time.RFC3339) {
+		t.Fatalf("持久化 next_run = %q, 期望 %q", state.NextRun, at(2026, 12, 8, 20, 0).UTC().Format(time.RFC3339))
+	}
+	select {
+	case id := <-runner.started:
+		t.Fatalf("补跑不应重复入队，实际再次执行 %s", id)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+// TestFixedScheduleMultipleTimesStaleNextRun 验证存储的 next_run 不在当前多
+// 时间点列表中时不会被当成补跑候选。
+func TestFixedScheduleMultipleTimesStaleNextRun(t *testing.T) {
+	now := at(2026, 12, 8, 10, 0)
+	clock := newFakeClock(now)
+	store := newTestStore(t)
+	createTestTask(t, store, "a", true, "08:00,20:00")
+	setTestState(t, store, config.TaskState{
+		TaskID:  "a",
+		NextRun: at(2026, 12, 8, 9, 0).UTC().Format(time.RFC3339),
+	})
+
+	runner := newChannelRunner()
+	scheduler := New(testOptions(store, clock, runner))
+	startScheduler(t, scheduler)
+
+	next, ok := scheduler.NextRun("a")
+	if !ok || !next.Equal(at(2026, 12, 8, 20, 0)) {
+		t.Fatalf("下次运行时间 = %v/%v, 期望 %v", next, ok, at(2026, 12, 8, 20, 0))
+	}
+	select {
+	case id := <-runner.started:
+		t.Fatalf("过期 next_run 不应触发补跑，实际执行 %s", id)
+	case <-time.After(150 * time.Millisecond):
 	}
 }
 

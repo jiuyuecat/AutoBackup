@@ -5,15 +5,19 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
+
+// sortOrderStep 是 sort_order 的间隔；保存顺序时按列表下标乘以该步长，留出空隙。
+const sortOrderStep = 10
 
 const taskColumns = `id, name, type, enabled, source_path, target_path, depth, schedule,
 	schedule_days, compression_level, auto_delete, keep_count, keep_versions, keep_time,
-	blocksize, dblock_size, created_at, updated_at`
+	blocksize, dblock_size, created_at, updated_at, sort_order`
 
-// ListTasks 返回全部任务（含过滤器），按 id 升序。
+// ListTasks 返回全部任务（含过滤器），按 sort_order、id 升序。
 func (s *Store) ListTasks(ctx context.Context) ([]Task, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+taskColumns+` FROM tasks ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+taskColumns+` FROM tasks ORDER BY sort_order, id`)
 	if err != nil {
 		return nil, fmt.Errorf("查询任务列表失败: %w", err)
 	}
@@ -84,18 +88,25 @@ func (s *Store) CreateTask(ctx context.Context, t *Task) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// 新任务统一排到末尾；调用方传入的 SortOrder 不与信任，避免覆盖已有顺序。
+	var maxOrder sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(sort_order) FROM tasks`).Scan(&maxOrder); err != nil {
+		return fmt.Errorf("读取任务最大排序值失败: %w", err)
+	}
+	sortOrder := maxOrder.Int64 + sortOrderStep
 	if _, err := tx.ExecContext(ctx, `INSERT INTO tasks (
 		id, name, type, enabled, source_path, target_path, depth, schedule,
 		schedule_days, compression_level, auto_delete, keep_count, keep_versions,
-		keep_time, blocksize, dblock_size, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		keep_time, blocksize, dblock_size, created_at, updated_at, sort_order
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.Name, t.Type, boolToInt(t.Enabled), t.SourcePath, t.TargetPath,
 		t.Depth, t.Schedule, t.ScheduleDays, t.CompressionLevel, boolToInt(t.AutoDelete),
 		t.KeepCount, t.KeepVersions, t.KeepTime, t.Blocksize, t.DblockSize,
-		t.CreatedAt, t.UpdatedAt,
+		t.CreatedAt, t.UpdatedAt, sortOrder,
 	); err != nil {
 		return fmt.Errorf("创建任务 %q 失败: %w", t.ID, err)
 	}
+	t.SortOrder = int(sortOrder)
 	if err := insertFilters(ctx, tx, t); err != nil {
 		return err
 	}
@@ -111,7 +122,8 @@ func (s *Store) CreateTask(ctx context.Context, t *Task) error {
 	return nil
 }
 
-// UpdateTask 更新任务字段并整体替换过滤器；created_at 保持数据库原值。
+// UpdateTask 更新任务字段并整体替换过滤器；created_at 与 sort_order 保持数据库原值。
+// 向导提交体与 YAML 导入不携带 sort_order，不能因编辑而清零。
 // 字段合法性由调用方通过 ValidateTask 检查。
 func (s *Store) UpdateTask(ctx context.Context, t *Task) error {
 	if t == nil {
@@ -154,6 +166,47 @@ func (s *Store) UpdateTask(ctx context.Context, t *Task) error {
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("提交更新任务 %q 失败: %w", t.ID, err)
+	}
+	return nil
+}
+
+// ReorderTasks 在单个事务里按给定顺序写入 sort_order。ids 必须非空、无重复；
+// 任一任务不存在时回滚并返回 ErrNotFound，不留下半提交状态。
+func (s *Store) ReorderTasks(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return errors.New("排序任务 ID 不能为空")
+	}
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if _, exists := seen[id]; exists {
+			return fmt.Errorf("排序任务 ID %q 重复", id)
+		}
+		seen[id] = struct{}{}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("开始任务排序事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for i, id := range ids {
+		res, err := tx.ExecContext(ctx, `UPDATE tasks SET sort_order = ? WHERE id = ?`,
+			i*sortOrderStep, id,
+		)
+		if err != nil {
+			return fmt.Errorf("更新任务 %q 排序值失败: %w", id, err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("读取任务 %q 排序更新结果失败: %w", id, err)
+		}
+		if affected == 0 {
+			return fmt.Errorf("任务 %q: %w", id, ErrNotFound)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交任务排序失败: %w", err)
 	}
 	return nil
 }
@@ -204,6 +257,50 @@ func (s *Store) listFilters(ctx context.Context, taskID string) ([]Filter, error
 	return filters, nil
 }
 
+// ExistingTaskIDs 一次查询 ids 中实际存在的任务 ID；重复 ID 只保留一个键。
+// 供批量运行/取消避免逐 ID 查询（N+1）。空输入返回空 map，不访问数据库。
+func (s *Store) ExistingTaskIDs(ctx context.Context, ids []string) (map[string]bool, error) {
+	found := make(map[string]bool, len(ids))
+	if len(ids) == 0 {
+		return found, nil
+	}
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return found, nil
+	}
+	args := make([]any, 0, len(unique))
+	placeholders := make([]string, 0, len(unique))
+	for _, id := range unique {
+		args = append(args, id)
+		placeholders = append(placeholders, "?")
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id FROM tasks WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("查询任务 ID 列表失败: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("读取任务 ID 列表失败: %w", err)
+		}
+		found[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取任务 ID 列表失败: %w", err)
+	}
+	return found, nil
+}
+
 // insertFilters 写入任务过滤器，并把生成的 ID 与任务 ID 回填到 t.Filters。
 func insertFilters(ctx context.Context, tx *sql.Tx, t *Task) error {
 	for i := range t.Filters {
@@ -234,7 +331,7 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 		&t.ID, &t.Name, &t.Type, &enabled, &t.SourcePath, &t.TargetPath,
 		&t.Depth, &t.Schedule, &t.ScheduleDays, &t.CompressionLevel, &autoDelete,
 		&t.KeepCount, &t.KeepVersions, &t.KeepTime, &t.Blocksize, &t.DblockSize,
-		&t.CreatedAt, &t.UpdatedAt,
+		&t.CreatedAt, &t.UpdatedAt, &t.SortOrder,
 	)
 	if err != nil {
 		return Task{}, err

@@ -47,10 +47,6 @@ const (
 	smallVolumeMinCount          = 50
 )
 
-// compactTestHook 仅本包测试用于注入失败；生产代码始终为 nil。
-// stage 取值："after-write"（新卷已写、事务未开始）、"before-commit"。
-var compactTestHook func(stage, volumeName string) error
-
 // Report 汇总一次 compact 的结果。
 //
 // 计数口径：
@@ -77,6 +73,12 @@ type Report struct {
 // 重写失败时清理本次新卷并返回错误（之前已完成的卷保持已替换状态）。
 // ctx 取消时返回 ctx.Err() 与已完成部分的 Report。
 func Run(ctx context.Context, db *index.DB, task config.Task, targetDir string, log *logfile.Logger, now func() time.Time) (Report, error) {
+	return runWith(ctx, db, task, targetDir, log, now, nil)
+}
+
+// runWith 是 Run 的实现，testHook 只由本包测试通过 runWith 注入，生产入口
+// 传 nil。stage 取值："after-write"（新卷已写、事务未开始）、"before-commit"。
+func runWith(ctx context.Context, db *index.DB, task config.Task, targetDir string, log *logfile.Logger, now func() time.Time, testHook func(stage, volumeName string) error) (Report, error) {
 	var report Report
 	if ctx == nil {
 		return report, errors.New("context 不能为空")
@@ -126,6 +128,7 @@ func Run(ctx context.Context, db *index.DB, task config.Task, targetDir string, 
 		createdAt:  now().UTC().Format(time.RFC3339),
 		report:     &report,
 		reader:     reader,
+		testHook:   testHook,
 	}
 	err = r.run(ctx)
 	return report, err
@@ -148,6 +151,9 @@ type runner struct {
 	// blocklistHashes 是全部 blocklisthash.hash，用于判断新 dindex 需要
 	// 写哪些 list/<hash> 条目。
 	blocklistHashes map[string]struct{}
+
+	// testHook 由本包测试注入失败点；生产入口 Run 恒为 nil，不常驻包级状态。
+	testHook func(stage, volumeName string) error
 }
 
 // blockKey 是块在 block 表中的唯一键 (hash, size)。
@@ -392,7 +398,7 @@ func (r *runner) compactVolume(ctx context.Context, stat *volumeStat) error {
 		}
 	}()
 
-	if hook := compactTestHook; hook != nil {
+	if hook := r.testHook; hook != nil {
 		if err := hook("after-write", stat.vol.Name); err != nil {
 			return fmt.Errorf("[%s] compact 测试钩子失败: %w", r.task.ID, err)
 		}
@@ -706,7 +712,7 @@ func (r *runner) commitReplacement(ctx context.Context, stat *volumeStat, oldInd
 		return err
 	}
 
-	if hook := compactTestHook; hook != nil {
+	if hook := r.testHook; hook != nil {
 		if err := hook("before-commit", stat.vol.Name); err != nil {
 			return fmt.Errorf("[%s] compact 测试钩子失败: %w", r.task.ID, err)
 		}
@@ -764,7 +770,7 @@ func (r *runner) mergeSmallVolumes(ctx context.Context, stats []*volumeStat) err
 		}
 	}()
 
-	if hook := compactTestHook; hook != nil {
+	if hook := r.testHook; hook != nil {
 		if err := hook("after-write", stats[0].vol.Name); err != nil {
 			return fmt.Errorf("[%s] compact 测试钩子失败: %w", r.task.ID, err)
 		}
@@ -926,7 +932,7 @@ func (r *runner) commitMerge(ctx context.Context, stats []*volumeStat, oldIndexe
 		}
 	}
 
-	if hook := compactTestHook; hook != nil {
+	if hook := r.testHook; hook != nil {
 		if err := hook("before-commit", stats[0].vol.Name); err != nil {
 			return fmt.Errorf("[%s] compact 测试钩子失败: %w", r.task.ID, err)
 		}

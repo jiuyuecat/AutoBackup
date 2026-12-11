@@ -79,14 +79,15 @@ func TestTaskCRUDAndFilters(t *testing.T) {
 	if len(list) != 2 {
 		t.Fatalf("任务数 = %d, 期望 2", len(list))
 	}
-	if list[0].ID != "task-a" || list[1].ID != "task-b" {
-		t.Fatalf("任务排序 = [%s %s], 期望 [task-a task-b]", list[0].ID, list[1].ID)
+	// 排序按创建顺序（sort_order），而不是 id 字典序。
+	if list[0].ID != "task-b" || list[1].ID != "task-a" {
+		t.Fatalf("任务排序 = [%s %s], 期望 [task-b task-a]", list[0].ID, list[1].ID)
 	}
-	if len(list[1].Filters) != 2 {
-		t.Fatalf("ListTasks 返回的过滤器数 = %d, 期望 2", len(list[1].Filters))
+	if len(list[0].Filters) != 2 {
+		t.Fatalf("ListTasks 返回的过滤器数 = %d, 期望 2", len(list[0].Filters))
 	}
-	if list[1].Filters[0].Pattern != `.*\.txt$` || list[1].Filters[1].Pattern != `^cache/` {
-		t.Fatalf("过滤器顺序不正确: %#v", list[1].Filters)
+	if list[0].Filters[0].Pattern != `.*\.txt$` || list[0].Filters[1].Pattern != `^cache/` {
+		t.Fatalf("过滤器顺序不正确: %#v", list[0].Filters)
 	}
 
 	updated := got
@@ -120,6 +121,77 @@ func TestTaskCRUDAndFilters(t *testing.T) {
 		reloaded.Filters[0].ID == 0 ||
 		reloaded.Filters[0].TaskID != task.ID {
 		t.Fatalf("更新后过滤器不正确: %#v", reloaded.Filters[0])
+	}
+}
+
+func TestTaskSortOrderAndReorder(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	first := newTestTask(t, "task-b")
+	if err := s.CreateTask(ctx, &first); err != nil {
+		t.Fatalf("CreateTask(task-b) 失败: %v", err)
+	}
+	second := newTestTask(t, "task-a")
+	if err := s.CreateTask(ctx, &second); err != nil {
+		t.Fatalf("CreateTask(task-a) 失败: %v", err)
+	}
+	if first.SortOrder != 10 || second.SortOrder != 20 {
+		t.Fatalf("新建任务 sort_order = %d/%d，期望 10/20", first.SortOrder, second.SortOrder)
+	}
+	list, err := s.ListTasks(ctx)
+	if err != nil {
+		t.Fatalf("ListTasks 失败: %v", err)
+	}
+	if list[0].ID != "task-b" || list[1].ID != "task-a" {
+		t.Fatalf("创建顺序未保持: [%s %s]", list[0].ID, list[1].ID)
+	}
+
+	// 向导提交体不带 sort_order：编辑不能把已有顺序清零。
+	edited := newTestTask(t, "task-a")
+	edited.Name = "改名后"
+	if err := s.UpdateTask(ctx, &edited); err != nil {
+		t.Fatalf("UpdateTask 失败: %v", err)
+	}
+	reloaded, err := s.GetTask(ctx, "task-a")
+	if err != nil {
+		t.Fatalf("GetTask 失败: %v", err)
+	}
+	if reloaded.SortOrder != 20 || reloaded.Name != "改名后" {
+		t.Fatalf("编辑后任务 = %+v，期望 sort_order=20 且名称已更新", reloaded)
+	}
+
+	if err := s.ReorderTasks(ctx, []string{"task-a", "task-b"}); err != nil {
+		t.Fatalf("ReorderTasks 失败: %v", err)
+	}
+	list, err = s.ListTasks(ctx)
+	if err != nil {
+		t.Fatalf("排序后 ListTasks 失败: %v", err)
+	}
+	if list[0].ID != "task-a" || list[1].ID != "task-b" {
+		t.Fatalf("排序后顺序 = [%s %s]", list[0].ID, list[1].ID)
+	}
+	if list[0].SortOrder != 0 || list[1].SortOrder != 10 {
+		t.Fatalf("排序后 sort_order = %d/%d，期望 0/10", list[0].SortOrder, list[1].SortOrder)
+	}
+
+	// 非法请求不能留下半提交状态。
+	if err := s.ReorderTasks(ctx, nil); err == nil {
+		t.Error("空 ids 应返回错误")
+	}
+	if err := s.ReorderTasks(ctx, []string{"task-a", "task-a"}); err == nil {
+		t.Error("重复 id 应返回错误")
+	}
+	if err := s.ReorderTasks(ctx, []string{"task-b", "missing"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("不存在的 id 错误 = %v，期望 ErrNotFound", err)
+	}
+	list, err = s.ListTasks(ctx)
+	if err != nil {
+		t.Fatalf("失败后 ListTasks 失败: %v", err)
+	}
+	if list[0].ID != "task-a" || list[1].ID != "task-b" ||
+		list[0].SortOrder != 0 || list[1].SortOrder != 10 {
+		t.Fatalf("失败的重排污染了已有顺序: %+v", list)
 	}
 }
 

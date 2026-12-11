@@ -4,10 +4,88 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 var taskIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+var keepTimePattern = regexp.MustCompile(`^([0-9]+)[mhd]$`)
+
+// MaxKeepTimeDays 限制保留时间跨度，避免 Nm/Nh/Nd 转成 time.Duration 时
+// 溢出，也避免异常配置删除所有历史版本。
+const MaxKeepTimeDays = 3650
+
+// ParseKeepTime 把 Nm/Nh/Nd 解析为时间间隔；空值返回 useTime=false。
+// 非法格式、非正数与超出 MaxKeepTimeDays 都返回中文错误。
+func ParseKeepTime(value string) (time.Duration, bool, error) {
+	s := strings.TrimSpace(value)
+	if s == "" {
+		return 0, false, nil
+	}
+	m := keepTimePattern.FindStringSubmatch(s)
+	if m == nil {
+		return 0, false, fmt.Errorf("保留时间 %q 无效：应为 Nm、Nh 或 Nd（如 30d）", value)
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false, fmt.Errorf("保留时间 %q 无效：间隔必须为正整数", value)
+	}
+	var unit time.Duration
+	switch s[len(s)-1] {
+	case 'm':
+		unit = time.Minute
+	case 'h':
+		unit = time.Hour
+	case 'd':
+		unit = 24 * time.Hour
+	}
+	if n > int64(MaxKeepTimeDays)*int64(24*time.Hour)/int64(unit) {
+		return 0, false, fmt.Errorf("保留时间 %q 无效：不能超过 %dd", value, MaxKeepTimeDays)
+	}
+	return time.Duration(n) * unit, true, nil
+}
+
+// ValidateKeepTime 校验保留时间配置；空值视为未配置。
+func ValidateKeepTime(value string) error {
+	_, _, err := ParseKeepTime(value)
+	return err
+}
+
+// ParseScheduleDays 解析星期过滤：空或 all 表示每天，否则为 1-7 的逗号列表
+// （1=周一，7=周日）。返回升序去重后的星期编号，非法值返回中文错误。
+func ParseScheduleDays(days string) ([]int, error) {
+	s := strings.TrimSpace(days)
+	if s == "" || strings.EqualFold(s, "all") {
+		return []int{1, 2, 3, 4, 5, 6, 7}, nil
+	}
+	seen := make(map[int]bool)
+	result := make([]int, 0)
+	for _, part := range strings.Split(s, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			return nil, fmt.Errorf("计划星期 %q 无效：存在空项", days)
+		}
+		n, err := strconv.Atoi(item)
+		if err != nil || n < 1 || n > 7 {
+			return nil, fmt.Errorf("计划星期 %q 无效：必须是 all 或 1-7 的逗号分隔列表（1=周一，7=周日）", days)
+		}
+		if !seen[n] {
+			seen[n] = true
+			result = append(result, n)
+		}
+	}
+	sort.Ints(result)
+	return result, nil
+}
+
+// ValidateScheduleDays 校验星期过滤配置；空值或 all 表示每天。
+func ValidateScheduleDays(days string) error {
+	_, err := ParseScheduleDays(days)
+	return err
+}
 
 // ValidationError 是任务字段校验失败。Field 使用与 Web API 一致的字段名，
 // 上层可按向导步骤映射后原样返回 Msg。
@@ -73,6 +151,12 @@ func ValidateTask(t Task) error {
 	}
 	if strings.TrimSpace(t.Schedule) == "" {
 		return newValidationError("schedule", "调度计划不能为空")
+	}
+	if err := ValidateScheduleDays(t.ScheduleDays); err != nil {
+		return newValidationError("schedule_days", "%v", err)
+	}
+	if err := ValidateKeepTime(t.KeepTime); err != nil {
+		return newValidationError("keep_time", "%v", err)
 	}
 	if t.KeepCount < 0 {
 		return newValidationError("keep_count", "保留份数 %d 无效：不能为负数", t.KeepCount)

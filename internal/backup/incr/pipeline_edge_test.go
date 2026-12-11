@@ -294,38 +294,6 @@ func TestPipelineRemovesEmptyTmpDirOnNoChanges(t *testing.T) {
 	}
 }
 
-// TestPipelineMigratesLegacyTmpDir 验证旧版 .tmp 中的 pending 清单与临时文件
-// 会在下次运行开始时迁移到 tmp，并按新目录清理。
-func TestPipelineMigratesLegacyTmpDir(t *testing.T) {
-	h := pipelineNewHarness(t)
-	task := h.task("legacytmp")
-	h.write("a.txt", []byte("alpha"))
-
-	legacy := filepath.Join(h.target, volume.LegacyDirTemp)
-	if err := os.MkdirAll(legacy, 0o755); err != nil {
-		t.Fatalf("创建旧临时目录失败: %v", err)
-	}
-	journalPath := filepath.Join(legacy, task.ID+".pending.json")
-	journalData := []byte(`{"task_id":"legacytmp","volumes":[]}`)
-	if err := os.WriteFile(journalPath, journalData, 0o644); err != nil {
-		t.Fatalf("写入旧 pending 清单失败: %v", err)
-	}
-	stale := filepath.Join(legacy, task.ID+"_dblock.tmp-1")
-	if err := os.WriteFile(stale, []byte("stale"), 0o644); err != nil {
-		t.Fatalf("写入旧临时文件失败: %v", err)
-	}
-
-	if result := h.mustRun(task); !result.NewVersion {
-		t.Fatal("应创建新版本")
-	}
-	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("旧 .tmp 应迁移后删除，stat 错误 = %v", err)
-	}
-	if _, err := os.Stat(volume.TempDir(h.target)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("迁移后可清理的 tmp 应删除，stat 错误 = %v", err)
-	}
-}
-
 // TestPipelineKeepsTmpPathThatIsFile 验证 tmp 被普通文件占用时不会被删掉，
 // 备份按读取临时目录失败返回错误。
 func TestPipelineKeepsTmpPathThatIsFile(t *testing.T) {

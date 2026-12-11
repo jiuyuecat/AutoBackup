@@ -8,7 +8,7 @@ import { formatBytes, formatDateTime } from './format'
  *   UNC 分支会同时覆盖 \\?\C:\... 与 \\?\UNC\server\share\...
  * - Unix：只认 / 开头，不接受任何反斜杠形式。
  */
-export const RESTORE_ABSOLUTE_PATH_PATTERN =
+const RESTORE_ABSOLUTE_PATH_PATTERN =
   /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+|\/)/
 
 export function isAbsoluteRestorePath(value: string): boolean {

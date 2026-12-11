@@ -7,59 +7,50 @@ const visible = computed(() => store.connection === 'offline')
 </script>
 
 <template>
-  <div v-if="visible" class="reconnect-overlay">
-    <section
-      class="reconnect-dialog"
-      role="alertdialog"
-      aria-modal="true"
-      aria-labelledby="reconnect-title"
-    >
-      <h2 id="reconnect-title">重新连接中...</h2>
-      <p>
-        与服务器的连接已丢失，正在自动重连；恢复后页面会自动继续。
-      </p>
-    </section>
+  <!-- 断线只做顶部横幅提示：不阻塞页面操作，也不遮挡通知区。 -->
+  <div v-if="visible" class="reconnect-banner" role="status" aria-live="polite">
+    <strong>重新连接中...</strong>
+    <span>与服务器的连接已丢失，正在自动重连；恢复后页面会自动继续。</span>
   </div>
 </template>
 
 <style scoped>
-.reconnect-overlay {
+.reconnect-banner {
   position: fixed;
-  inset: 0;
-  z-index: 100;
-  display: grid;
-  place-items: center;
-  padding: 20px;
-  background: rgba(0, 0, 0, 0.28);
+  top: 10px;
+  left: 50%;
+  z-index: 80;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  width: max-content;
+  max-width: min(560px, calc(100% - 32px));
+  padding: 8px 14px;
+  transform: translateX(-50%);
+  border: 1px solid rgba(226, 106, 106, 0.55);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
   animation: reconnect-fade 0.18s ease-out;
 }
 
-.reconnect-dialog {
-  width: min(360px, 100%);
-  padding: 18px 20px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--panel);
-  color: var(--text);
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
-}
-
-.reconnect-dialog h2 {
-  margin: 0 0 8px;
-  color: var(--text);
-  font-size: 14px;
+.reconnect-banner strong {
+  color: var(--err);
+  font-size: 12.5px;
   font-weight: 600;
 }
 
-.reconnect-dialog p {
-  margin: 0;
+.reconnect-banner span {
   color: var(--muted);
-  font-size: 12.5px;
-  line-height: 1.6;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
-:global(html[data-theme='light']) .reconnect-overlay {
-  background: rgba(15, 23, 42, 0.18);
+:global(html[data-theme='light']) .reconnect-banner {
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
 }
 
 @keyframes reconnect-fade {

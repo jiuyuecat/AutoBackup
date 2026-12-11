@@ -13,10 +13,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
 	"autobackup/internal/state"
 )
@@ -241,8 +241,9 @@ func (e *Engine) precheck(task config.Task) (source, target string, err error) {
 		return "", "", fmt.Errorf("源路径不是目录: %s", task.SourcePath)
 	}
 
-	// 先做文本路径重叠检查，避免在源目录内部创建目标目录后才报错。
-	if err := checkPathRelation(source, target); err != nil {
+	// 先做路径重叠检查（文本 + 符号链接解析），避免在源目录内部创建目标
+	// 目录后才报错。
+	if err := fsutil.CheckSourceTargetOverlap(source, target); err != nil {
 		return "", "", err
 	}
 
@@ -263,64 +264,14 @@ func (e *Engine) precheck(task config.Task) (source, target string, err error) {
 		return "", "", fmt.Errorf("目标路径不是目录: %s", task.TargetPath)
 	}
 
-	if err := checkOverlap(source, target); err != nil {
+	// 目标目录此时已存在，再按真实路径复核一次，避免符号链接绕过检查。
+	if err := fsutil.CheckSourceTargetOverlap(source, target); err != nil {
 		return "", "", err
 	}
 	if err := checkWritable(target); err != nil {
 		return "", "", err
 	}
 	return source, target, nil
-}
-
-// checkOverlap 拒绝源与目标相同或互相包含。先比文本路径，再比 EvalSymlinks
-// 之后的真实路径，避免符号链接绕过检查导致备份写入自身。
-func checkOverlap(source, target string) error {
-	if err := checkPathRelation(source, target); err != nil {
-		return err
-	}
-	sourceReal, err := filepath.EvalSymlinks(source)
-	if err != nil {
-		return nil
-	}
-	targetReal, err := filepath.EvalSymlinks(target)
-	if err != nil {
-		return nil
-	}
-	if sourceReal == source && targetReal == target {
-		return nil
-	}
-	return checkPathRelation(sourceReal, targetReal)
-}
-
-func checkPathRelation(source, target string) error {
-	rel, err := filepath.Rel(source, target)
-	if err != nil {
-		// 不同卷（Windows 盘符）必然不重叠。
-		return nil
-	}
-	switch {
-	case rel == ".":
-		return fmt.Errorf("源目录与目标目录不能相同: %s", source)
-	case isWithinRel(rel):
-		return fmt.Errorf("目标目录不能位于源目录内部: 源 %s，目标 %s", source, target)
-	}
-
-	rel, err = filepath.Rel(target, source)
-	if err != nil {
-		return nil
-	}
-	switch {
-	case rel == ".":
-		return fmt.Errorf("源目录与目标目录不能相同: %s", source)
-	case isWithinRel(rel):
-		return fmt.Errorf("源目录不能位于目标目录内部: 源 %s，目标 %s", source, target)
-	}
-	return nil
-}
-
-// isWithinRel 判断 filepath.Rel 的结果是否表示子路径（而非 .. 或跨卷）。
-func isWithinRel(rel string) bool {
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // checkWritable 通过实际创建并删除探测文件验证目标目录可写。

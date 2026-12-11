@@ -8,12 +8,33 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 
 	"autobackup/internal/app"
 	"autobackup/internal/service"
 	"autobackup/internal/version"
 )
+
+// normalizeListen 校验并规范化 --listen；空主机按所有网卡处理，端口必须在
+// 1-65535 之间，避免把非法地址交给 net/http 后才报错。
+func normalizeListen(listen string) (string, error) {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return "", fmt.Errorf("--listen 格式无效（应为 host:port）: %w", err)
+	}
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	if port == "" {
+		return "", fmt.Errorf("--listen 缺少端口: %q", listen)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return "", fmt.Errorf("--listen 端口 %q 无效：必须是 1-65535 的整数", port)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(portNumber)), nil
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -46,17 +67,11 @@ func run() error {
 	}
 
 	if listen != "" {
-		host, port, err := net.SplitHostPort(listen)
+		normalized, err := normalizeListen(listen)
 		if err != nil {
-			return fmt.Errorf("--listen 格式无效（应为 host:port）: %w", err)
+			return err
 		}
-		if host == "" {
-			host = "0.0.0.0"
-		}
-		if port == "" {
-			return fmt.Errorf("--listen 缺少端口: %q", listen)
-		}
-		listen = net.JoinHostPort(host, port)
+		listen = normalized
 	}
 
 	if dataDir == "" {

@@ -119,6 +119,8 @@ const selectedTask = computed<TaskDTO | null>(() => {
       filters: [],
       created_at: '',
       updated_at: '',
+      // 自定义来源不参与主页拖动排序，使用默认值 0。
+      sort_order: 0,
       status: 'idle',
       next_run: '',
       last_run: '',

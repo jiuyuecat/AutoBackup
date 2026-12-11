@@ -48,6 +48,9 @@ type Options struct {
 	// RepairActive 返回任务是否有排队/运行中的校验/修复/重建/清理作业；
 	// 由 app 层注入 repairjob.Manager.ActiveTask，避免包之间循环依赖。
 	RepairActive func(taskID string) bool
+	// Coordinator 是跨管理器的按任务作业登记器；为 nil 时退化为仅依赖
+	// RepairActive 检查（测试或独立使用）。
+	Coordinator JobCoordinator
 }
 
 // repairJobActiveError 是恢复提交与修复作业冲突时的错误。Web 层只把
@@ -75,6 +78,9 @@ type jobEntry struct {
 	paths            []string
 	cancel           context.CancelFunc
 	done             chan struct{}
+	// coordHeld 表示该作业已在共享协调器中登记，终态时需要 End；由
+	// Manager.mu 保护，避免重复释放。
+	coordHeld bool
 }
 
 // Manager 串行执行恢复作业。所有导出方法并发安全。
@@ -87,6 +93,8 @@ type Manager struct {
 	now     func() time.Time
 	// repairActive 由 app 注入；nil 表示未接线（测试或独立使用）。
 	repairActive func(taskID string) bool
+	// coordinator 是跨管理器的按任务作业登记器；nil 表示未接线。
+	coordinator JobCoordinator
 
 	startMu sync.Mutex
 	wg      sync.WaitGroup
@@ -125,6 +133,7 @@ func New(opts Options) *Manager {
 		bus:           opts.Bus,
 		now:           now,
 		repairActive:  opts.RepairActive,
+		coordinator:   opts.Coordinator,
 		jobs:          make(map[string]*jobEntry),
 		notify:        make(chan struct{}, 1),
 		customSources: make(map[string]*CustomSource),
@@ -209,6 +218,16 @@ func (m *Manager) Submit(req SubmitRequest) (*Job, string, error) {
 		m.mu.Unlock()
 		return nil, "恢复管理器已停止", errors.New("恢复管理器已停止")
 	}
+	// 共享协调器是跨管理器的最终互斥点：即使修复作业在 repairActive
+	// 预检之后才登记，这里也会拒绝，避免两者同时运行。
+	if m.coordinator != nil {
+		if !m.coordinator.TryBegin(entry.job.TaskID, coordinatorKindRestore) {
+			m.mu.Unlock()
+			conflict := &repairJobActiveError{taskID: entry.job.TaskID}
+			return nil, conflict.Error(), conflict
+		}
+		entry.coordHeld = true
+	}
 	m.jobs[entry.job.ID] = entry
 	m.order = append(m.order, entry.job.ID)
 	m.queue = append(m.queue, entry)
@@ -254,6 +273,7 @@ func (m *Manager) Cancel(jobID string) bool {
 		entry.job.Error = ""
 		entry.job.FinishedAt = formatTime(m.now())
 		close(entry.done)
+		m.releaseCoordLocked(entry)
 		m.resumeIfIdleLocked()
 		m.mu.Unlock()
 		m.logWarn("[恢复] 作业 %s 已从队列取消", jobID)
@@ -475,6 +495,7 @@ func (m *Manager) finish(ctx context.Context, entry *jobEntry, result restoreRes
 	snapshot := cloneJob(*job)
 	close(entry.done)
 	entry.cancel = nil
+	m.releaseCoordLocked(entry)
 	m.resumeIfIdleLocked()
 	m.trimLocked()
 	m.mu.Unlock()
@@ -690,6 +711,16 @@ func (m *Manager) removeQueuedLocked(entry *jobEntry) {
 	}
 }
 
+// releaseCoordLocked 释放作业在共享协调器中的登记；调用方必须持有 m.mu。
+// 只有首次进入终态时才会真正释放，重复调用是安全的。
+func (m *Manager) releaseCoordLocked(entry *jobEntry) {
+	if entry == nil || !entry.coordHeld || m.coordinator == nil {
+		return
+	}
+	m.coordinator.End(entry.job.TaskID)
+	entry.coordHeld = false
+}
+
 // trimLocked 把内存中的作业裁剪到最近 maxJobs 个；只淘汰已结束的作业。
 func (m *Manager) trimLocked() {
 	for len(m.order) > maxJobs {
@@ -748,6 +779,7 @@ func (m *Manager) shutdown() {
 		entry.job.Error = "恢复管理器已停止"
 		entry.job.FinishedAt = formatTime(m.now())
 		close(entry.done)
+		m.releaseCoordLocked(entry)
 	}
 	m.queue = nil
 	m.resumeIfIdleLocked()

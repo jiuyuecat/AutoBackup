@@ -53,7 +53,7 @@ func (s *Server) taskVersionDelete(w http.ResponseWriter, r *http.Request, id, v
 		return
 	}
 
-	dataDir := strings.TrimSpace(s.restore.DataDir())
+	dataDir := strings.TrimSpace(s.logDataDir())
 	if dataDir == "" {
 		writeError(w, r, http.StatusServiceUnavailable, "恢复管理器未配置数据目录")
 		return
@@ -73,24 +73,17 @@ func (s *Server) taskVersionDelete(w http.ResponseWriter, r *http.Request, id, v
 		writeError(w, r, http.StatusConflict, "任务有恢复/导出作业在排队或运行中，无法删除版本")
 		return
 	}
-	lock, err := fsutil.NewLock(filepath.Join(dataDir, "locks", task.ID+".lock"))
+	// 与导出/恢复共用同一把任务锁，避免两处内联实现出现差异。
+	lock, err := s.lockTaskForActivity(task.ID)
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("准备任务锁失败: %v", err))
-		return
-	}
-	if err := lock.Lock(); err != nil {
-		_ = lock.Close()
 		if errors.Is(err, fsutil.ErrLocked) {
 			writeError(w, r, http.StatusConflict, "任务正在运行，无法删除版本（任务锁被占用）")
 			return
 		}
-		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("获取任务锁失败: %v", err))
+		writeInternalError(w, r, "获取任务锁失败", err, "获取任务锁失败")
 		return
 	}
-	defer func() {
-		_ = lock.Unlock()
-		_ = lock.Close()
-	}()
+	defer s.unlockTaskForActivity(lock)
 
 	dbPath := filepath.Join(dataDir, "index", task.ID+".db")
 	if _, err := os.Stat(dbPath); err != nil {
@@ -98,13 +91,13 @@ func (s *Server) taskVersionDelete(w http.ResponseWriter, r *http.Request, id, v
 			writeError(w, r, http.StatusNotFound, fmt.Sprintf("版本 %d 不存在", versionID))
 			return
 		}
-		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("检查索引库失败: %v", err))
+		writeInternalError(w, r, "检查索引库失败", err, "检查索引库失败")
 		return
 	}
 
 	db, err := index.Open(dbPath)
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("打开索引库失败: %v", err))
+		writeInternalError(w, r, "打开索引库失败", err, "打开索引库失败")
 		return
 	}
 	defer func() { _ = db.Close() }()
@@ -117,7 +110,7 @@ func (s *Server) taskVersionDelete(w http.ResponseWriter, r *http.Request, id, v
 		case errors.Is(err, index.ErrNotFound):
 			writeError(w, r, http.StatusNotFound, fmt.Sprintf("版本 %d 不存在", versionID))
 		default:
-			writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("删除版本失败: %v", err))
+			writeInternalError(w, r, "删除版本失败", err, "删除版本失败")
 		}
 		return
 	}

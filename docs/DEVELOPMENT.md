@@ -18,6 +18,7 @@
 
 - 加密（AES 等）、远端后端（S3/FTP/WebDAV 等）、VSS 快照、USN journal。
 - 跨任务块去重、增量链跨机器迁移、断点续传。
+- 旧版本数据兼容：应用库与索引库均为单 v1 schema，不读取、不自动升级旧库；旧库需重建数据目录后重新备份。
 - 移动端适配、多用户/权限系统。
 - Windows ACL、Unix xattr/ACL、硬链接、稀疏文件、Unix socket/FIFO/设备文件。
 - macOS 构建；后续需要时再加。
@@ -154,7 +155,7 @@ scripts/                   构建与交叉编译脚本
 ```
 
 - dblock/dindex 必须放在对应子目录；读取与写入统一通过 `internal/backup/incr/volume` 的 `Path`/`ScanLayout`，业务包不得直接拼路径。
-- 版本 0 的旧布局（三类卷都在根目录）不再支持，升级后需从卷重建索引或重新备份。
+- 卷布局固定为 dlist 在根目录、dblock/dindex 在各自子目录；不兼容任何旧布局或旧库。应用库与索引库均为单 v1 schema，旧库不自动升级，需重建数据目录后重新备份。
 
 约束：
 
@@ -189,8 +190,9 @@ CREATE TABLE tasks (
   source_path       TEXT NOT NULL,
   target_path       TEXT NOT NULL,
   depth             INTEGER NOT NULL DEFAULT 0,
-  schedule          TEXT NOT NULL,              -- "02:00" | "90m" | "2h" | "1d"
+  schedule          TEXT NOT NULL,              -- "02:00" | "08:00,20:00" | "90m" | "2h" | "1d"
   schedule_days     TEXT NOT NULL DEFAULT 'all',-- "all" | "1,3,5"
+  sort_order        INTEGER NOT NULL DEFAULT 0, -- 主页拖动排序位置
   compression_level INTEGER NOT NULL DEFAULT 6,
   auto_delete       INTEGER NOT NULL DEFAULT 0,
   keep_count        INTEGER NOT NULL DEFAULT 0, -- full
@@ -243,15 +245,15 @@ CREATE TABLE run_history (
 | `web.port` | `8234` | 端口 |
 | `log.level` | `info` | trace/debug/info/warn/error |
 
-`web.open_browser` 已移除：不再存默认值、不出现在设置 GET/PUT；旧库遗留键在读取层过滤，PUT 传该键返回 400。v1 不自动打开浏览器，启动日志输出 WebUI 访问地址。
+应用库固定为单 v1 schema（`schema_migrations` 只有 v1）；不读取、不升级旧版本数据库，旧库需重建数据目录。v1 不自动打开浏览器，启动日志输出 WebUI 访问地址。
 
 时间统一存 RFC3339 UTC 字符串；展示时转本地时间。
 
-迁移 v2 把旧默认监听 `127.0.0.1:8765` 更新为 `0.0.0.0:8200`；迁移 v3 删除已下线的 `msg` / `ui.labels` 设置键；迁移 v4 删除已下线的 `mode` / `parallel.max` 设置键；迁移 v5 重建 `task_filters`，允许 `exclude_dir` 过滤类型；迁移 v6 把仍为旧默认值的 `web.port` 从 `8200` 更新为 `8234`。
+已下线的设置键不再出现在设置 GET/PUT，也不做任何兼容读取；PUT 传未知键返回 400。
 
 ## 6. 索引数据库（data/index/{taskid}.db）
 
-每个增量任务一个库；全量任务不需要。开启 WAL、`busy_timeout=5000`、`foreign_keys=ON`。
+每个增量任务一个库；全量任务不需要。索引库只有 v1：创建时即包含下列全部表与二级索引；不读取、不升级旧索引库，旧库需重建数据目录。开启 WAL、`busy_timeout=5000`、`foreign_keys=ON`。
 
 ```sql
 CREATE TABLE config (
@@ -353,7 +355,7 @@ CREATE TABLE indexblocklink (
 - 块是全局去重单位；`block(hash,size)` 唯一。
 - blocklist 块也是普通块，存在 `block` 表里；`blocklisthash` 只记录文件 blockset 与 blocklist 块的顺序关系。
 - 不设引用计数字段；删除时按“是否仍被 `blocksetentry` 或 `blocklisthash` 引用”判断存活。
-- migration v2 创建 6 个二级索引：`ix_block_volume(block.volume_id)`、`ix_blocksetentry_block(blocksetentry.block_id)`、`ix_blocklisthash_hash(blocklisthash.hash)`、`ix_filesetentry_file(filesetentry.file_id)`、`ix_filelookup_blockset(filelookup.blockset_id)`、`ix_deletedblock_volume(deletedblock.volume_id)`，避免对账/删除时的 correlated SCAN。
+- v1 建库时即创建 6 个二级索引：`ix_block_volume(block.volume_id)`、`ix_blocksetentry_block(blocksetentry.block_id)`、`ix_blocklisthash_hash(blocklisthash.hash)`、`ix_filesetentry_file(filesetentry.file_id)`、`ix_filelookup_blockset(filelookup.blockset_id)`、`ix_deletedblock_volume(deletedblock.volume_id)`，避免对账/删除时的 correlated SCAN。
 
 ## 7. 备份格式
 
@@ -378,7 +380,7 @@ CREATE TABLE indexblocklink (
 | 索引卷 | `{taskid}_i{32位小写hex}.dindex.zip` | `{target}/dindex/` | `manifest.json` + `vol/<dblock名>.json` + `list/<hash>` |
 | 清单卷 | `{taskid}_{YYYYMMDD_HHMMSS}.dlist.zip` | `{target}/` | `manifest.json` + `fileset.json` + `filelist.json` |
 
-临时目录：`{target}/tmp/`；卷写入顺序为“临时文件 → fsync → 原子改名到类型子目录 → 索引库提交”。运行结束（成功、无变化、失败、取消）及修复作业结束后尝试删除空 `tmp/`，非空目录保留。旧版本遗留的 `.tmp/` 会在启动对账或下次运行时优先改名为 `tmp/`；两者同时存在时只删除空的旧目录。
+临时目录固定为 `{target}/tmp/`；卷写入顺序为“临时文件 → fsync → 原子改名到类型子目录 → 索引库提交”。运行结束（成功、无变化、失败、取消）及修复作业结束后尝试删除空 `tmp/`，非空目录保留。
 
 #### manifest.json
 
@@ -624,11 +626,11 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 ### 11.1 计划解析
 
-- `HH:MM`：每天固定时间（本地时区）。
+- `HH:MM` 或 `HH:MM,HH:MM,...`：每天一个或多个固定时间（本地时区）。服务端落库前规范化为按时刻升序、去重的逗号串（无空格）；逗号串不能与间隔写法混写，空项/非法时刻报错。
 - `Nm/Nh/Nd`：从上次运行/启动时间起算的间隔。
-- `schedule_days`：仅对固定时间有效；`all` 或 `1,3,5`（1=周一，7=周日）。
+- `schedule_days`：仅对固定时间有效，对所有时间点统一生效；`all` 或 `1,3,5`（1=周一，7=周日）。
 - 间隔任务：创建后首次运行立即执行，之后按间隔。
-- 固定任务：启动时若 `next_run` 已过且在 10 分钟容差内，立即补跑一次；超过容差则顺延到下一个有效时刻。
+- 固定任务：在所有候选时刻中取最早的未来运行时间；启动时若 `next_run` 已过且在 10 分钟容差内，立即补跑一次；超过容差则顺延到下一个有效时刻。多个时刻的补跑只入队一次。
 
 ### 11.2 队列
 
@@ -684,7 +686,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 | 路由 | 页面 | 内容 |
 |---|---|---|
-| `/` | 主页 | 备份/恢复快捷卡片、我的备份列表（每个任务独立卡片，操作固定在标题行右侧；增量任务操作行提供“校验修复”）、空状态大按钮 |
+| `/` | 主页 | 备份/恢复快捷卡片、我的备份列表（每个任务独立卡片，操作固定在标题行右侧；增量任务操作行提供“校验修复”；卡片可拖动排序，位置持久化到 `tasks.sort_order`）、空状态大按钮 |
 | `/tasks/new` | 新建任务 | 先选类型 → 4 步向导 |
 | `/tasks/:id/edit` | 编辑任务 | 同一向导，预填现有配置 |
 | `/restore` | 恢复 | 任务 → 版本与内容 → 目标 → 执行；目标步骤用“原路径 → 新路径”映射；执行页可选正常恢复、导出 zip 到恢复目录或浏览器下载；有备份运行/排队时禁止提交恢复 |
@@ -702,7 +704,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 1. **General**：名称、任务 ID、类型（full/incremental）、启用开关。
 2. **Source Data**：源目录、目录深度、include/exclude 文件正则、exclude_dir 文件夹正则（chip 输入；可从源目录选择文件夹自动生成规则）。
 3. **Destination**：备份目录、压缩级别；增量额外显示块大小、dblock 大小。
-4. **Schedule & Options**：固定时间或间隔、星期过滤、启用计划；保留策略（full → `auto_delete`、`keep_count`；incremental → `keep_versions`、`keep_time`、compact 阈值）。
+4. **Schedule & Options**：可添加多个运行时间（逐条添加/删除，升序去重）或改用间隔、星期过滤、启用计划；保留策略（full → `auto_delete`、`keep_count`；incremental → `keep_versions`、`keep_time`、compact 阈值）。
 
 保存前在服务端重新校验全部字段；错误定位到具体步骤并返回字段路径。服务端错误里的 `step` 仍按原始 1–5 编号，前端把计划/选项两步合并映射到向导第 4 步。
 
@@ -722,6 +724,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | POST | `/api/tasks` | 新建任务 |
 | GET | `/api/tasks/{id}` | 任务详情 |
 | PUT | `/api/tasks/{id}` | 更新任务 |
+| PUT | `/api/tasks/order` | 批量保存任务显示顺序（`{"ids":[...]}`），单事务写入 `sort_order` |
 | DELETE | `/api/tasks/{id}` | 删除任务；`delete_data=1` 时同时删除整个备份文件夹与索引库，否则两者都保留 |
 | POST | `/api/tasks/{id}/run` | 立即运行 |
 | POST | `/api/tasks/{id}/cancel` | 取消运行/排队 |
@@ -763,7 +766,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 - `mode=verify`：只读校验，不改任何卷或索引库；索引库不存在时返回不可用错误，绝不新建空库。
 - `mode=repair`：先校验，再重建缺失/损坏的 dindex 与 dlist；校验 dblock 时同时检查 manifest 与整体大小/哈希，块可读但索引记录陈旧时重算并更新 `remotevolume`；对坏 dblock，汇总所有坏卷的缺失块后只扫一次源目录，按哈希补回并写入新卷。
-- 报告列出坏卷、受影响文件/版本、已恢复块、未恢复块和不可恢复文件；无法从源目录找回的历史块不会被伪造为成功。manifest 缺失/损坏且无法自动修复的卷单列在 `unrepairable_volumes` 并写入 Errors，不再反复报坏。Warnings/Errors 最多保留 500 条并附截断计数。被替换下来的坏/陈旧卷文件移动到 `{target}/corrupt-YYYYMMDD_HHMMSS/` 保留，不再留在 dblock/dindex 布局中；历史遗留的 `*.corrupt-*` 文件在未记录卷分析中忽略。
+- 报告列出坏卷、受影响文件/版本、已恢复块、未恢复块和不可恢复文件；无法从源目录找回的历史块不会被伪造为成功。manifest 缺失/损坏且无法自动修复的卷单列在 `unrepairable_volumes` 并写入 Errors，不再反复报坏。Warnings/Errors 最多保留 500 条并附截断计数。被替换下来的坏/陈旧卷文件移动到 `{target}/corrupt-YYYYMMDD_HHMMSS/` 保留，不再留在 dblock/dindex 布局中。
 - `internal/backup/incr/verifytest` 是仅测试使用的参考校验实现；生产校验统一走 repair 引擎。
 
 作业状态与报告通过 `/api/repair/{jobid}` 轮询；取消只终止后续处理，已提交的卷和索引事务保持原子一致。
@@ -772,11 +775,11 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 写卷顺序是“卷文件原子改名 → 索引库事务提交”，进程被强杀、索引库被重建或旧任务残留都可能在目标目录留下索引库没有记录的卷。处理规则：
 
-- 启动对账不再逐文件刷 WARN，改为每个任务一条汇总（数量、dlist/dblock/dindex 分布、总大小）。对账处理结束（pending 清单清空后）会尝试删除空的 `{target}/tmp`；目录不存在、非空或不是目录时保留。旧版本遗留的 `.tmp` 会优先迁移为 `tmp`。
+- 启动对账不再逐文件刷 WARN，改为每个任务一条汇总（数量、dlist/dblock/dindex 分布、总大小）。对账处理结束（pending 清单清空后）会尝试删除空的 `{target}/tmp`；目录不存在、非空或不是目录时保留。
 - 写卷前把“已落盘、尚未记账”的卷名写入 `{target}/tmp/{taskid}.pending.json`；正常提交后移除。启动对账读取该清单，删除仍未被索引库记录的残留（已记账或文件名不合法的条目跳过），并删除清单。该清单是唯一会被自动删除的未记录卷来源。备份/修复运行结束时（成功、无变化、失败、取消）同样尝试删除空的 `tmp`，非空目录保留。
 - `GET /api/tasks/{id}/orphans` 只读分析，返回 `items`、`others`、`by_type`、`total_size`、`others_size`、`recoverable`（未记录 dlist 数量）与 `blocked_reason`。每个条目包含 `name`、`rel`、`type`、`size`，`rel` 始终是相对目标目录的路径（根文件就是文件名，dblock/dindex 形如 `dblock/x.dblock.zip`）。分类规则：
   - 正式未记录卷（`items`）：文件名能被 `volume.Classify` 识别、匹配本任务前缀，且实际位于 `volume.SubdirForVolume` 给出的子目录（根目录只认 dlist，`dblock/` 只认 dblock，`dindex/` 只认 dindex），同时索引库未记录。
-  - 其他文件（`others`）：根目录、`dblock/`、`dindex/` 下其余全部普通文件，包括其他任务卷、命名不合法、放错子目录的卷和普通文件；`type` 能识别卷类型时保留 `dlist`/`dblock`/`dindex`，否则为 `other`。已记录名字出现在错误子目录时属于磁盘上的错位副本，也进入 `others`（不因名字已记录而忽略）。历史遗留的 `*.corrupt-*` 文件是修复隔离产物，分析时直接忽略。
+  - 其他文件（`others`）：根目录、`dblock/`、`dindex/` 下其余全部普通文件，包括其他任务卷、命名不合法、放错子目录的卷和普通文件；`type` 能识别卷类型时保留 `dlist`/`dblock`/`dindex`，否则为 `other`。已记录名字出现在错误子目录时属于磁盘上的错位副本，也进入 `others`（不因名字已记录而忽略）。
   - `by_type`、`total_size`、`recoverable`、`blocked_reason` 只统计 `items`；`others_size` 是 `others` 的总大小。
 - `POST /api/tasks/{id}/rebuild` 调用 `rebuild` 引擎：在 `index/.{taskid}.rebuild-{jobid}.db` 生成新库，成功后旧库（含 `-wal/-shm/-journal`）改名为 `{taskid}.db.bak-YYYYMMDD_HHMMSS`，再原子启用新库；失败或取消不动旧库。目标目录中的所有 dlist 版本都会被恢复。
 - `POST /api/tasks/{id}/orphans/cleanup`：`mode=quarantine` 把目标移入 `{target}/orphan-YYYYMMDD_HHMMSS/`（可手动还原），`mode=delete` 彻底删除。隔离保留相对目录结构（`orphan-<时间戳>/dblock/x.dblock.zip`，根文件仍是 `orphan-<时间戳>/x.dlist.zip`），需要时创建父目录；删除模式删除 `rel` 指向的实际文件。请求体字段与选择语义：
@@ -978,38 +981,30 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 ## 18. 构建与发布
 
-```powershell
-# 前端
-cd web
-npm ci
-npm run build
-
-# Windows amd64
-$env:GOOS="windows"; $env:GOARCH="amd64"
-go build -trimpath -ldflags "-s -w" -o bin/autobackup_win_x64.exe ./cmd/autobackup
-
-# Linux amd64
-$env:GOOS="linux"; $env:GOARCH="amd64"
-go build -trimpath -ldflags "-s -w" -o bin/autobackup_linux_x64 ./cmd/autobackup
-```
+构建与交叉编译统一通过构建脚本完成，脚本会先构建前端（可用 `--skip-web` / `-SkipWeb` 跳过，使用已提交的 `web/dist`），再编译目标产物：
 
 ```bash
-# Linux / Git Bash 等价命令
-GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/autobackup_win_x64.exe ./cmd/autobackup
-GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/autobackup_linux_x64 ./cmd/autobackup
-
-# 按需交叉编译的其它架构（CGO_ENABLED=0）
-CGO_ENABLED=0 GOOS=windows GOARCH=arm64       go build -trimpath -o bin/autobackup_win_arm64.exe ./cmd/autobackup
-CGO_ENABLED=0 GOOS=linux   GOARCH=arm64       go build -trimpath -o bin/autobackup_linux_arm64 ./cmd/autobackup
-CGO_ENABLED=0 GOOS=windows GOARCH=386         go build -trimpath -o bin/autobackup_win_x86.exe ./cmd/autobackup
-CGO_ENABLED=0 GOOS=linux   GOARCH=386         go build -trimpath -o bin/autobackup_linux_x86 ./cmd/autobackup
-CGO_ENABLED=0 GOOS=linux   GOARCH=arm GOARM=7 go build -trimpath -o bin/autobackup_linux_arm32v7 ./cmd/autobackup
+# Linux / Git Bash
+scripts/build.sh                  # 默认: Windows/Linux x64 两个产物
+scripts/build.sh --all            # 全部 7 个架构产物
+scripts/build.sh --target=linux_arm64  # 只构建指定目标
+scripts/build.sh --all --skip-web # 使用已有 web/dist
 ```
 
-- `internal/version` 由 ldflags 注入：`Version`、`Commit`、`BuildDate`。
+```powershell
+# Windows
+powershell -File scripts/build.ps1                    # 默认: Windows/Linux x64 两个产物
+powershell -File scripts/build.ps1 -All               # 全部 7 个架构产物
+powershell -File scripts/build.ps1 -Target linux_arm64
+powershell -File scripts/build.ps1 -All -SkipWeb
+```
+
+可用目标名：`win_x64` / `win_arm64` / `win_x86` / `linux_x64` / `linux_arm64` / `linux_x86` / `linux_arm32v7`。Linux ARMv7 目标由脚本设置 `GOARM=7`。不要手写 `CGO_ENABLED` / `GOOS` / `GOARCH` 命令，以免遗漏版本注入参数。
+
+- 所有目标统一带 `-trimpath -ldflags`；`internal/version` 的 `Version`、`Commit`、`BuildDate` 由脚本通过 ldflags 注入，避免命令副本漏传参数导致产物显示 `dev/none/unknown`。
 - `web/dist` 提交到仓库，保证 `go build` 不依赖 npm。
-- 发布产物：`bin/` 下上述七个平台单文件，附 `deploy/` 下的 systemd unit 与 Windows 服务安装说明。
-- 后续需要 Linux arm64 时，只需增加 `GOOS=linux GOARCH=arm64` 构建目标，不改代码。
+- 发布产物：`bin/` 下上述七个平台单文件（如 `autobackup_win_x64.exe`、`autobackup_linux_arm32v7`），附 `deploy/` 下的 systemd unit 与 Windows 服务安装说明。
+- 需要新架构时，在构建脚本的目标表中增加一项即可，不改业务代码。
 
 ## 19. 编码约定
 
@@ -1027,7 +1022,7 @@ CGO_ENABLED=0 GOOS=linux   GOARCH=arm GOARM=7 go build -trimpath -o bin/autoback
 ## 20. 变更控制
 
 1. 锁定决策变更：先向用户说明，确认后更新本文第 2 节，再改代码。
-2. 格式变更：`manifest.format` 版本号递增（`autobackup/2`），并在本文记录迁移方案；不得静默改变已有卷语义。
-3. 数据库变更：新增 `schema_migrations` 版本与迁移函数；不得直接改旧迁移。
+2. 格式变更：`manifest.format` 后续版本再规划；v1 不读取也不转换旧格式卷，旧数据不迁移。
+3. 数据库变更：应用库与索引库均为单 v1 schema，不提供旧库自动升级；旧库需重建数据目录并重新备份。
 4. 接口变更：同步更新第 14 节与前端；破坏性变更需在 PROGRESS.md 标注。
 5. 文档与实现冲突：以本文为准；若本文过期，先改本文再改代码。

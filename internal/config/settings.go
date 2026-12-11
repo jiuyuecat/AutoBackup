@@ -8,20 +8,56 @@ import (
 	"sort"
 )
 
-// retiredSettings 是旧版本遗留、不再生效的设置键；Open 不会补默认值，
-// GetSettings 也不会把它们返回给上层/前端。
-var retiredSettings = map[string]bool{
-	"web.open_browser": true,
+// 设置键的唯一来源。Web 写入白名单、需要重启的键、默认值与应用读取都从
+// SettingSpecs 派生，避免多处枚举不同步。取值见 DEVELOPMENT.md 第 5 节。
+const (
+	SettingWebHost  = "web.host"
+	SettingWebPort  = "web.port"
+	SettingLogLevel = "log.level"
+)
+
+// SettingSpec 描述一个设置键的默认值与生效方式。
+type SettingSpec struct {
+	Key             string
+	Default         string
+	RestartRequired bool
 }
 
-// defaultSettings 是 Open 时补齐的默认设置，取值见 DEVELOPMENT.md 第 5 节。
-var defaultSettings = []struct {
-	key   string
-	value string
-}{
-	{key: "web.host", value: "0.0.0.0"},
-	{key: "web.port", value: "8234"},
-	{key: "log.level", value: "info"},
+// SettingSpecs 是所有有效设置键的完整列表，顺序保持稳定便于错误定位。
+var SettingSpecs = []SettingSpec{
+	{Key: SettingWebHost, Default: "0.0.0.0", RestartRequired: true},
+	{Key: SettingWebPort, Default: "8234", RestartRequired: true},
+	{Key: SettingLogLevel, Default: "info", RestartRequired: true},
+}
+
+// IsSettingKey 判断 key 是否为有效设置键。
+func IsSettingKey(key string) bool {
+	for _, spec := range SettingSpecs {
+		if spec.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+// SettingNeedsRestart 判断修改该设置键是否需要重启进程才能生效。
+func SettingNeedsRestart(key string) bool {
+	for _, spec := range SettingSpecs {
+		if spec.Key == key {
+			return spec.RestartRequired
+		}
+	}
+	return false
+}
+
+// SettingDefault 返回设置键的默认值；未知键返回空字符串。
+func SettingDefault(key string) string {
+	for _, spec := range SettingSpecs {
+		if spec.Key == key {
+			return spec.Default
+		}
+	}
+	return ""
 }
 
 // ensureDefaultSettings 用 INSERT OR IGNORE 补齐缺失的默认设置，不覆盖已有值。
@@ -32,12 +68,12 @@ func (s *Store) ensureDefaultSettings(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for _, d := range defaultSettings {
+	for _, spec := range SettingSpecs {
 		if _, err := tx.ExecContext(ctx,
 			`INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)`,
-			d.key, d.value,
+			spec.Key, spec.Default,
 		); err != nil {
-			return fmt.Errorf("写入默认设置 %q 失败: %w", d.key, err)
+			return fmt.Errorf("写入默认设置 %q 失败: %w", spec.Key, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -59,9 +95,6 @@ func (s *Store) GetSettings(ctx context.Context) (map[string]string, error) {
 		var key, value string
 		if err := rows.Scan(&key, &value); err != nil {
 			return nil, fmt.Errorf("读取设置失败: %w", err)
-		}
-		if retiredSettings[key] {
-			continue
 		}
 		settings[key] = value
 	}

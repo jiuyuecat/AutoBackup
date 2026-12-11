@@ -257,6 +257,13 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, msg string) 
 	writeJSON(w, r, status, errorBody{OK: false, Error: msg})
 }
 
+// writeInternalError 统一处理 500：底层错误原文只进日志，客户端只看到固定
+// 中文文案，避免把 SQL、文件路径或索引库细节回传给浏览器。
+func writeInternalError(w http.ResponseWriter, r *http.Request, scope string, err error, msg string) {
+	logWebError(scope, err)
+	writeError(w, r, http.StatusInternalServerError, msg)
+}
+
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
 	data, err := json.Marshal(v)
 	if err != nil {

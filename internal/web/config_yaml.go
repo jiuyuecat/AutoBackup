@@ -78,7 +78,7 @@ func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
 
 	tasks, err := s.store.ListTasks(r.Context())
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "读取任务列表失败")
+		writeInternalError(w, r, "读取任务列表失败", err, "读取任务列表失败")
 		return
 	}
 
@@ -91,11 +91,11 @@ func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
 	if err := enc.Encode(doc); err != nil {
-		writeError(w, r, http.StatusInternalServerError, "生成 YAML 失败")
+		writeInternalError(w, r, "生成 YAML 失败", err, "生成 YAML 失败")
 		return
 	}
 	if err := enc.Close(); err != nil {
-		writeError(w, r, http.StatusInternalServerError, "生成 YAML 失败")
+		writeInternalError(w, r, "生成 YAML 失败", err, "生成 YAML 失败")
 		return
 	}
 
@@ -162,6 +162,12 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 
 		if msg := validateImportedTask(task); msg != "" {
 			out.Errors = append(out.Errors, configImportError{ID: task.ID, Error: msg})
+			continue
+		}
+		// 与 POST/PUT /api/tasks 使用同一套规范化，避免 YAML 绕过多时间点
+		// 固定时刻的升序去重规则。
+		if verr := normalizeScheduleForWrite(&task); verr != nil {
+			out.Errors = append(out.Errors, configImportError{ID: task.ID, Error: verr.Msg})
 			continue
 		}
 

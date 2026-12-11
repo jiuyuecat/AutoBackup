@@ -22,7 +22,10 @@ export interface TaskForm {
   exclude: string[]
   exclude_dirs: string[]
   schedule_mode: ScheduleMode
+  /** “添加时间”输入框的当前值；真正提交的是 schedule_times。 */
   schedule_time: string
+  /** 固定计划的多个运行时间，存储为升序去重的 HH:MM 数组。 */
+  schedule_times: string[]
   interval_value: number
   interval_unit: IntervalUnit
   days: string[]
@@ -42,6 +45,29 @@ export const ALL_DAYS = ['1', '2', '3', '4', '5', '6', '7']
 export const TASK_ID_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/
 export const ABSOLUTE_PATH_PATTERN = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+|\/)/
 export const KEEP_TIME_PATTERN = /^[1-9]\d*[mhd]$/
+export const CLOCK_TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/
+
+export function isValidClockTime(value: string): boolean {
+  return CLOCK_TIME_PATTERN.test(value.trim())
+}
+
+/** 把时间数组规范化为升序去重；与服务端一致按 HH:MM 零填充字符串排序。 */
+export function normalizeScheduleTimes(values: string[]): string[] {
+  return [...new Set(values.map((value) => value.trim()))].sort()
+}
+
+/** 把“添加时间”输入框的当前值加入列表；非法或重复返回 false。 */
+export function addScheduleTime(form: TaskForm): boolean {
+  const value = form.schedule_time.trim()
+  if (!isValidClockTime(value) || form.schedule_times.includes(value)) return false
+  form.schedule_times = normalizeScheduleTimes([...form.schedule_times, value])
+  form.schedule_time = value
+  return true
+}
+
+export function removeScheduleTime(form: TaskForm, value: string): void {
+  form.schedule_times = form.schedule_times.filter((item) => item !== value)
+}
 
 export function emptyForm(): TaskForm {
   return {
@@ -60,6 +86,7 @@ export function emptyForm(): TaskForm {
     exclude_dirs: [],
     schedule_mode: 'fixed',
     schedule_time: '02:00',
+    schedule_times: ['02:00'],
     interval_value: 6,
     interval_unit: 'h',
     days: [...ALL_DAYS],
@@ -72,24 +99,25 @@ export function emptyForm(): TaskForm {
 
 function parseSchedule(schedule: string): {
   mode: ScheduleMode
-  time: string
+  times: string[]
   value: number
   unit: IntervalUnit
 } {
-  const fixed = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(schedule.trim())
-  if (fixed) {
-    return { mode: 'fixed', time: schedule.trim(), value: 6, unit: 'h' }
+  const trimmed = schedule.trim()
+  const fixedParts = trimmed.split(',').map((part) => part.trim())
+  if (fixedParts.every((part) => isValidClockTime(part))) {
+    return { mode: 'fixed', times: normalizeScheduleTimes(fixedParts), value: 6, unit: 'h' }
   }
-  const interval = /^(\d+)([mhd])$/.exec(schedule.trim())
+  const interval = /^(\d+)([mhd])$/.exec(trimmed)
   if (interval) {
     return {
       mode: 'interval',
-      time: '02:00',
+      times: ['02:00'],
       value: Number(interval[1]),
       unit: interval[2] as IntervalUnit,
     }
   }
-  return { mode: 'fixed', time: '02:00', value: 6, unit: 'h' }
+  return { mode: 'fixed', times: ['02:00'], value: 6, unit: 'h' }
 }
 
 function parseDays(value: string): string[] {
@@ -129,7 +157,8 @@ export function formFromTask(task: TaskDTO): TaskForm {
       .filter((f) => f.kind === 'exclude_dir')
       .map((f) => f.pattern),
     schedule_mode: schedule.mode,
-    schedule_time: schedule.time,
+    schedule_time: schedule.times[0] ?? '02:00',
+    schedule_times: schedule.times,
     interval_value: schedule.value,
     interval_unit: schedule.unit,
     days: parseDays(task.schedule_days || 'all'),
@@ -144,7 +173,7 @@ function scheduleValue(form: TaskForm): string {
   if (form.schedule_mode === 'interval') {
     return `${form.interval_value}${form.interval_unit}`
   }
-  return form.schedule_time
+  return normalizeScheduleTimes(form.schedule_times).join(',')
 }
 
 function scheduleDaysValue(form: TaskForm): string {
@@ -258,8 +287,8 @@ function validatePatterns(
 }
 
 /**
- * 客户端基础校验。服务端仍是最终权威；这里只覆盖必填、格式与正则可编译，
- * 让用户不必往返一次服务端就能发现明显问题。
+ * 客户端基础校验。服务端仍是最终权威；这里只覆盖必填与格式，
+ * 过滤器正则的语法校验最终以服务端（Go RE2）为准。
  */
 export function validateForm(form: TaskForm): ValidationResult {
   const errors: FieldErrors = {}
@@ -315,7 +344,9 @@ export function validateForm(form: TaskForm): ValidationResult {
   validatePatterns(form.exclude_dirs, 'exclude_dir', errors)
 
   if (form.schedule_mode === 'fixed') {
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(form.schedule_time)) {
+    if (form.schedule_times.length === 0) {
+      errors.schedule = '请至少添加一个运行时间'
+    } else if (form.schedule_times.some((time) => !isValidClockTime(time))) {
       errors.schedule = '固定时间格式应为 HH:MM，例如 02:00'
     }
     if (form.days.length === 0) {
@@ -383,7 +414,7 @@ function isBlankField(form: TaskForm, field: string): boolean {
       return isBlankValue(form.depth)
     case 'schedule':
       return form.schedule_mode === 'fixed'
-        ? form.schedule_time.trim() === ''
+        ? form.schedule_times.length === 0 && form.schedule_time.trim() === ''
         : isBlankValue(form.interval_value)
     case 'schedule_days':
       return form.days.length === 0

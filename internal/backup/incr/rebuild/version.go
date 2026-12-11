@@ -61,10 +61,6 @@ func makeFullHashKey(record volume.FileListRecord) fullHashKey {
 	}
 }
 
-// fullHashComputeHook 在真正读取数据块计算 full_hash 前调用；仅本包测试
-// 用于确认同一内容只计算一次。
-var fullHashComputeHook func()
-
 // rebuildVersion 重建一个 dlist 版本：先写 files 卷与 fileset，再分批写入
 // 文件记录、块序列与版本条目。
 func (r *runner) rebuildVersion(dl *dlistVolume) error {
@@ -390,8 +386,8 @@ func (r *runner) prepareMultiBlock(prepared *preparedFile, record volume.FileLis
 
 	key := makeFullHashKey(record)
 	cachedHash, cached := r.fullHashes[key]
-	if !cached && fullHashComputeHook != nil {
-		fullHashComputeHook()
+	if !cached && r.fullHashHook != nil {
+		r.fullHashHook()
 	}
 
 	blocks := make([]preparedBlock, expected)

@@ -31,10 +31,6 @@ type repairVolumePlan struct {
 	wanted map[blockKey]index.Block
 }
 
-// repairSourceScanHook 在 recoverFromSource 扫描源目录前调用；仅本包测试
-// 用于确认多坏卷只扫描一次。生产代码始终为 nil。
-var repairSourceScanHook func()
-
 // repairBlocks 尝试从源目录恢复坏 dblock 中缺失的块，并把可恢复块写入新卷。
 //
 // 所有坏卷的缺失块先汇总为一次源目录扫描，避免 N 个坏卷扫描 N 次；随后
@@ -79,8 +75,17 @@ func (r *runner) repairBlocks(ctx context.Context) error {
 		}
 		bv := plan.bv
 
-		data := make(map[blockKey][]byte, len(bv.good)+len(plan.wanted))
-		for key, blob := range bv.good {
+		// 只重读当前卷的仍可读块：校验阶段不跨卷持有块内容。
+		good, err := r.readGoodBlocks(ctx, bv)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			r.addError("重新读取数据卷 %s 的可恢复块失败: %v", bv.vol.Name, err)
+			continue
+		}
+		data := make(map[blockKey][]byte, len(good)+len(plan.wanted))
+		for key, blob := range good {
 			data[key] = blob
 		}
 		recoveredCount := 0
@@ -93,15 +98,15 @@ func (r *runner) repairBlocks(ctx context.Context) error {
 			recoveredCount++
 		}
 
-		// 同 hash 不同 size 的重复记录无法同时存在于卷中（zip 条目按 hash
-		// 命名），只要该 hash 的数据已恢复就视为已覆盖，逐行迁移 volume_id。
-		covered := make(map[string]bool, len(data))
+		// 覆盖判定严格按 (hash, size)：同 hash 不同 size 属于脏数据，
+		// 不能因为另一个 size 的块已恢复就误判它已被覆盖。
+		covered := make(map[blockKey]bool, len(data))
 		for key := range data {
-			covered[key.hash] = true
+			covered[key] = true
 		}
 		remaining := make([]index.Block, 0, len(plan.wanted))
 		for _, block := range bv.missing {
-			if !covered[block.Hash] {
+			if !covered[keyOfBlock(block)] {
 				remaining = append(remaining, block)
 			}
 		}
@@ -140,7 +145,7 @@ func (r *runner) repairBlocks(ctx context.Context) error {
 				}
 			}
 		}
-		bv.good = nil
+		bv.goodKeys = nil
 	}
 	r.report.UnrecoverableFiles = uniqueSorted(r.report.UnrecoverableFiles, maxReportItems)
 	return nil
@@ -149,8 +154,8 @@ func (r *runner) repairBlocks(ctx context.Context) error {
 // recoverFromSource 扫描源目录，按原块大小重新切块，收集哈希匹配的块。
 // 结果按 (hash, size) 索引，避免同 hash 不同 size 的待恢复记录互相覆盖。
 func (r *runner) recoverFromSource(ctx context.Context, wanted map[blockKey]index.Block) (map[blockKey][]byte, error) {
-	if repairSourceScanHook != nil {
-		repairSourceScanHook()
+	if r.sourceScanHook != nil {
+		r.sourceScanHook()
 	}
 	entries, warnings, err := scan.Scan(ctx, scan.Options{
 		SourcePath: r.task.SourcePath,
@@ -216,7 +221,9 @@ func (r *runner) writeVolumes(ctx context.Context, data map[blockKey][]byte) ([]
 	var writer *volume.BlockWriter
 	var currentKeys []blockKey
 	var currentLists map[string][]byte
-	writtenHashes := make(map[string]bool, len(keys))
+	// zip 条目按 hash 命名，同 hash 只能写一个条目；不同 size 的重复记录
+	// 属于脏数据，只迁移与内容大小一致的那一行，并显式告警。
+	writtenHashes := make(map[string]blockKey, len(keys))
 
 	seal := func() error {
 		if writer == nil {
@@ -260,11 +267,14 @@ func (r *runner) writeVolumes(ctx context.Context, data map[blockKey][]byte) ([]
 			cleanupWritten(written)
 			return nil, err
 		}
-		if writtenHashes[key.hash] {
-			// 同一 hash 的重复记录已写入一次，后续仅更新索引行。
+		if previous, ok := writtenHashes[key.hash]; ok {
+			if previous.size != key.size {
+				r.warn("块 %s 存在同哈希不同大小的记录（%d 与 %d），只写入大小为 %d 的内容，其余按脏数据保留",
+					key.hash, previous.size, key.size, previous.size)
+			}
 			continue
 		}
-		writtenHashes[key.hash] = true
+		writtenHashes[key.hash] = key
 		if writer == nil {
 			var err error
 			writer, err = volume.NewBlockWriter(volume.BlockWriterOptions{
@@ -305,11 +315,11 @@ func (r *runner) writeVolumes(ctx context.Context, data map[blockKey][]byte) ([]
 }
 
 // recordRepairedVolumes 在索引事务中登记新卷并把迁移块的 volume_id 指向新卷。
-// 块按 hash 分组更新，确保同 hash 不同 size 的每一行都被迁移。
+// 块严格按 (hash, size) 分组：同 hash 不同 size 的行不会被误迁移。
 func (r *runner) recordRepairedVolumes(ctx context.Context, bv *blockVolumeState, written []writtenVolume) error {
-	rowsByHash := make(map[string][]index.Block, len(bv.blocks))
+	rows := make(map[blockKey][]index.Block, len(bv.blocks))
 	for _, block := range bv.blocks {
-		rowsByHash[block.Hash] = append(rowsByHash[block.Hash], block)
+		rows[keyOfBlock(block)] = append(rows[keyOfBlock(block)], block)
 	}
 	createdAt := r.now().UTC().Format(time.RFC3339)
 
@@ -352,9 +362,9 @@ func (r *runner) recordRepairedVolumes(ctx context.Context, bv *blockVolumeState
 			return err
 		}
 		for _, key := range item.keys {
-			blocks := rowsByHash[key.hash]
+			blocks := rows[key]
 			if len(blocks) == 0 {
-				return fmt.Errorf("新卷包含未知块 %s", key.hash)
+				return fmt.Errorf("新卷包含未知块 %s（大小 %d）", key.hash, key.size)
 			}
 			for _, block := range blocks {
 				if err := tx.UpdateBlockVolume(ctx, block.ID, blockVol.ID); err != nil {

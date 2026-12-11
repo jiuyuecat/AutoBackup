@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"autobackup/internal/backup/restorecommon"
 	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
 	"autobackup/internal/state"
@@ -43,17 +44,6 @@ type RestoreReport struct {
 }
 
 const (
-	restoreConflictOverwrite = "overwrite"
-	restoreConflictSkip      = "skip"
-	restoreConflictRename    = "rename"
-
-	// restoreTmpPattern 与备份的 {zip}.tmp 不同：恢复临时文件必须与目标同目录，
-	// 才能用 AtomicRename 原子替换；前缀保证可识别并清理。
-	restoreTmpPattern = ".autobackup-restore-*.tmp"
-
-	// maxRestoreNameAttempts 限制 rename 冲突的尝试次数，避免异常目录下死循环。
-	maxRestoreNameAttempts = 10000
-
 	// restoreLogInterval 是 [恢复] 逐文件日志的节流间隔；告警不受节流限制。
 	restoreLogInterval = time.Second
 )
@@ -325,31 +315,23 @@ func (r *restoreRun) restoreFile(ctx context.Context, file *zip.File, rel, confl
 	}
 
 	dest := filepath.Join(r.target, filepath.FromSlash(rel))
-	info, err := os.Lstat(dest)
-	exists := err == nil
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	resolved, skip, info, err := restorecommon.ResolveTarget(dest, conflict)
+	if err != nil {
+		var renameErr *restorecommon.RenameError
+		if errors.As(err, &renameErr) {
+			r.addWarning(fmt.Sprintf("生成重命名目标失败 %s: %v", rel, restoreRenameMessage(renameErr)))
+			return 0, restoreSkipped, nil
+		}
 		r.addWarning(fmt.Sprintf("检查目标文件失败 %s: %v", dest, err))
 		return 0, restoreFailed, nil
 	}
-
-	switch conflict {
-	case restoreConflictSkip:
-		if exists {
-			return 0, restoreSkipped, nil
-		}
-	case restoreConflictRename:
-		if exists {
-			dest, err = restoreUniqueName(filepath.Dir(dest), filepath.Base(dest))
-			if err != nil {
-				r.addWarning(fmt.Sprintf("生成重命名目标失败 %s: %v", rel, err))
-				return 0, restoreSkipped, nil
-			}
-		}
-	default: // overwrite
-		if exists && info.IsDir() {
-			r.addWarning(fmt.Sprintf("无法覆盖同名目录，已跳过: %s", dest))
-			return 0, restoreSkipped, nil
-		}
+	if skip {
+		return 0, restoreSkipped, nil
+	}
+	dest = resolved
+	if info != nil && conflict == restorecommon.ConflictOverwrite && info.IsDir() {
+		r.addWarning(fmt.Sprintf("无法覆盖同名目录，已跳过: %s", dest))
+		return 0, restoreSkipped, nil
 	}
 
 	if err := r.mkdirAll(restoreParent(rel)); err != nil {
@@ -364,7 +346,7 @@ func (r *restoreRun) restoreFile(ctx context.Context, file *zip.File, rel, confl
 	}
 	defer func() { _ = rc.Close() }()
 
-	tmp, err := os.CreateTemp(filepath.Dir(dest), restoreTmpPattern)
+	tmp, err := restorecommon.CreateTemp(filepath.Dir(dest))
 	if err != nil {
 		r.addWarning(fmt.Sprintf("创建恢复临时文件失败 %s: %v", filepath.Dir(dest), err))
 		return 0, restoreFailed, nil
@@ -378,7 +360,7 @@ func (r *restoreRun) restoreFile(ctx context.Context, file *zip.File, rel, confl
 		}
 	}()
 
-	n, err := io.CopyBuffer(tmp, &restoreCtxReader{ctx: ctx, r: rc}, buf)
+	n, err := io.CopyBuffer(tmp, restorecommon.NewContextReader(ctx, rc), buf)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return n, restoreFailed, ctxErr
@@ -400,7 +382,7 @@ func (r *restoreRun) restoreFile(ctx context.Context, file *zip.File, rel, confl
 	if err := ctx.Err(); err != nil {
 		return n, restoreFailed, err
 	}
-	if err := fsutil.AtomicRename(tmpPath, dest); err != nil {
+	if err := restorecommon.RenameInto(tmpPath, dest, conflict == restorecommon.ConflictOverwrite); err != nil {
 		r.addWarning(fmt.Sprintf("保存恢复文件失败 %s: %v", rel, err))
 		return n, restoreFailed, nil
 	}
@@ -451,28 +433,16 @@ type restoreDirMeta struct {
 	meta fsutil.Meta
 }
 
-// restoreCtxReader 在每次读取前检查取消，取消后 io.Copy 会立刻返回 ctx.Err()。
-type restoreCtxReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (r *restoreCtxReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.r.Read(p)
-}
+// restoreCtxReader 已迁移到 restorecommon.NewContextReader。
 
 // restoreConflict 校验冲突策略，空值按 overwrite 处理。
 func restoreConflict(value string) (string, error) {
-	switch value {
-	case "", restoreConflictOverwrite:
-		return restoreConflictOverwrite, nil
-	case restoreConflictSkip:
-		return restoreConflictSkip, nil
-	case restoreConflictRename:
-		return restoreConflictRename, nil
+	policy := restorecommon.NormalizeConflict(value)
+	switch policy {
+	case restorecommon.ConflictOverwrite,
+		restorecommon.ConflictSkip,
+		restorecommon.ConflictRename:
+		return policy, nil
 	default:
 		return "", fmt.Errorf("冲突策略 %q 无效：只支持 overwrite、skip、rename", value)
 	}
@@ -651,27 +621,13 @@ func (r *restoreRun) mkdirAll(relDir string) error {
 	return nil
 }
 
-// restoreUniqueName 在 dir 中生成 name_1.ext、name_2.ext… 直到目标不存在。
-// 扩展名按最后一个点保留；没有扩展名时直接追加 _N。
-func restoreUniqueName(dir, name string) (string, error) {
-	ext := filepath.Ext(name)
-	base := strings.TrimSuffix(name, ext)
-	if base == "" {
-		base = name
-		ext = ""
+// restoreRenameMessage 把共享包的 rename 失败映射为全量恢复原有文案。
+func restoreRenameMessage(err *restorecommon.RenameError) error {
+	if err.Exhausted {
+		return fmt.Errorf("重命名冲突条目尝试超过 %d 次: %s",
+			restorecommon.MaxRenameAttempts, filepath.Base(err.Dest))
 	}
-	for i := 1; i <= maxRestoreNameAttempts; i++ {
-		candidate := fmt.Sprintf("%s_%d%s", base, i, ext)
-		path := filepath.Join(dir, candidate)
-		_, err := os.Lstat(path)
-		if errors.Is(err, fs.ErrNotExist) {
-			return path, nil
-		}
-		if err != nil {
-			return "", fmt.Errorf("检查重命名目标失败 %s: %w", path, err)
-		}
-	}
-	return "", fmt.Errorf("重命名冲突条目尝试超过 %d 次: %s", maxRestoreNameAttempts, name)
+	return fmt.Errorf("检查重命名目标失败 %s: %w", err.Candidate, err.Err)
 }
 
 // restoreModTime 返回条目 mtime。

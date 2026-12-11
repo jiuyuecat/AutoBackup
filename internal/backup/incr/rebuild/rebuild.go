@@ -89,6 +89,9 @@ type runner struct {
 	report Report
 
 	lastFilesetEntries int64
+
+	// fullHashHook 由本包测试注入，生产入口 Run 恒为 nil，不常驻包级状态。
+	fullHashHook func()
 }
 
 // Run 从卷文件重建索引库。
@@ -96,6 +99,12 @@ type runner struct {
 // 预检失败、没有任何 dlist、卷损坏导致某个版本无法重建、ctx 取消时返回
 // error；失败时删除未完成的新索引库，旧索引库与卷文件保持不变。
 func Run(ctx context.Context, opts Options) (Report, error) {
+	return runWith(ctx, opts, nil)
+}
+
+// runWith 是 Run 的实现，fullHashHook 只由本包测试通过 runWith 注入，
+// 生产入口 Run 传 nil。
+func runWith(ctx context.Context, opts Options, fullHashHook func()) (Report, error) {
 	var report Report
 	if ctx == nil {
 		return report, errors.New("context 不能为空")
@@ -131,6 +140,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		fullHashes:      make(map[fullHashKey]string),
 		knownBlockSizes: knownBlockSizes(scan.candidates),
 		reader:          newBlockReader(ctx, opt.targetDir),
+		fullHashHook:    fullHashHook,
 	}
 	r.report.Warnings = append(r.report.Warnings, scan.warnings...)
 	for _, warning := range scan.warnings {

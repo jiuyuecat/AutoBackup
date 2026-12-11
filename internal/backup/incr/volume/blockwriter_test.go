@@ -141,12 +141,16 @@ func TestBlockWriterSizeAndShouldSeal(t *testing.T) {
 		t.Fatalf("读取初始卷大小失败: %v", err)
 	}
 
-	data := make([]byte, 64)
-	if _, err := rand.Read(data); err != nil {
-		t.Fatalf("生成随机块失败: %v", err)
-	}
-	if err := w.Add(core.HashBase64(data), data); err != nil {
-		t.Fatalf("Add: %v", err)
+	// currentSize 统计真正写到临时文件的压缩字节，deflate 缓冲未刷出时
+	// 可以暂时为 0；写足够多的块后计数必须增长并触发封卷。
+	for i := 0; i < 200; i++ {
+		data := make([]byte, 64)
+		if _, err := rand.Read(data); err != nil {
+			t.Fatalf("生成随机块失败: %v", err)
+		}
+		if err := w.Add(core.HashBase64(data), data); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
 	}
 
 	after, err := w.sink.currentSize()

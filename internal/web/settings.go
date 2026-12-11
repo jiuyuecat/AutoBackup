@@ -10,21 +10,18 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"autobackup/internal/config"
 )
 
-// settingKeys 是 PUT /api/settings 允许写入的键，顺序用于稳定的错误定位。
-// 键与默认值见 docs/DEVELOPMENT.md 第 5 节。
-var settingKeys = []string{
-	"web.host",
-	"web.port",
-	"log.level",
-}
-
-// restartSettingKeys 是修改后需要重启进程才能生效的设置；界面会提示用户。
-var restartSettingKeys = map[string]bool{
-	"web.host":  true,
-	"web.port":  true,
-	"log.level": true,
+// 设置键、默认值与重启标志只从 config.SettingSpecs 派生，Web 与 app 不再
+// 各自枚举同一组键。
+func settingKeys() []string {
+	keys := make([]string, 0, len(config.SettingSpecs))
+	for _, spec := range config.SettingSpecs {
+		keys = append(keys, spec.Key)
+	}
+	return keys
 }
 
 var logLevels = map[string]bool{
@@ -75,7 +72,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	settings, err := s.store.GetSettings(r.Context())
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "读取设置失败")
+		writeInternalError(w, r, "读取设置失败", err, "读取设置失败")
 		return
 	}
 	writeJSON(w, r, http.StatusOK, settingsBody{OK: true, Settings: settings})
@@ -93,13 +90,13 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 
 	old, err := s.store.GetSettings(r.Context())
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "读取设置失败")
+		writeInternalError(w, r, "读取设置失败", err, "读取设置失败")
 		return
 	}
 
 	// 先统一校验，再用单事务写库，避免未知键/非法值导致半更新。
 	values := make(map[string]string, len(raw))
-	for _, key := range settingKeys {
+	for _, key := range settingKeys() {
 		item, present := raw[key]
 		if !present {
 			continue
@@ -114,7 +111,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 
 	unknown := make([]string, 0)
 	for key := range raw {
-		if !isSettingKey(key) {
+		if !config.IsSettingKey(key) {
 			unknown = append(unknown, key)
 		}
 	}
@@ -126,18 +123,18 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 
 	restartRequired := false
 	for key, value := range values {
-		if restartSettingKeys[key] && old[key] != value {
+		if config.SettingNeedsRestart(key) && old[key] != value {
 			restartRequired = true
 		}
 	}
 	if err := s.store.SetSettings(r.Context(), values); err != nil {
-		writeError(w, r, http.StatusInternalServerError, "保存设置失败")
+		writeInternalError(w, r, "保存设置失败", err, "保存设置失败")
 		return
 	}
 
 	settings, err := s.store.GetSettings(r.Context())
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "读取设置失败")
+		writeInternalError(w, r, "读取设置失败", err, "读取设置失败")
 		return
 	}
 	writeJSON(w, r, http.StatusOK, settingsUpdateBody{
@@ -185,15 +182,6 @@ func decodeSettingsPayload(w http.ResponseWriter, r *http.Request) (map[string]j
 	return raw, true
 }
 
-func isSettingKey(key string) bool {
-	for _, allowed := range settingKeys {
-		if key == allowed {
-			return true
-		}
-	}
-	return false
-}
-
 // validateListenHost 校验 web.host：只接受主机名、IPv4 或不带方括号的 IPv6
 // 字面量；端口必须通过 web.port 设置，避免保存 "127.0.0.1:9000" 后程序
 // 启动时 net.JoinHostPort 生成非法监听地址。
@@ -223,7 +211,7 @@ func validateListenHost(value string) error {
 // normalizeSettingValue 校验单个设置并返回存入 SQLite 的规范字符串。
 func normalizeSettingValue(key string, raw json.RawMessage) (string, error) {
 	switch key {
-	case "web.host":
+	case config.SettingWebHost:
 		value, ok := rawJSONString(raw)
 		if !ok {
 			return "", errors.New("监听地址必须是字符串")
@@ -237,14 +225,14 @@ func normalizeSettingValue(key string, raw json.RawMessage) (string, error) {
 		}
 		return value, nil
 
-	case "web.port":
+	case config.SettingWebPort:
 		value, ok := rawInteger(raw)
 		if !ok || value < 1 || value > 65535 {
 			return "", errors.New("端口必须是 1-65535 的整数")
 		}
 		return strconv.FormatInt(value, 10), nil
 
-	case "log.level":
+	case config.SettingLogLevel:
 		value, ok := rawJSONString(raw)
 		if !ok {
 			return "", errors.New("日志级别必须是字符串")

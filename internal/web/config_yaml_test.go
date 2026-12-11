@@ -312,6 +312,35 @@ func TestConfigImportAppliesDefaults(t *testing.T) {
 	}
 }
 
+func TestConfigImportNormalizesSchedule(t *testing.T) {
+	srv, store := newStoreEnv(t)
+	source := t.TempDir()
+	target := t.TempDir()
+	body := "version: 1\ntasks:\n" +
+		"  - id: yaml-schedule\n" +
+		"    name: YAML 调度规范化\n" +
+		"    type: incremental\n" +
+		"    source_path: " + source + "\n" +
+		"    target_path: " + target + "\n" +
+		"    schedule: \" 20:00 , 08:00 , 08:00 \"\n"
+	rec := doYAMLRequest(t, srv, http.MethodPost, "/api/config/import", body, "application/yaml")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d，响应 %s", rec.Code, rec.Body.String())
+	}
+	imported := decodeImport(t, rec)
+	if len(imported.Imported) != 1 || len(imported.Errors) != 0 {
+		t.Fatalf("导入结果 = %+v", imported)
+	}
+	task, err := store.GetTask(t.Context(), "yaml-schedule")
+	if err != nil {
+		t.Fatalf("读取导入任务失败: %v", err)
+	}
+	// 与 POST/PUT /api/tasks 对等：乱序、带空格、重复的时间点落库为升序去重。
+	if task.Schedule != "08:00,20:00" {
+		t.Fatalf("导入后落库 schedule = %q，期望 %q", task.Schedule, "08:00,20:00")
+	}
+}
+
 func TestConfigExportImportStoreUnavailable(t *testing.T) {
 	srv := New(Options{})
 	for _, tc := range []struct {

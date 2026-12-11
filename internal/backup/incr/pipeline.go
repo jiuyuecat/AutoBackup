@@ -207,10 +207,8 @@ type run struct {
 // run 执行预检之后的一次完整备份。
 func (r *run) run(ctx context.Context) (Result, error) {
 	var result Result
-	// 先迁移旧版 .tmp，保证上一次中断留下的 pending 清单仍能被本次清理/对账
-	// 使用。随后所有返回路径（成功、无变化、失败、取消）都尝试删除空的 tmp；
-	// 非空目录（例如仍存在 pending 清单或其他任务的临时文件）保留。
-	volume.MigrateLegacyTempDir(r.target)
+	// 所有返回路径（成功、无变化、失败、取消）都尝试删除空的 tmp；非空目录
+	// （例如仍存在 pending 清单或其他任务的临时文件）保留。
 	defer r.removeEmptyTmpDir()
 
 	if warnings, err := r.cleanTmp(); err != nil {

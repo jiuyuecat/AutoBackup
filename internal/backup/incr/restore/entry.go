@@ -15,11 +15,9 @@ import (
 	"strings"
 
 	"autobackup/internal/backup/incr/index"
+	"autobackup/internal/backup/restorecommon"
 	"autobackup/internal/fsutil"
 )
-
-// restoreBlockHook 在每个块读取前调用；仅本包测试用于注入取消。
-var restoreBlockHook func()
 
 // restoreEntry 分派一个版本条目。返回非 nil 错误只表示 ctx 取消；条目级
 // 问题（非法路径、冲突、块损坏）记录到 Report 后继续。
@@ -77,9 +75,9 @@ func (r *restoreRun) restoreFile(ctx context.Context, rel, dest string, entry in
 
 	r.curBytes = 0
 	r.logEntry(entry.Path)
-	r.updateActive(entry.Path)
+	r.updateActive(entry.Path, true)
 
-	tmp, err := os.CreateTemp(filepath.Dir(dest), restoreTmpPattern)
+	tmp, err := restorecommon.CreateTemp(filepath.Dir(dest))
 	if err != nil {
 		r.failFile(entry, fmt.Errorf("创建临时文件失败: %w", err))
 		return nil
@@ -123,7 +121,7 @@ func (r *restoreRun) restoreFile(ctx context.Context, rel, dest string, entry in
 	r.bytesDone += written
 	r.curBytes = 0
 	r.applyFileMeta(dest, entry)
-	r.updateActive("")
+	r.updateActive("", true)
 	return nil
 }
 
@@ -179,8 +177,8 @@ func (r *restoreRun) writeFileContent(ctx context.Context, entry index.FileLooku
 		if err := ctx.Err(); err != nil {
 			return written, err
 		}
-		if restoreBlockHook != nil {
-			restoreBlockHook()
+		if r.blockHook != nil {
+			r.blockHook()
 		}
 
 		block, err := r.cache.block(ctx, r.db, blockSetEntry.BlockID)
@@ -196,7 +194,7 @@ func (r *restoreRun) writeFileContent(ctx context.Context, entry index.FileLooku
 		}
 		written += int64(len(data))
 		r.curBytes = written
-		r.updateActive(entry.Path)
+		r.updateActive(entry.Path, false)
 	}
 
 	if written != blockSet.Length {
@@ -323,7 +321,7 @@ func (r *restoreRun) restoreSymlink(rel, dest string, entry index.FileLookup) {
 func (r *restoreRun) failFile(entry index.FileLookup, err error) {
 	r.curBytes = 0
 	r.errorf("恢复文件 %s 失败: %v", entry.Path, err)
-	r.updateActive("")
+	r.updateActive("", true)
 }
 
 // addDirMeta 解析目录元数据，留到文件恢复完成后统一应用。

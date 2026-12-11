@@ -91,8 +91,7 @@ func writeRepairSubmitError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusServiceUnavailable, err.Error())
 	default:
 		if isInternalError(err) {
-			logWebError("提交校验/修复作业失败", err)
-			writeError(w, r, http.StatusInternalServerError, "校验/修复作业提交失败")
+			writeInternalError(w, r, "提交校验/修复作业失败", err, "校验/修复作业提交失败")
 			return
 		}
 		writeError(w, r, http.StatusBadRequest, err.Error())

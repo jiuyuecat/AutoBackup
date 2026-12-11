@@ -33,7 +33,7 @@ func decodeSettings(t *testing.T, rec *httptest.ResponseRecorder) settingsBody {
 
 func TestSettingsGetDefaults(t *testing.T) {
 	srv, store := newStoreEnv(t)
-	// 模拟旧库遗留键：GET 不应把它返回给前端。
+	// 模拟旧库遗留键：现在按普通设置返回，不做特殊过滤。
 	if err := store.SetSetting(t.Context(), "web.open_browser", "true"); err != nil {
 		t.Fatalf("写入遗留设置失败: %v", err)
 	}
@@ -59,8 +59,8 @@ func TestSettingsGetDefaults(t *testing.T) {
 			t.Errorf("设置 %s = %q，期望 %q", key, body.Settings[key], value)
 		}
 	}
-	if _, present := body.Settings["web.open_browser"]; present {
-		t.Fatalf("遗留设置 web.open_browser 不应出现在 GET 响应: %+v", body.Settings)
+	if body.Settings["web.open_browser"] != "true" {
+		t.Fatalf("web.open_browser 应按普通设置返回: %+v", body.Settings)
 	}
 }
 

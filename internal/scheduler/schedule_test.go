@@ -207,6 +207,140 @@ func TestNextRunInterval(t *testing.T) {
 	}
 }
 
+func TestNextRunFixedMultipleTimes(t *testing.T) {
+	tests := []struct {
+		name     string
+		schedule string
+		days     string
+		from     time.Time
+		want     time.Time
+	}{
+		{
+			name:     "当天两点之前取第一点",
+			schedule: "08:00,20:00",
+			days:     "all",
+			from:     at(2026, 12, 8, 7, 0),
+			want:     at(2026, 12, 8, 8, 0),
+		},
+		{
+			name:     "当天两点之间取第二点",
+			schedule: "08:00,20:00",
+			days:     "all",
+			from:     at(2026, 12, 8, 12, 0),
+			want:     at(2026, 12, 8, 20, 0),
+		},
+		{
+			name:     "当天两点都已过取次日第一点",
+			schedule: "08:00,20:00",
+			days:     "all",
+			from:     at(2026, 12, 8, 21, 0),
+			want:     at(2026, 12, 9, 8, 0),
+		},
+		{
+			name:     "恰好等于第一点取第二点",
+			schedule: "08:00,20:00",
+			days:     "all",
+			from:     at(2026, 12, 8, 8, 0),
+			want:     at(2026, 12, 8, 20, 0),
+		},
+		{
+			name:     "跨午夜取次日零点",
+			schedule: "00:00,20:00",
+			days:     "",
+			from:     at(2026, 12, 8, 23, 30),
+			want:     at(2026, 12, 9, 0, 0),
+		},
+		{
+			name:     "星期过滤跨到下一个允许日",
+			schedule: "08:00,20:00",
+			days:     "3",
+			from:     at(2026, 12, 8, 12, 0),
+			want:     at(2026, 12, 9, 8, 0),
+		},
+		{
+			name:     "星期过滤当天第二点仍允许",
+			schedule: "08:00,20:00",
+			days:     "2",
+			from:     at(2026, 12, 8, 8, 30),
+			want:     at(2026, 12, 8, 20, 0),
+		},
+		{
+			name:     "乱序输入仍按时间先后",
+			schedule: "20:00,08:00",
+			days:     "all",
+			from:     at(2026, 12, 8, 12, 0),
+			want:     at(2026, 12, 8, 20, 0),
+		},
+		{
+			name:     "重复时刻去重",
+			schedule: "08:00,08:00,20:00",
+			days:     "all",
+			from:     at(2026, 12, 8, 12, 0),
+			want:     at(2026, 12, 8, 20, 0),
+		},
+		{
+			name:     "列表允许空格",
+			schedule: " 08:00 , 20:00 ",
+			days:     "all",
+			from:     at(2026, 12, 8, 7, 30),
+			want:     at(2026, 12, 8, 8, 0),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := NextRun(tt.schedule, tt.days, tt.from, time.Time{})
+			if err != nil {
+				t.Fatalf("NextRun 返回错误: %v", err)
+			}
+			if !got.Equal(tt.want) {
+				t.Fatalf("NextRun = %v, 期望 %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNextRunInvalidMultipleTimes(t *testing.T) {
+	from := at(2026, 12, 8, 10, 0)
+	badSchedules := []string{
+		"30m,08:00", "08:00,30m", "08:00,20:00,1h",
+		"08:00,", ",08:00", "08:00,,20:00", ",",
+		"08:60,20:00", "8:00,20:00", "08:0,20:00", "24:00,08:00",
+	}
+	for _, schedule := range badSchedules {
+		if _, err := NextRun(schedule, "all", from, time.Time{}); err == nil {
+			t.Errorf("计划 %q 期望报错，实际成功", schedule)
+		}
+	}
+}
+
+func TestNormalizeSchedule(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{in: "08:00", want: "08:00"},
+		{in: "08:00,20:00", want: "08:00,20:00"},
+		{in: "20:00,08:00", want: "08:00,20:00"},
+		{in: " 08:00 , 20:00 , 08:00 ", want: "08:00,20:00"},
+		{in: "30m", want: "30m"},
+		{in: " 2h ", want: "2h"},
+	}
+	for _, tt := range tests {
+		got, err := NormalizeSchedule(tt.in)
+		if err != nil {
+			t.Fatalf("NormalizeSchedule(%q) 返回错误: %v", tt.in, err)
+		}
+		if got != tt.want {
+			t.Fatalf("NormalizeSchedule(%q) = %q, 期望 %q", tt.in, got, tt.want)
+		}
+	}
+	for _, in := range []string{"", "08:00,", "30m,08:00", "08:00,,20:00"} {
+		if _, err := NormalizeSchedule(in); err == nil {
+			t.Errorf("NormalizeSchedule(%q) 期望报错，实际成功", in)
+		}
+	}
+}
+
 func TestParseDaysDedup(t *testing.T) {
 	allowed, err := parseDays("1,1,1")
 	if err != nil {

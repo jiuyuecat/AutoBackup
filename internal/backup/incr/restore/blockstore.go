@@ -2,11 +2,13 @@ package restore
 
 import (
 	"archive/zip"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"autobackup/internal/backup/incr/core"
 	"autobackup/internal/backup/incr/index"
@@ -20,17 +22,36 @@ const (
 	// maxUnknownBlockSize 是块大小未知（索引记录 size<=0）时的读取上限，
 	// 防止损坏的卷声明超大条目导致内存耗尽。
 	maxUnknownBlockSize = 512 << 20
+	// maxCachedBlocks 是已校验块数据的 LRU 条目上限。默认块大小 1MiB，
+	// 上限 64 条约 64MiB；重复解压、重复哈希同一块是常见场景（多个版本
+	// 共享块、导出与恢复同一文件），缓存只存活一次运行。
+	maxCachedBlocks = 64
 )
 
-// blockStore 按卷名缓存已打开的 dblock，读取单个块并按索引记录校验
-// SHA256。只读，不修改卷文件。
-type blockStore struct {
-	dir   string
-	max   int
-	order []string
+// cachedBlock 是 LRU 中的一个已校验块。
+type cachedBlock struct {
+	id   int64
+	data []byte
+}
 
+// blockStore 按卷名缓存已打开的 dblock，按 block ID 缓存已校验的块内容。
+// 读取单个块时重新计算 SHA256 与索引记录比对；缓存命中表示数据已校验过，
+// 调用方不得修改返回的字节。所有缓存均限制条目数并可并发访问。
+type blockStore struct {
+	dir string
+	max int
+
+	// mu 保护卷记录、打开的卷与 LRU 顺序；读块时持有它直到数据校验完成，
+	// 避免并发淘汰把正在读的 zip 卷关闭。
+	mu      sync.Mutex
 	volumes map[int64]*index.RemoteVolume
 	open    map[string]*openVolume
+	order   []string
+
+	// cacheMu 保护块数据 LRU；与 mu 同时出现时总是先 mu 后 cacheMu。
+	cacheMu    sync.Mutex
+	cacheItems map[int64]*list.Element
+	cacheOrder *list.List
 }
 
 // openVolume 是一个打开中的 dblock。
@@ -43,25 +64,63 @@ type openVolume struct {
 // newBlockStore 创建块读取器；dir 是任务备份目标目录。
 func newBlockStore(dir string) *blockStore {
 	return &blockStore{
-		dir:     dir,
-		max:     maxOpenBlockVolumes,
-		volumes: make(map[int64]*index.RemoteVolume),
-		open:    make(map[string]*openVolume),
+		dir:        dir,
+		max:        maxOpenBlockVolumes,
+		volumes:    make(map[int64]*index.RemoteVolume),
+		open:       make(map[string]*openVolume),
+		cacheItems: make(map[int64]*list.Element),
+		cacheOrder: list.New(),
 	}
 }
 
-// close 关闭全部已打开的卷。可重复调用。
+// close 关闭全部已打开的卷并清空块缓存。可重复调用。
 func (s *blockStore) close() {
+	s.mu.Lock()
 	for name, volume := range s.open {
 		_ = volume.file.Close()
 		delete(s.open, name)
 	}
 	s.order = nil
+	s.mu.Unlock()
+
+	s.cacheMu.Lock()
+	s.cacheItems = make(map[int64]*list.Element)
+	s.cacheOrder.Init()
+	s.cacheMu.Unlock()
 }
 
-// readBlock 读取一个块：按 block.volume_id 定位 dblock，取出同名 zip 条目，
-// 重新计算 SHA256 与索引记录比对。任何不一致都返回中文错误，调用方把该
-// 文件标记为失败。
+// cached 返回已校验的块数据；命中时把条目移到 LRU 末尾。
+func (s *blockStore) cached(id int64) ([]byte, bool) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	element, ok := s.cacheItems[id]
+	if !ok {
+		return nil, false
+	}
+	s.cacheOrder.MoveToBack(element)
+	return element.Value.(*cachedBlock).data, true
+}
+
+// remember 缓存已校验的块数据，超过上限时淘汰最久未使用的条目。
+func (s *blockStore) remember(id int64, data []byte) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if element, ok := s.cacheItems[id]; ok {
+		element.Value.(*cachedBlock).data = data
+		s.cacheOrder.MoveToBack(element)
+		return
+	}
+	s.cacheItems[id] = s.cacheOrder.PushBack(&cachedBlock{id: id, data: data})
+	for s.cacheOrder.Len() > maxCachedBlocks {
+		oldest := s.cacheOrder.Front()
+		s.cacheOrder.Remove(oldest)
+		delete(s.cacheItems, oldest.Value.(*cachedBlock).id)
+	}
+}
+
+// readBlock 读取一个块：按 block ID 命中已校验缓存时直接返回；否则按
+// block.volume_id 定位 dblock，取出同名 zip 条目，重新计算 SHA256 与索引
+// 记录比对。任何不一致都返回中文错误，调用方把该文件标记为失败。
 func (s *blockStore) readBlock(ctx context.Context, db *index.DB, block *index.Block) ([]byte, error) {
 	if block == nil {
 		return nil, errors.New("块记录为空")
@@ -69,12 +128,18 @@ func (s *blockStore) readBlock(ctx context.Context, db *index.DB, block *index.B
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if data, ok := s.cached(block.ID); ok {
+		return data, nil
+	}
 
-	volume, err := s.volumeRecord(ctx, db, block.VolumeID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	volume, err := s.volumeRecordLocked(ctx, db, block.VolumeID)
 	if err != nil {
 		return nil, err
 	}
-	opened, err := s.openVolume(volume.Name)
+	opened, err := s.openVolumeLocked(volume.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -115,11 +180,13 @@ func (s *blockStore) readBlock(ctx context.Context, db *index.DB, block *index.B
 		return nil, fmt.Errorf("数据卷 %s 的块 %s 大小 %d 与索引记录 %d 不一致",
 			volume.Name, block.Hash, len(data), block.Size)
 	}
+
+	s.remember(block.ID, data)
 	return data, nil
 }
 
-// volumeRecord 读取并缓存块所属的卷记录。
-func (s *blockStore) volumeRecord(ctx context.Context, db *index.DB, id int64) (*index.RemoteVolume, error) {
+// volumeRecordLocked 读取并缓存块所属的卷记录；调用方持有 mu。
+func (s *blockStore) volumeRecordLocked(ctx context.Context, db *index.DB, id int64) (*index.RemoteVolume, error) {
 	if record, ok := s.volumes[id]; ok {
 		return record, nil
 	}
@@ -137,15 +204,16 @@ func (s *blockStore) volumeRecord(ctx context.Context, db *index.DB, id int64) (
 	return record, nil
 }
 
-// openVolume 打开 dblock 并缓存；超过上限时按最近最少使用淘汰。
-func (s *blockStore) openVolume(name string) (*openVolume, error) {
-	if volume, ok := s.open[name]; ok {
-		s.touch(name)
-		return volume, nil
+// openVolumeLocked 打开 dblock 并缓存；超过上限时按最近最少使用淘汰。
+// 调用方持有 mu，保证淘汰不会关闭正在读取的卷。
+func (s *blockStore) openVolumeLocked(name string) (*openVolume, error) {
+	if opened, ok := s.open[name]; ok {
+		s.touchLocked(name)
+		return opened, nil
 	}
 
 	for len(s.open) >= s.max {
-		s.evictOldest()
+		s.evictOldestLocked()
 	}
 
 	path := volume.Path(s.dir, name)
@@ -171,14 +239,14 @@ func (s *blockStore) openVolume(name string) (*openVolume, error) {
 		}
 	}
 
-	volume := &openVolume{name: name, file: file, entries: entries}
-	s.open[name] = volume
+	opened := &openVolume{name: name, file: file, entries: entries}
+	s.open[name] = opened
 	s.order = append(s.order, name)
-	return volume, nil
+	return opened, nil
 }
 
-// touch 把卷移到 LRU 末尾。
-func (s *blockStore) touch(name string) {
+// touchLocked 把卷移到 LRU 末尾；调用方持有 mu。
+func (s *blockStore) touchLocked(name string) {
 	for i, item := range s.order {
 		if item != name {
 			continue
@@ -189,15 +257,15 @@ func (s *blockStore) touch(name string) {
 	}
 }
 
-// evictOldest 关闭并移除最久未使用的卷。
-func (s *blockStore) evictOldest() {
+// evictOldestLocked 关闭并移除最久未使用的卷；调用方持有 mu。
+func (s *blockStore) evictOldestLocked() {
 	if len(s.order) == 0 {
 		return
 	}
 	name := s.order[0]
 	s.order = s.order[1:]
-	if volume, ok := s.open[name]; ok {
-		_ = volume.file.Close()
+	if opened, ok := s.open[name]; ok {
+		_ = opened.file.Close()
 		delete(s.open, name)
 	}
 }

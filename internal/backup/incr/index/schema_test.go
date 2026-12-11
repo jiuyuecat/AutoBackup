@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestSchemaV2IndexesExist(t *testing.T) {
+func TestSchemaV1IndexesExist(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
 
@@ -28,7 +28,7 @@ func TestSchemaV2IndexesExist(t *testing.T) {
 	}
 }
 
-func TestSchemaV2IndexesUsedByHotQueries(t *testing.T) {
+func TestSchemaV1IndexesUsedByHotQueries(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
 

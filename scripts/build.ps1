@@ -1,11 +1,38 @@
-# 构建前端并交叉编译 Windows/Linux x64 两个产物。
-# 用法: powershell -File scripts/build.ps1 [-SkipWeb]
+﻿# 构建前端并交叉编译。默认构建 Windows/Linux x64 两个产物；
+# -All 构建全部 7 个目标；-Target NAME 只构建指定目标。
+# 用法: powershell -File scripts/build.ps1 [-All] [-Target NAME] [-SkipWeb]
 param(
+    [switch]$All,
+    [string]$Target,
     [switch]$SkipWeb
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
+
+# 目标表: Name / Goos / Goarch / Goarm（arm 用 7，其余空字符串）/ Out
+$targets = @(
+    @{ Name = "win_x64";      Goos = "windows"; Goarch = "amd64"; Goarm = ""; Out = "autobackup_win_x64.exe" }
+    @{ Name = "win_arm64";    Goos = "windows"; Goarch = "arm64"; Goarm = ""; Out = "autobackup_win_arm64.exe" }
+    @{ Name = "win_x86";      Goos = "windows"; Goarch = "386";   Goarm = ""; Out = "autobackup_win_x86.exe" }
+    @{ Name = "linux_x64";    Goos = "linux";   Goarch = "amd64"; Goarm = ""; Out = "autobackup_linux_x64" }
+    @{ Name = "linux_arm64";  Goos = "linux";   Goarch = "arm64"; Goarm = ""; Out = "autobackup_linux_arm64" }
+    @{ Name = "linux_x86";    Goos = "linux";   Goarch = "386";   Goarm = ""; Out = "autobackup_linux_x86" }
+    @{ Name = "linux_arm32v7"; Goos = "linux";  Goarch = "arm";   Goarm = "7"; Out = "autobackup_linux_arm32v7" }
+)
+$defaultTargets = @("win_x64", "linux_x64")
+
+if ($All -and $Target) { throw "-All 与 -Target 不能同时使用" }
+
+# 选则要构建的目标。
+if ($All) {
+    $selected = $targets
+} elseif ($Target) {
+    $selected = @($targets | Where-Object { $_.Name -eq $Target })
+    if ($selected.Count -eq 0) { throw "未知目标: $Target（可用: $(($targets.Name) -join ', ')）" }
+} else {
+    $selected = @($targets | Where-Object { $defaultTargets -contains $_.Name })
+}
 
 if (-not $SkipWeb -and (Test-Path "web/package.json")) {
     Write-Host "==> 构建前端"
@@ -37,15 +64,17 @@ $ldflags = "-s -w -X autobackup/internal/version.Version=$version " +
 New-Item -ItemType Directory -Force -Path bin | Out-Null
 
 $env:CGO_ENABLED = "0"
+$built = @()
+foreach ($t in $selected) {
+    $suffix = if ($t.Goarm) { ", GOARM=$($t.Goarm)" } else { "" }
+    Write-Host "==> $($t.Name) ($($t.Goos)/$($t.Goarch)$suffix)"
+    $env:GOOS = $t.Goos
+    $env:GOARCH = $t.Goarch
+    if ($t.Goarm) { $env:GOARM = $t.Goarm } else { Remove-Item Env:GOARM -ErrorAction SilentlyContinue }
+    go build -trimpath -ldflags $ldflags -o "bin/$($t.Out)" ./cmd/autobackup
+    if ($LASTEXITCODE -ne 0) { throw "$($t.Name) 构建失败" }
+    $built += "bin/$($t.Out)"
+}
 
-Write-Host "==> Windows x64"
-$env:GOOS = "windows"; $env:GOARCH = "amd64"
-go build -trimpath -ldflags $ldflags -o bin/autobackup_win_x64.exe ./cmd/autobackup
-if ($LASTEXITCODE -ne 0) { throw "Windows 构建失败" }
-
-Write-Host "==> Linux x64"
-$env:GOOS = "linux"; $env:GOARCH = "amd64"
-go build -trimpath -ldflags $ldflags -o bin/autobackup_linux_x64 ./cmd/autobackup
-if ($LASTEXITCODE -ne 0) { throw "Linux 构建失败" }
-
-Write-Host "==> 完成: bin/autobackup_win_x64.exe, bin/autobackup_linux_x64"
+Write-Host "==> 完成:"
+$built | ForEach-Object { Write-Host "  $_" }

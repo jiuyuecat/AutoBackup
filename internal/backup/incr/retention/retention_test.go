@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,6 +154,8 @@ func (e *testEnv) addFile(t *testing.T, fs *index.FileSet, path string, blockset
 }
 
 func TestParseKeepTime(t *testing.T) {
+	// retention 与 Web 校验共用 config.ParseKeepTime；这里验证保留策略读取的
+	// 解析结果与上限一致。
 	for _, tc := range []struct {
 		value   string
 		want    time.Duration
@@ -163,19 +166,25 @@ func TestParseKeepTime(t *testing.T) {
 		{value: "12h", want: 12 * time.Hour, wantUse: true},
 		{value: "30d", want: 30 * 24 * time.Hour, wantUse: true},
 	} {
-		got, use, err := parseKeepTime(tc.value)
+		got, use, err := config.ParseKeepTime(tc.value)
 		if err != nil {
-			t.Fatalf("parseKeepTime(%q) 返回错误: %v", tc.value, err)
+			t.Fatalf("config.ParseKeepTime(%q) 返回错误: %v", tc.value, err)
 		}
 		if got != tc.want || use != tc.wantUse {
-			t.Fatalf("parseKeepTime(%q) = %v, %v；期望 %v, %v", tc.value, got, use, tc.want, tc.wantUse)
+			t.Fatalf("config.ParseKeepTime(%q) = %v, %v；期望 %v, %v", tc.value, got, use, tc.want, tc.wantUse)
 		}
 	}
 
 	for _, bad := range []string{"30", "d", "0d", "-1d", "30D", "1.5h", "abc"} {
-		if _, _, err := parseKeepTime(bad); err == nil {
-			t.Fatalf("parseKeepTime(%q) 应返回错误", bad)
+		if _, _, err := config.ParseKeepTime(bad); err == nil {
+			t.Fatalf("config.ParseKeepTime(%q) 应返回错误", bad)
 		}
+	}
+
+	// 上限与 Web 校验一致：超过 MaxKeepTimeDays 视为非法。
+	overLimit := fmt.Sprintf("%dd", config.MaxKeepTimeDays+1)
+	if _, _, err := config.ParseKeepTime(overLimit); err == nil {
+		t.Fatalf("config.ParseKeepTime(%q) 应因超过上限返回错误", overLimit)
 	}
 }
 

@@ -86,7 +86,7 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	logger, err := logfile.Open(logfile.Options{
 		Dir:          filepath.Join(dataDir, "logs"),
-		Level:        settings["log.level"],
+		Level:        settings[config.SettingLogLevel],
 		Sink:         bus,
 		Console:      console,
 		ConsoleColor: consoleColor,
@@ -137,6 +137,9 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	// 恢复与校验/修复管理器互相检查活动任务；用闭包避免包之间循环依赖。
+	// coordinator 是最终互斥点：两个管理器在提交时按任务登记作业类型，
+	// 避免“查对方活动 + 入队”之间的竞态。
+	coordinator := NewJobCoordinator()
 	var repairMgr *repairjob.Manager
 	restoreMgr := restorejob.New(restorejob.Options{
 		DataDir: dataDir,
@@ -147,6 +150,7 @@ func Run(ctx context.Context, opts Options) error {
 		RepairActive: func(taskID string) bool {
 			return repairMgr != nil && repairMgr.ActiveTask(taskID)
 		},
+		Coordinator: coordinator,
 	})
 	if err := restoreMgr.Start(runCtx); err != nil {
 		cancel()
@@ -161,6 +165,7 @@ func Run(ctx context.Context, opts Options) error {
 		Log:           logger,
 		Bus:           bus,
 		RestoreActive: restoreMgr.ActiveTask,
+		Coordinator:   coordinator,
 	})
 	if err := repairMgr.Start(runCtx); err != nil {
 		cancel()
@@ -257,15 +262,18 @@ func syncTaskViews(ctx context.Context, store *config.Store, sched *scheduler.Sc
 			}
 			return
 		}
+		// 一次读取全部任务状态，避免按任务查询造成 N+1；缺失的状态行按
+		// 零值处理，与单任务 GetTaskState 的 ErrNotFound 兜底语义一致。
+		states, err := store.ListTaskStates(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Warn("读取任务状态列表失败: %v", err)
+			}
+			return
+		}
 		views := make([]state.TaskView, 0, len(tasks))
 		for _, task := range tasks {
-			ts, err := store.GetTaskState(ctx, task.ID)
-			if err != nil && !errors.Is(err, config.ErrNotFound) {
-				if ctx.Err() == nil {
-					logger.Warn("读取任务 %s 状态失败: %v", task.ID, err)
-				}
-				continue
-			}
+			ts := states[task.ID]
 			view := state.TaskView{
 				ID:       task.ID,
 				Name:     task.Name,
@@ -306,16 +314,16 @@ func listenAddress(override string, settings map[string]string) (string, error) 
 	if override != "" {
 		return override, nil
 	}
-	host := strings.TrimSpace(settings["web.host"])
+	host := strings.TrimSpace(settings[config.SettingWebHost])
 	if host == "" {
-		host = "0.0.0.0"
+		host = config.SettingDefault(config.SettingWebHost)
 	}
-	port := strings.TrimSpace(settings["web.port"])
+	port := strings.TrimSpace(settings[config.SettingWebPort])
 	if port == "" {
-		port = "8234"
+		port = config.SettingDefault(config.SettingWebPort)
 	}
 	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
-		return "", fmt.Errorf("设置中的 web.port %q 无效", port)
+		return "", fmt.Errorf("设置中的 %s %q 无效", config.SettingWebPort, port)
 	}
 	return net.JoinHostPort(host, port), nil
 }

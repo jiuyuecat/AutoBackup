@@ -27,15 +27,15 @@ scripts/build.sh            # Windows: powershell -File scripts/build.ps1
 scripts/build.sh --skip-web # 使用已提交的 web/dist，仅重新编译 Go
 ```
 
-构建脚本默认产出 Windows/Linux 的 amd64 两个产物。其它架构按需单独交叉编译（均无需 cgo）：
+构建脚本默认产出 Windows/Linux 的 amd64 两个产物。需要全部 7 个架构时用 `--all`，或 `--target=NAME` 只构建其中一个：
 
 ```bash
-CGO_ENABLED=0 GOOS=windows GOARCH=arm64       go build -o bin/autobackup_win_arm64.exe ./cmd/autobackup
-CGO_ENABLED=0 GOOS=linux   GOARCH=arm64       go build -o bin/autobackup_linux_arm64 ./cmd/autobackup
-CGO_ENABLED=0 GOOS=windows GOARCH=386         go build -o bin/autobackup_win_x86.exe ./cmd/autobackup
-CGO_ENABLED=0 GOOS=linux   GOARCH=386         go build -o bin/autobackup_linux_x86 ./cmd/autobackup
-CGO_ENABLED=0 GOOS=linux   GOARCH=arm GOARM=7 go build -o bin/autobackup_linux_arm32v7 ./cmd/autobackup
+scripts/build.sh --all                  # Windows: powershell -File scripts/build.ps1 -All
+scripts/build.sh --target=linux_arm64   # Windows: ... -Target linux_arm64
+# 可用目标: win_x64 win_arm64 win_x86 linux_x64 linux_arm64 linux_x86 linux_arm32v7
 ```
+
+所有目标均由构建脚本统一注入版本信息（`-trimpath -ldflags`：`Version` / `Commit` / `BuildDate`），无需手写 `CGO_ENABLED` / `GOOS` / `GOARCH` 命令；Linux ARMv7 目标由脚本设置 `GOARM=7`。
 
 启动后终端会打印 WebUI 地址，程序不会自动打开浏览器：
 
@@ -44,7 +44,7 @@ CGO_ENABLED=0 GOOS=linux   GOARCH=arm GOARM=7 go build -o bin/autobackup_linux_a
 # Windows: bin\autobackup_win_x64.exe --data-dir="C:\ProgramData\AutoBackup"
 ```
 
-打开 `http://127.0.0.1:8234/`，在向导中创建第一个任务。其他参数见 `--help`，服务安装与升级见 [部署文档](docs/DEPLOYMENT.md)。
+打开 `http://127.0.0.1:8234/`，在向导中创建第一个任务。其他参数见 `--help`，安装与服务见 [部署文档](docs/DEPLOYMENT.md)。
 
 运行时目录：
 
@@ -67,8 +67,10 @@ docs/             规格、进度与部署文档
 
 - [开发规格与阶段计划](docs/DEVELOPMENT.md)
 - [进度清单](docs/PROGRESS.md)
-- [部署与使用](docs/DEPLOYMENT.md)
+- [安装与服务](docs/DEPLOYMENT.md)
 
 ## 当前状态
 
-P0–P6 已完成，发布版本 `V1.24`。全量测试、竞态检测、Windows/Linux 交叉构建与浏览器验收通过；正式 Linux 发行版的 systemd 部署建议在目标机复验一次。
+- 当前版本：`v1.2.0`（开发中 / 待发布，尚未打 tag）。本版为不兼容旧数据的新版：应用库与索引库均为单 v1 schema，旧库不自动升级，需重建数据目录后重新备份。
+- 最近发布：`V1.24`（历史发布版本，tag 与产物保留；不属于 `v1.2.0`）。
+- P0–P6 已完成；全量测试、竞态检测、Windows/Linux 交叉构建与浏览器验收通过；正式 Linux 发行版的 systemd 部署建议在目标机复验一次。

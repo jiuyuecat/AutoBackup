@@ -851,9 +851,9 @@ func TestCleanupNamesAndOthersTogether(t *testing.T) {
 	mustExist(t, volume.Path(target, untouched))
 }
 
-// TestAnalyzeIgnoresLegacyCorruptFiles 验证旧版 repair 原地隔离的
-// xxx.corrupt-时间戳 文件不会出现在 Items 或 Others 中。
-func TestAnalyzeIgnoresLegacyCorruptFiles(t *testing.T) {
+// TestAnalyzeTreatsLegacyCorruptFilesAsOthers 验证 xxx.corrupt-时间戳 这类
+// 文件名不再特殊忽略：后缀不匹配正式卷，按当前普通文件规则进入 Others。
+func TestAnalyzeTreatsLegacyCorruptFilesAsOthers(t *testing.T) {
 	target := t.TempDir()
 	db := testDB(t)
 	task := testTask("task01", target)
@@ -870,12 +870,20 @@ func TestAnalyzeIgnoresLegacyCorruptFiles(t *testing.T) {
 		t.Fatalf("Analyze 失败: %v", err)
 	}
 	if len(report.Items) != 0 {
-		t.Errorf("历史隔离文件不应进入 Items: %v", itemRels(report.Items))
+		t.Errorf("非本任务正式卷不应进入 Items: %v", itemRels(report.Items))
 	}
-	if len(report.Others) != 0 {
-		t.Errorf("历史隔离文件不应进入 Others: %v", itemRels(report.Others))
+	if len(report.Others) != 4 {
+		t.Fatalf("Others = %v，期望 4 个普通文件", itemRels(report.Others))
 	}
-	if report.TotalSize != 0 || report.OthersSize != 0 {
-		t.Errorf("统计不应包含历史隔离文件: total=%d others=%d", report.TotalSize, report.OthersSize)
+	for _, item := range report.Others {
+		if item.Type != TypeOther {
+			t.Errorf("Others 项 %s 类型 = %q，期望 %q", item.Rel, item.Type, TypeOther)
+		}
+	}
+	if report.TotalSize != 0 {
+		t.Errorf("TotalSize = %d，期望 0（只统计 Items）", report.TotalSize)
+	}
+	if report.OthersSize == 0 {
+		t.Error("OthersSize 应统计这些文件的大小")
 	}
 }

@@ -72,14 +72,18 @@ function matchesTask(entry: LogEntry): boolean {
   return task !== undefined && task.name !== '' && message.includes(task.name.toLowerCase())
 }
 
-/** 历史与实时合并时按 time+level+msg 去重（与 API 契约一致，忽略日期）。 */
-function messageKey(entry: LogEntry): string {
-  return `${entry.time}\u0000${normalizeLogLevel(entry.level)}\u0000${entry.msg}`
+/** 实时日志不带日期，按当天本地日期补齐后与历史日志使用同一个去重键。 */
+function localDateKey(): string {
+  const now = new Date()
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const day = String(now.getDate()).padStart(2, '0')
+  return `${now.getFullYear()}-${month}-${day}`
 }
 
-/** 加载更多时按日期一并去重，避免同一 HH:MM:SS 的跨天日志被误合并。 */
-function historyKey(entry: LogEntry): string {
-  return `${entry.date ?? ''}\u0000${messageKey(entry)}`
+/** 历史与实时统一按 date+time+level+msg 去重，避免同一时刻的跨天日志误合并。 */
+function entryKey(entry: LogEntry): string {
+  const date = entry.date ?? localDateKey()
+  return `${date}\u0000${entry.time}\u0000${normalizeLogLevel(entry.level)}\u0000${entry.msg}`
 }
 
 const filteredHistory = computed(() =>
@@ -91,8 +95,8 @@ const liveEntries = computed(() =>
 )
 
 const liveVisible = computed(() => {
-  const seen = new Set(filteredHistory.value.map((entry) => messageKey(entry)))
-  return liveEntries.value.filter((entry) => !seen.has(messageKey(entry)))
+  const seen = new Set(filteredHistory.value.map((entry) => entryKey(entry)))
+  return liveEntries.value.filter((entry) => !seen.has(entryKey(entry)))
 })
 
 const mergedEntries = computed(() => [...filteredHistory.value, ...liveVisible.value])
@@ -150,8 +154,8 @@ async function loadMore(): Promise<void> {
   try {
     const page = await fetchLogs(queryFor(loadedOffset))
     if (current !== generation) return
-    const existing = new Set(history.value.map((entry) => historyKey(entry)))
-    const older = page.logs.filter((entry) => !existing.has(historyKey(entry)))
+    const existing = new Set(history.value.map((entry) => entryKey(entry)))
+    const older = page.logs.filter((entry) => !existing.has(entryKey(entry)))
     const combined = [...older, ...history.value]
     loadedOffset += page.logs.length
     if (combined.length > MAX_HISTORY) {

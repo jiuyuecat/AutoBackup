@@ -481,18 +481,6 @@ html[data-theme="light"] .progress-fill {
 }
 
 /* ===== 警告 ===== */
-html[data-theme="light"] .count {
-  border-color: var(--border);
-}
-
-html[data-theme="light"] .count-err {
-  color: var(--err);
-}
-
-html[data-theme="light"] .count-warn {
-  color: var(--warn);
-}
-
 html[data-theme="light"] .warning-list li {
   border-left-color: var(--warn);
   background: #fff8e7;
@@ -575,10 +563,6 @@ html[data-theme="light"] .log-empty {
 /* ===== 向导 ===== */
 html[data-theme="light"] .wizard-card {
   color: var(--text);
-}
-
-html[data-theme="light"] .wizard-actions {
-  border-top-color: var(--border-soft);
 }
 
 html[data-theme="light"] .step-track-wrap {

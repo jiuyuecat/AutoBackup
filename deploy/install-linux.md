@@ -32,6 +32,8 @@ sudo install -d -o autobackup -g autobackup -m 0750 /var/lib/autobackup
   logs/YYYY.M.D_HHMM.log   运行日志
 ```
 
+应用库与索引库均为单 v1 schema；不兼容旧版本数据，旧库不自动升级，需重建数据目录并重新备份。
+
 ## 2. 安装可执行文件
 
 ```bash
@@ -106,17 +108,7 @@ sudo find /srv/data -type d -exec setfacl -m d:u:autobackup:rX {} +
 不建议直接用 root 运行整个服务。只有在需要恢复 Linux 属主（uid/gid）时，
 才以 root 身份手工执行恢复；服务运行期间受单实例锁限制，需先停止服务。
 
-## 7. 升级
-
-```bash
-sudo systemctl stop autobackup
-sudo install -o root -g root -m 0755 autobackup_linux_x64 /usr/local/bin/autobackup
-sudo systemctl start autobackup
-```
-
-数据目录、任务配置与索引库保留在 `/var/lib/autobackup`，升级不需要迁移。
-
-## 8. 卸载
+## 7. 卸载
 
 ```bash
 sudo systemctl disable --now autobackup
@@ -132,7 +124,7 @@ sudo rm -rf /var/lib/autobackup
 sudo userdel autobackup
 ```
 
-## 9. 故障排查
+## 8. 故障排查
 
 | 现象 | 检查 |
 |---|---|

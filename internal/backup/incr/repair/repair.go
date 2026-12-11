@@ -104,6 +104,12 @@ var ErrIndexUnavailable = errors.New("增量索引库不可用")
 // Run 执行一次校验/修复。err 只表示整体失败（参数、索引库、目标目录不可用等）；
 // 单个卷或文件的问题写入 Report。
 func Run(ctx context.Context, opts Options) (report Report, err error) {
+	return runWith(ctx, opts, nil)
+}
+
+// runWith 是 Run 的实现，sourceScanHook 只由本包测试通过 runWith 注入，
+// 生产入口 Run 传 nil。
+func runWith(ctx context.Context, opts Options, sourceScanHook func()) (report Report, err error) {
 	if ctx == nil {
 		return Report{}, errors.New("校验/修复上下文不能为空")
 	}
@@ -152,10 +158,9 @@ func Run(ctx context.Context, opts Options) (report Report, err error) {
 	}
 
 	// 修复会写新的 dblock/dindex，临时目录可能因此被创建；无论成功、失败
-	// 还是取消，结束时都尝试删除空的 tmp。迁移旧版 .tmp 放在写卷之前。
-	// 仅校验模式必须保持只读：不迁移、不删除目标目录中的任何内容。
+	// 还是取消，结束时都尝试删除空的 tmp。仅校验模式必须保持只读：不删除
+	// 目标目录中的任何内容。
 	if mode == ModeRepair {
-		volume.MigrateLegacyTempDir(task.TargetPath)
 		defer volume.RemoveEmptyTempDir(task.TargetPath)
 	}
 
@@ -175,6 +180,7 @@ func Run(ctx context.Context, opts Options) (report Report, err error) {
 		report:          &report,
 		blocklistHashes: make(map[string]bool),
 		volumeByID:      make(map[int64]index.RemoteVolume),
+		sourceScanHook:  sourceScanHook,
 	}
 	// 无论成功、失败还是提前返回，都把截断计数与提示补进最终报告。
 	defer func() {
@@ -238,6 +244,9 @@ type runner struct {
 
 	// quarantineDir 缓存本次运行创建的历史卷归档目录，惰性初始化。
 	quarantineDir string
+
+	// sourceScanHook 由本包测试注入，生产入口 Run 恒为 nil，不常驻包级状态。
+	sourceScanHook func()
 }
 
 type volumeState struct {
@@ -251,8 +260,10 @@ type volumeState struct {
 
 type blockVolumeState struct {
 	volumeState
-	blocks       []index.Block
-	good         map[blockKey][]byte
+	blocks []index.Block
+	// goodKeys 只记录校验通过的块键，不保存块内容：坏卷可能有很多个，
+	// 跨卷长期持有内容会随备份总量线性增长。修复时按卷重新读取所需块。
+	goodKeys     map[blockKey]bool
 	missing      []index.Block
 	indexVolumes []index.RemoteVolume
 	affected     map[string]bool

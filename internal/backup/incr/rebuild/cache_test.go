@@ -129,17 +129,14 @@ func TestRunCachesFullHashAcrossVersions(t *testing.T) {
 	originalBlockSets := rebuildCacheCountBlockSets(t, originalDB)
 
 	computed := 0
-	oldHook := fullHashComputeHook
-	fullHashComputeHook = func() { computed++ }
-	t.Cleanup(func() { fullHashComputeHook = oldHook })
 
 	indexPath := filepath.Join(root, "rebuild", task.ID+".db")
-	report, err := Run(ctx, Options{
+	report, err := runWith(ctx, Options{
 		TaskID:    task.ID,
 		TargetDir: target,
 		IndexPath: indexPath,
 		Now:       func() time.Time { return now },
-	})
+	}, func() { computed++ })
 	if err != nil {
 		t.Fatalf("重建索引失败: %v", err)
 	}

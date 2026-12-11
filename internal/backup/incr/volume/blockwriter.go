@@ -20,7 +20,7 @@ type BlockWriterOptions struct {
 
 // BlockWriter 顺序写入一个 dblock 数据卷。
 //
-// 单写者使用：Add / Size / ShouldSeal / Seal / Abort 不得并发调用。块按
+// 单写者使用：Add / ShouldSeal / Seal / Abort 不得并发调用。块按
 // 调用顺序写入 zip；zip 条目名就是块的 base64url(SHA256)。
 type BlockWriter struct {
 	opts BlockWriterOptions
@@ -35,7 +35,7 @@ type BlockWriter struct {
 	err     error
 }
 
-// NewBlockWriter 创建临时数据卷文件。临时文件位于 {target}/.tmp/，成功
+// NewBlockWriter 创建临时数据卷文件。临时文件位于 {target}/tmp/，成功
 // Seal 后才原子改名为正式 dblock。
 func NewBlockWriter(opts BlockWriterOptions) (*BlockWriter, error) {
 	if err := validateCommon(opts.TargetDir, opts.TaskID, opts.Blocksize, opts.SourceOS); err != nil {
@@ -128,8 +128,9 @@ func (w *BlockWriter) Blocks() []core.BlockRef {
 	return out
 }
 
-// ShouldSeal 按“压缩后大小 >= dblock_size - blocksize”判断是否需要封卷。
-// 没有块时永远返回 false；大小探测失败时返回 false，由下一次 Add/Seal 暴露错误。
+// ShouldSeal 按“已写入的压缩后字节 >= dblock_size - blocksize”判断是否需要
+// 封卷。计数来自 sink 的累加 Writer，不刷 deflate 缓冲也不 Stat；少量未刷出
+// 的字节只会让封卷稍晚，精确大小在 Seal 时确定。没有块时永远返回 false。
 func (w *BlockWriter) ShouldSeal() bool {
 	if w.sealed || w.aborted || w.err != nil || len(w.blocks) == 0 {
 		return false

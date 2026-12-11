@@ -7,44 +7,22 @@ export interface StatusInfo {
   tone: StatusTone
 }
 
+// 只收录服务端实际输出的状态；未知值按错误展示，不再静默当作空闲或运行中。
 const STATUS_MAP: Record<string, StatusInfo> = {
   idle: { label: '空闲', tone: 'idle' },
   queued: { label: '排队中', tone: 'warn' },
-  pending: { label: '等待中', tone: 'warn' },
   running: { label: '运行中', tone: 'running' },
-  scanning: { label: '扫描中', tone: 'running' },
-  compressing: { label: '压缩中', tone: 'running' },
-  processing: { label: '处理中', tone: 'running' },
-  chunking: { label: '切块中', tone: 'running' },
-  uploading: { label: '写入中', tone: 'running' },
-  finalizing: { label: '收尾中', tone: 'running' },
   done: { label: '完成', tone: 'ok' },
-  success: { label: '成功', tone: 'ok' },
-  ok: { label: '成功', tone: 'ok' },
   no_changes: { label: '无变化', tone: 'idle' },
   cancelled: { label: '已取消', tone: 'warn' },
-  canceled: { label: '已取消', tone: 'warn' },
   error: { label: '错误', tone: 'err' },
-  failed: { label: '失败', tone: 'err' },
-  failure: { label: '失败', tone: 'err' },
-  disabled: { label: '已禁用', tone: 'idle' },
 }
 
-const ACTIVE_STATUS = new Set([
-  'queued',
-  'pending',
-  'running',
-  'scanning',
-  'compressing',
-  'processing',
-  'chunking',
-  'uploading',
-  'finalizing',
-])
+const ACTIVE_STATUS = new Set(['queued', 'running'])
 
 export function statusInfo(status: string | null | undefined): StatusInfo {
   const key = String(status ?? '').toLowerCase()
-  return STATUS_MAP[key] ?? { label: status ? String(status) : '未知', tone: 'idle' }
+  return STATUS_MAP[key] ?? { label: '错误', tone: 'err' }
 }
 
 export function isActiveStatus(status: string | null | undefined): boolean {
@@ -57,31 +35,23 @@ export function typeLabel(type: string | null | undefined): string {
   return type ? String(type) : '—'
 }
 
+// 备份进度、恢复作业与校验作业实际输出的阶段；其他值原样展示。
 const PHASE_MAP: Record<string, string> = {
-  idle: '空闲',
-  queued: '排队',
   scanning: '扫描',
   compressing: '压缩',
   processing: '处理',
-  chunking: '切块',
-  dedup: '去重',
-  uploading: '写入',
-  packing: '封卷',
   finalizing: '收尾',
+  queued: '排队',
+  waiting: '等待中',
   restoring: '恢复',
   exporting: '导出中',
-  waiting: '等待中',
   verify: '校验',
-  verifying: '校验中',
   repair: '修复',
-  repairing: '修复中',
+  rebuild: '重建索引',
+  cleanup: '清理未记录卷',
   done: '完成',
-  success: '完成',
-  no_changes: '无变化',
   cancelled: '已取消',
-  canceled: '已取消',
   error: '错误',
-  failed: '失败',
 }
 
 export function phaseLabel(phase: string | null | undefined): string {

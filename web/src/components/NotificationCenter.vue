@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import AppIcon from './AppIcon.vue'
 import { useAppStore } from '../stores/app'
 
 const store = useAppStore()
+const route = useRoute()
+const root = ref<HTMLElement | null>(null)
 
 const open = ref(false)
 // 已读水位线：记录最近一次展开时看到的警告数量，角标只显示之后新增的部分。
@@ -25,7 +28,8 @@ const visibleWarnings = computed(() =>
 )
 const unread = computed(() => Math.max(0, visibleWarnings.value.length - readCount.value))
 const errorCount = computed(() => store.snapshot.error_count)
-const warnCount = computed(() => store.snapshot.warning_count)
+// 头部计数按当前仍可见的通知显示，逐条关闭后同步减少（服务端总数只用于列表数据来源）。
+const warnCount = computed(() => visibleWarnings.value.length)
 const badgeText = computed(() => (unread.value > 99 ? '99+' : String(unread.value)))
 
 function dismissWarning(key: number): void {
@@ -35,6 +39,13 @@ function dismissWarning(key: number): void {
 
 function markRead(): void {
   readCount.value = visibleWarnings.value.length
+}
+
+// 点击通知区域以外的任何地方都收起面板；面板内部的逐条关闭与铃铛按钮不受影响。
+function onOutsidePointerDown(event: PointerEvent): void {
+  if (!open.value) return
+  if (event.target instanceof Node && root.value?.contains(event.target)) return
+  open.value = false
 }
 
 function toggle(): void {
@@ -59,6 +70,11 @@ watch(warningCount, (next, prev) => {
   }
 })
 
+// 键盘触发的导航没有 pointerdown，路由变化时也收起。
+watch(() => route.fullPath, () => {
+  open.value = false
+})
+
 watch(
   () => store.snapshot.message,
   (value) => {
@@ -78,6 +94,7 @@ watch(
 )
 
 onMounted(() => {
+  document.addEventListener('pointerdown', onOutsidePointerDown)
   if (warningCount.value > 0) {
     open.value = true
     markRead()
@@ -85,12 +102,13 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', onOutsidePointerDown)
   if (summaryTimer !== undefined) window.clearTimeout(summaryTimer)
 })
 </script>
 
 <template>
-  <div class="notification-center">
+  <div ref="root" class="notification-center">
     <Transition name="notification-panel">
       <section
         v-if="open"

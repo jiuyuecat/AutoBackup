@@ -839,15 +839,20 @@ func planInitial(task config.Task, state config.TaskState, now time.Time) (time.
 }
 
 // matchesFixedSchedule 判断已存储的 next_run 是否正好是当前固定计划允许的
-// 时刻（同一天、同 HH:MM、星期被 schedule_days 允许）。
+// 时刻之一（同一天、同 HH:MM、星期被 schedule_days 允许）。
 func matchesFixedSchedule(spec scheduleSpec, allowed [7]bool, next time.Time) bool {
-	if spec.kind != scheduleFixed {
+	if spec.kind != scheduleFixed || !allowed[next.In(time.Local).Weekday()] {
 		return false
 	}
 	local := next.In(time.Local)
-	candidate := time.Date(local.Year(), local.Month(), local.Day(),
-		spec.hour, spec.minute, 0, 0, time.Local)
-	return local.Equal(candidate) && allowed[local.Weekday()]
+	for _, t := range spec.times {
+		candidate := time.Date(local.Year(), local.Month(), local.Day(),
+			t.hour, t.minute, 0, 0, time.Local)
+		if local.Equal(candidate) {
+			return true
+		}
+	}
+	return false
 }
 
 // parseStoredTime 解析数据库中的 RFC3339 时间；空值或非法值返回零值。

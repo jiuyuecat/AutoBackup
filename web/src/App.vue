@@ -35,7 +35,6 @@ const pageMeta = computed<PageMeta>(() => {
   if (path.startsWith('/logs')) return { title: '日志' }
   if (path.startsWith('/settings')) return { title: '设置' }
   if (path.startsWith('/system')) return { title: '系统状态' }
-  if (path.startsWith('/about')) return { title: '关于' }
   return { title: 'AutoBackup' }
 })
 

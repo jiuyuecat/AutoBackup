@@ -50,23 +50,21 @@ func restoreCacheFixture(t *testing.T) (*restoreFixture, []byte, int) {
 	return f, data, len(entries)
 }
 
-// restoreCountBlockQueries 安装块查询计数钩子，返回按类别统计的计数。
-func restoreCountBlockQueries(t *testing.T) map[string]int {
+// restoreCountBlockQueries 返回按类别统计的计数与可注入引擎/导出路径的钩子。
+func restoreCountBlockQueries(t *testing.T) (map[string]int, func(kind string)) {
 	t.Helper()
 	counts := make(map[string]int)
-	old := blockQueryHook
-	blockQueryHook = func(kind string) { counts[kind]++ }
-	t.Cleanup(func() { blockQueryHook = old })
-	return counts
+	return counts, func(kind string) { counts[kind]++ }
 }
 
 // TestRestoreCachesBlockQueries 两个文件共享同一 blockset 时，每个 blockset
 // 与块记录在一次恢复内只查询一次，恢复结果不变。
 func TestRestoreCachesBlockQueries(t *testing.T) {
 	f, data, blockCount := restoreCacheFixture(t)
-	counts := restoreCountBlockQueries(t)
+	counts, hook := restoreCountBlockQueries(t)
 
 	engine := New(Options{IndexDir: f.indexDir, TaskID: f.task.ID, TargetDir: f.restoreDir})
+	engine.blockQueryHook = hook
 	report, err := engine.Restore(context.Background(), Request{}, f.task)
 	if err != nil {
 		t.Fatalf("恢复失败: %v", err)
@@ -96,7 +94,7 @@ func TestRestoreCachesBlockQueries(t *testing.T) {
 // 导出内容不变。
 func TestExportZipCachesBlockQueries(t *testing.T) {
 	f, data, blockCount := restoreCacheFixture(t)
-	counts := restoreCountBlockQueries(t)
+	counts, hook := restoreCountBlockQueries(t)
 
 	var buf bytes.Buffer
 	result, err := ExportZip(context.Background(), ExportOptions{
@@ -104,6 +102,7 @@ func TestExportZipCachesBlockQueries(t *testing.T) {
 		TaskID:    f.task.ID,
 		TargetDir: f.volumeDir,
 		VersionID: f.filesetID,
+		queryHook: hook,
 	}, &buf)
 	if err != nil {
 		t.Fatalf("导出失败: %v", err)
@@ -132,5 +131,39 @@ func TestExportZipCachesBlockQueries(t *testing.T) {
 	}
 	if counts["block"] != blockCount {
 		t.Errorf("GetBlock 查询次数 = %d，期望 %d", counts["block"], blockCount)
+	}
+}
+
+// TestBlockStoreBlockCacheLRU 验证已校验块数据缓存有界且按最近使用淘汰。
+func TestBlockStoreBlockCacheLRU(t *testing.T) {
+	s := newBlockStore(t.TempDir())
+	defer s.close()
+
+	for i := int64(1); i <= maxCachedBlocks+5; i++ {
+		s.remember(i, []byte{byte(i)})
+	}
+	if _, ok := s.cached(1); ok {
+		t.Fatal("最久未使用的块应被淘汰")
+	}
+	data, ok := s.cached(int64(maxCachedBlocks + 5))
+	if !ok || data[0] != byte(maxCachedBlocks+5) {
+		t.Fatalf("最新块应命中缓存，data=%v ok=%v", data, ok)
+	}
+	// 命中会把条目移到末尾；继续写入时它比更早的条目活得更久。
+	if _, ok := s.cached(6); !ok {
+		t.Fatal("缓存内块 6 应命中")
+	}
+	for i := int64(maxCachedBlocks + 6); i <= maxCachedBlocks+15; i++ {
+		s.remember(i, []byte{byte(i)})
+	}
+	if _, ok := s.cached(6); !ok {
+		t.Fatal("刚访问的块 6 不应被淘汰")
+	}
+	if _, ok := s.cached(7); ok {
+		t.Fatal("未被访问的旧块 7 应被淘汰")
+	}
+	s.close()
+	if _, ok := s.cached(int64(maxCachedBlocks + 15)); ok {
+		t.Fatal("close 应清空块缓存")
 	}
 }

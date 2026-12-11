@@ -32,10 +32,6 @@ type verifyDIndexResult struct {
 	err   error
 }
 
-// volumeBlocksQueryHook 在真正执行 ListBlocksByVolume 前调用；仅本包测试
-// 用于统计每个卷的块列表查询次数。
-var volumeBlocksQueryHook func(volumeID int64)
-
 // blocksInVolume 返回卷内块列表，并在本次 run 内按卷 ID 缓存成功结果。
 // checkDBlock 与每个关联 dindex 都需要同一份列表；校验只读，调用方不得
 // 修改返回的切片。
@@ -47,8 +43,8 @@ func (v *verifier) blocksInVolume(volumeID int64) ([]index.Block, error) {
 	}
 	v.cacheMu.Unlock()
 
-	if volumeBlocksQueryHook != nil {
-		volumeBlocksQueryHook(volumeID)
+	if v.volumeBlocksQueryHook != nil {
+		v.volumeBlocksQueryHook(volumeID)
 	}
 	blocks, err := v.db.ListBlocksByVolume(v.ctx, volumeID)
 	if err != nil {

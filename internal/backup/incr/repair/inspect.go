@@ -84,7 +84,7 @@ func (r *runner) inspect(ctx context.Context) error {
 		bv := &blockVolumeState{
 			volumeState: r.inspectBlockFile(vol),
 			blocks:      blocks,
-			good:        make(map[blockKey][]byte),
+			goodKeys:    make(map[blockKey]bool),
 			affected:    make(map[string]bool),
 			versions:    make(map[string]bool),
 		}
@@ -270,28 +270,16 @@ func (r *runner) inspectBlockFile(vol index.RemoteVolume) volumeState {
 	return st
 }
 
-// readDBlock 读取 dblock 内所有预期块并校验哈希。健康卷只校验、不保留块
-// 内容；只有发现坏块时才重新读取可读块到 good，供源目录补块时迁移。
+// readDBlock 读取 dblock 内所有预期块并校验哈希。校验完成后不保留块内容，
+// 只记录仍可读的块键；修复阶段按卷重新读取，保证最坏情况内存与单卷同阶。
 //
 // 块按 (hash, size) 索引：同一 hash 的不同大小记录必须分别校验，不能互相
 // 覆盖；发现这类记录时记录 warning，不做静默合并。
 func (r *runner) readDBlock(ctx context.Context, bv *blockVolumeState) error {
-	byHash := make(map[string][]blockKey, len(bv.blocks))
-	firstSize := make(map[string]int64, len(bv.blocks))
-	warned := make(map[string]bool)
-	for _, block := range bv.blocks {
-		key := keyOfBlock(block)
-		byHash[block.Hash] = append(byHash[block.Hash], key)
-		if size, ok := firstSize[block.Hash]; ok {
-			if size != block.Size && !warned[block.Hash] {
-				warned[block.Hash] = true
-				r.warn("数据卷 %s 的块 %s 存在同哈希不同大小的重复记录（%d 与 %d），将分别校验",
-					bv.vol.Name, block.Hash, size, block.Size)
-			}
-		} else {
-			firstSize[block.Hash] = block.Size
-		}
-	}
+	byHash := blockKeysByHash(bv.blocks, func(hash string, first, size int64) {
+		r.warn("数据卷 %s 的块 %s 存在同哈希不同大小的重复记录（%d 与 %d），将分别校验",
+			bv.vol.Name, hash, first, size)
+	})
 	if !bv.exists {
 		bv.missing = append(bv.missing, bv.blocks...)
 		if bv.problem == "" {
@@ -342,26 +330,78 @@ func (r *runner) readDBlock(ctx context.Context, bv *blockVolumeState) error {
 		bv.problem = fmt.Sprintf("缺少或损坏 %d 个块", len(bv.missing))
 	}
 
-	// 坏卷才保留可读块内容，随后与源目录恢复的块一起迁移到新卷。
+	// 只保留可读块的键；内容在修复该卷时按需重读。
+	for key := range valid {
+		bv.goodKeys[key] = true
+	}
+	return nil
+}
+
+// blockKeysByHash 按 (hash, size) 建索引；同 hash 不同 size 的脏数据分别
+// 保留并回调告警，绝不静默合并。onDuplicate(first, size) 对每个 hash 只调用
+// 一次（可为 nil）。
+func blockKeysByHash(blocks []index.Block, onDuplicate func(hash string, first, size int64)) map[string][]blockKey {
+	byHash := make(map[string][]blockKey, len(blocks))
+	firstSize := make(map[string]int64, len(blocks))
+	warned := make(map[string]bool)
+	for _, block := range blocks {
+		key := keyOfBlock(block)
+		byHash[block.Hash] = append(byHash[block.Hash], key)
+		if size, ok := firstSize[block.Hash]; ok {
+			if size != block.Size && onDuplicate != nil && !warned[block.Hash] {
+				warned[block.Hash] = true
+				onDuplicate(block.Hash, size, block.Size)
+			}
+		} else {
+			firstSize[block.Hash] = block.Size
+		}
+	}
+	return byHash
+}
+
+// readGoodBlocks 在修复单个坏卷时重新读取仍可读的块内容。只在修复当前卷
+// 时调用，返回的数据生命周期仅限这一次迁移；ctx 取消立即中止。
+func (r *runner) readGoodBlocks(ctx context.Context, bv *blockVolumeState) (map[blockKey][]byte, error) {
+	data := make(map[blockKey][]byte, len(bv.goodKeys))
+	if len(bv.goodKeys) == 0 {
+		return data, nil
+	}
+	if !bv.exists {
+		return data, nil
+	}
+	zr, err := zip.OpenReader(bv.path)
+	if err != nil {
+		return nil, fmt.Errorf("重新打开数据卷 %s 失败: %w", bv.vol.Name, err)
+	}
+	defer func() { _ = zr.Close() }()
+
+	byHash := blockKeysByHash(bv.blocks, nil)
 	for _, file := range zr.File {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
-		keys, ok := byHash[file.Name]
-		if !ok || strings.HasSuffix(file.Name, "/") || file.Name == "manifest.json" {
+		if file.Name == "manifest.json" || strings.HasSuffix(file.Name, "/") {
 			continue
 		}
-		matched, data, readErr := matchDBlockEntry(file, keys)
-		if readErr != nil {
+		keys := make([]blockKey, 0, len(byHash[file.Name]))
+		for _, key := range byHash[file.Name] {
+			if bv.goodKeys[key] {
+				keys = append(keys, key)
+			}
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		matched, blob, err := matchDBlockEntry(file, keys)
+		if err != nil {
+			r.warn("数据卷 %s 的块 %s 重读失败: %v", bv.vol.Name, file.Name, err)
 			continue
 		}
 		for _, key := range matched {
-			if valid[key] {
-				bv.good[key] = data
-			}
+			data[key] = blob
 		}
 	}
-	return nil
+	return data, nil
 }
 
 // maxManifestSize 限制 dblock 内 manifest.json 的读取大小，防止损坏卷
@@ -496,7 +536,7 @@ func (r *runner) analyzeImpact(ctx context.Context) error {
 		if len(bv.missing) == 0 {
 			continue
 		}
-		queryWhole := !bv.exists || len(bv.good) == 0
+		queryWhole := !bv.exists || len(bv.goodKeys) == 0
 		if queryWhole {
 			refs, err := r.db.ListFilesByVolume(ctx, bv.vol.ID)
 			if err != nil {

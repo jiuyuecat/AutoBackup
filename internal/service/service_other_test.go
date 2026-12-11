@@ -37,19 +37,3 @@ func TestRunInvokesCallback(t *testing.T) {
 		t.Fatalf("Run 未透传回调错误: got %v", err)
 	}
 }
-
-// TestInstallUnsupported 验证 Linux 下安装操作返回明确的不支持错误。
-func TestInstallUnsupported(t *testing.T) {
-	err := Install("autobackup", "AutoBackup", "/usr/local/bin/autobackup", "/var/lib/autobackup")
-	if !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("Install 错误 = %v, want ErrUnsupported", err)
-	}
-}
-
-// TestUninstallUnsupported 验证 Linux 下卸载操作返回明确的不支持错误。
-func TestUninstallUnsupported(t *testing.T) {
-	err := Uninstall("autobackup")
-	if !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("Uninstall 错误 = %v, want ErrUnsupported", err)
-	}
-}

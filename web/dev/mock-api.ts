@@ -27,6 +27,9 @@ import { patternError } from '../src/utils/pattern.ts'
 
 const MiB = 1024 * 1024
 const MAX_LOGS = 500
+const MAX_BATCH_IDS = 1000
+/** 与真实 config.SortOrderStep 一致，排序值按 0、10、20… 递增。 */
+const SORT_ORDER_STEP = 10
 
 type Next = (err?: unknown) => void
 type MockTimer = {
@@ -69,26 +72,58 @@ function dateTimeLabel(date = new Date()): string {
   return `${date.getFullYear()}.${date.getMonth() + 1}.${date.getDate()} ${date.getHours()}:${pad2(date.getMinutes())}`
 }
 
+const CLOCK_TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/
+
+/** 与真实后端一致：逗号串只接受 HH:MM，升序去重后返回，非法返回 null。 */
+function parseFixedTimes(schedule: string): string[] | null {
+  const parts = schedule.split(',').map((part) => part.trim())
+  const times: string[] = []
+  for (const part of parts) {
+    if (!CLOCK_TIME_PATTERN.test(part)) return null
+    if (!times.includes(part)) times.push(part)
+  }
+  return times.sort()
+}
+
+/** 与真实后端一致：规范化计划；空值、混写、空项与非法时刻返回 null。 */
+function normalizeSchedule(schedule: string): string | null {
+  const trimmed = schedule.trim()
+  if (trimmed === '') return null
+  if (trimmed.includes(',')) {
+    const times = parseFixedTimes(trimmed)
+    return times === null ? null : times.join(',')
+  }
+  if (CLOCK_TIME_PATTERN.test(trimmed) || /^\d+[mhd]$/.test(trimmed)) return trimmed
+  return null
+}
+
 function nextRunLabel(schedule: string, days: string): string {
-  const fixed = /^(\d{1,2}):(\d{2})$/.exec(schedule)
-  if (fixed) {
+  const fixedTimes = parseFixedTimes(schedule.trim())
+  if (fixedTimes !== null) {
+    const allowed =
+      days.trim() !== '' && days.trim().toLowerCase() !== 'all'
+        ? new Set(days.split(',').map((part) => Number(part.trim())))
+        : null
     const date = new Date()
-    date.setHours(Number(fixed[1]), Number(fixed[2]), 0, 0)
-    if (date.getTime() <= Date.now()) {
-      date.setDate(date.getDate() + 1)
-    }
-    // 只在固定时间计划里模拟星期过滤：跳过未选中的星期。
-    if (days !== '' && days.toLowerCase() !== 'all') {
-      const allowed = new Set(days.split(',').map((part) => Number(part.trim())))
-      for (let i = 0; i < 8; i += 1) {
-        const weekday = date.getDay() === 0 ? 7 : date.getDay()
-        if (allowed.has(weekday)) break
-        date.setDate(date.getDate() + 1)
+    // 逐日、逐时刻扫描，取所有候选中最早的未来时刻。
+    for (let offset = 0; offset < 8; offset += 1) {
+      const day = new Date(date)
+      day.setDate(day.getDate() + offset)
+      for (const time of fixedTimes) {
+        const [hour, minute] = time.split(':').map(Number)
+        const candidate = new Date(day)
+        candidate.setHours(hour, minute, 0, 0)
+        if (candidate.getTime() <= Date.now()) continue
+        if (allowed !== null) {
+          const weekday = candidate.getDay() === 0 ? 7 : candidate.getDay()
+          if (!allowed.has(weekday)) continue
+        }
+        return dateTimeLabel(candidate)
       }
     }
-    return dateTimeLabel(date)
+    return '—'
   }
-  const interval = /^(\d+)([mhd])$/.exec(schedule)
+  const interval = /^(\d+)([mhd])$/.exec(schedule.trim())
   if (interval) {
     const n = Number(interval[1])
     const unit = interval[2]
@@ -142,20 +177,42 @@ function outputPath(task: TaskDTO): string {
   return `${task.target_path.replace(/[\\/]+$/, '')}${separator}${task.id}_${stamp}.zip`
 }
 
+/** 任务列表统一按 sort_order 排序，缺失时退化为 id 字典序，与真实后端展示一致。 */
+function orderedTasks(): TaskDTO[] {
+  const orderOf = (task: TaskDTO): number =>
+    typeof task.sort_order === 'number' && Number.isFinite(task.sort_order)
+      ? task.sort_order
+      : Number.MAX_SAFE_INTEGER
+  return [...tasks.values()].sort((a, b) => {
+    const left = orderOf(a)
+    const right = orderOf(b)
+    return left === right ? a.id.localeCompare(b.id) : left - right
+  })
+}
+
+function nextSortOrder(): number {
+  let max = -SORT_ORDER_STEP
+  for (const task of tasks.values()) {
+    if (typeof task.sort_order === 'number' && Number.isFinite(task.sort_order)) {
+      max = Math.max(max, task.sort_order)
+    }
+  }
+  return max + SORT_ORDER_STEP
+}
+
 function stateSnapshot(): StateSnapshot {
-  const runtimeTasks = [...tasks.values()]
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map((task) => ({
-      id: task.id,
-      name: task.name,
-      type: task.type,
-      schedule: task.schedule,
-      source: task.source_path,
-      next_run: task.next_run,
-      status: task.status,
-      last_run: task.last_run,
-      last_elapsed: task.last_elapsed,
-    }))
+  const runtimeTasks = orderedTasks().map((task) => ({
+    id: task.id,
+    name: task.name,
+    type: task.type,
+    sort_order: task.sort_order,
+    schedule: task.schedule,
+    source: task.source_path,
+    next_run: task.next_run,
+    status: task.status,
+    last_run: task.last_run,
+    last_elapsed: task.last_elapsed,
+  }))
   return {
     tasks: runtimeTasks,
     active: [...activeTasks.values()].map((item) => ({ ...item })),
@@ -190,6 +247,7 @@ function createTaskDTO(seed: Pick<TaskDTO, 'id' | 'name' | 'type' | 'source_path
   const nowIso = new Date().toISOString()
   const task: TaskDTO = {
     enabled: true,
+    sort_order: 0,
     depth: 0,
     schedule: '02:00',
     schedule_days: 'all',
@@ -1105,8 +1163,12 @@ function validate(body: Record<string, unknown>, id: string, isCreate: boolean):
   if (schedule === '') {
     return { field: 'schedule', step: 4, error: '调度计划不能为空' }
   }
-  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(schedule) && !/^\d+[mhd]$/.test(schedule)) {
-    return { field: 'schedule', step: 4, error: '调度计划应为 HH:MM、Nm、Nh 或 Nd' }
+  if (normalizeSchedule(schedule) === null) {
+    return {
+      field: 'schedule',
+      step: 4,
+      error: '调度计划应为 HH:MM、HH:MM,HH:MM,... 或 Nm、Nh、Nd',
+    }
   }
   const days = str(body.schedule_days).trim()
   if (days !== '' && days.toLowerCase() !== 'all') {
@@ -1154,7 +1216,8 @@ function buildTask(
       : typeValue === 'full'
         ? 'full'
         : (existing?.type ?? 'full')
-  const schedule = body.schedule !== undefined ? str(body.schedule).trim() : (existing?.schedule ?? '02:00')
+  const rawSchedule = body.schedule !== undefined ? str(body.schedule).trim() : (existing?.schedule ?? '02:00')
+  const schedule = normalizeSchedule(rawSchedule) ?? rawSchedule
   const scheduleDays =
     body.schedule_days !== undefined ? str(body.schedule_days).trim() : (existing?.schedule_days ?? 'all')
   const filters =
@@ -1190,6 +1253,8 @@ function buildTask(
         ? Math.trunc(num(body.dblock_size, 50 * MiB))
         : (existing?.dblock_size ?? 50 * MiB),
     filters,
+    // 编辑任务不得清零排序值（与真实后端一致）。
+    sort_order: existing?.sort_order ?? 0,
     created_at: existing?.created_at ?? nowIso,
     updated_at: nowIso,
     status: existing?.status ?? 'idle',
@@ -1529,8 +1594,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
 
   if (path === '/api/tasks') {
     if (method === 'GET') {
-      const list = [...tasks.values()].sort((a, b) => a.id.localeCompare(b.id))
-      sendJSON(res, 200, { ok: true, tasks: list })
+      sendJSON(res, 200, { ok: true, tasks: orderedTasks() })
       return
     }
     if (method === 'POST') {
@@ -1546,12 +1610,58 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
         return
       }
       const task = buildTask(body, id, undefined)
+      task.sort_order = nextSortOrder()
       tasks.set(id, task)
       appendLog('INFO', `[${id}] 任务已创建`)
       sendJSON(res, 201, { ok: true, task })
       return
     }
     sendError(res, 405, 'method not allowed')
+    return
+  }
+
+  if (path === '/api/tasks/order') {
+    if (method !== 'PUT') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const body = await readJSON(req)
+    const ids = Array.isArray(body.ids)
+      ? body.ids.map((raw) => (typeof raw === 'string' ? raw.trim() : ''))
+      : []
+    if (ids.length === 0) {
+      sendError(res, 400, 'ids 不能为空')
+      return
+    }
+    if (ids.length > MAX_BATCH_IDS) {
+      sendError(res, 400, `ids 数量不能超过 ${MAX_BATCH_IDS}`)
+      return
+    }
+    const seen = new Set<string>()
+    for (const id of ids) {
+      if (id === '') {
+        sendError(res, 400, '任务 ID 不能为空')
+        return
+      }
+      if (seen.has(id)) {
+        sendError(res, 400, `任务 ID ${JSON.stringify(id)} 重复`)
+        return
+      }
+      seen.add(id)
+    }
+    // 先完成全部校验，再一次性写入新排序值，模拟真实后端的单事务语义：失败不留下半提交状态。
+    const updates = ids.map((id, index) => ({ id, sortOrder: index * SORT_ORDER_STEP }))
+    for (const { id } of updates) {
+      if (!tasks.has(id)) {
+        sendError(res, 404, '排序任务不存在')
+        return
+      }
+    }
+    for (const { id, sortOrder } of updates) {
+      const task = tasks.get(id)
+      if (task !== undefined) task.sort_order = sortOrder
+    }
+    sendJSON(res, 200, { ok: true })
     return
   }
 

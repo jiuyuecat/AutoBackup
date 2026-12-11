@@ -271,8 +271,8 @@ func TestInspectCancelDoesNotRecordBadVolume(t *testing.T) {
 	}
 }
 
-// TestRepairSameHashDifferentSizeRows 同一 hash 不同 size 的重复块行必须逐行
-// 迁移 volume_id，不能因 map 以纯 hash 为键而丢行。
+// TestRepairSameHashDifferentSizeRows 同一 hash 不同 size 的重复行属于脏数据：
+// 真实块按 (hash, size) 逐行迁移，脏行不得被误判为已覆盖，也不得迁移到新卷。
 func TestRepairSameHashDifferentSizeRows(t *testing.T) {
 	task, _, target, indexPath, _, _ := repairTestSetup(t)
 	ctx := context.Background()
@@ -322,8 +322,9 @@ func TestRepairSameHashDifferentSizeRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("修复失败: %v", err)
 	}
-	if report.UnrecoveredBlocks != 0 {
-		t.Fatalf("同 hash 的块已从源目录恢复，不应有未恢复块: %+v", report)
+	if report.UnrecoveredBlocks != 1 {
+		t.Fatalf("同 hash 不同 size 的脏行不应被误判覆盖，UnrecoveredBlocks=%d: %+v",
+			report.UnrecoveredBlocks, report)
 	}
 	foundWarning := false
 	for _, warning := range report.Warnings {
@@ -349,11 +350,14 @@ func TestRepairSameHashDifferentSizeRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取重复块失败: %v", err)
 	}
-	if original.VolumeID != dupRow.VolumeID {
-		t.Fatalf("两行 volume_id 不一致：%d / %d", original.VolumeID, dupRow.VolumeID)
+	if original.VolumeID == dupRow.VolumeID {
+		t.Fatal("脏行不应与真实块一起迁移到新卷")
+	}
+	if dupRow.VolumeID != volumeRecord.ID {
+		t.Fatalf("脏行应留在旧卷，volume_id=%d 期望 %d", dupRow.VolumeID, volumeRecord.ID)
 	}
 	if original.VolumeID == volumeRecord.ID {
-		t.Fatal("块记录仍指向已删除的旧卷")
+		t.Fatal("真实块仍指向已删除的旧卷")
 	}
 	newVolume, err := checkDB.GetVolume(ctx, original.VolumeID)
 	if err != nil {
@@ -600,12 +604,11 @@ func TestRepairMultipleBadDBlocksSingleScan(t *testing.T) {
 	}
 
 	scans := 0
-	repairSourceScanHook = func() { scans++ }
-	t.Cleanup(func() { repairSourceScanHook = nil })
+	hook := func() { scans++ }
 
-	report, err := Run(context.Background(), Options{
+	report, err := runWith(context.Background(), Options{
 		Task: task, IndexPath: filepath.Join(indexDir, task.ID+".db"),
-	})
+	}, hook)
 	if err != nil {
 		t.Fatalf("修复失败: %v", err)
 	}

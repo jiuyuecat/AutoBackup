@@ -36,7 +36,9 @@ type Task struct {
 	DblockSize       int64
 	CreatedAt        string
 	UpdatedAt        string
-	Filters          []Filter
+	// SortOrder 决定主页任务列表顺序；编辑/YAML 导入不携带该字段时保留原值。
+	SortOrder int
+	Filters   []Filter
 }
 
 // Filter 对应 task_filters 表。

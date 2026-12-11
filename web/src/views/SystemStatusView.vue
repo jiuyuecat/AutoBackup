@@ -16,7 +16,6 @@ import {
 } from '../utils/format'
 
 const REFRESH_MS = 1000
-const HISTORY_WINDOW_MS = 15 * 60 * 1000
 const DISPLAY_WINDOW_MS = 5 * 60 * 1000
 const historyWindowMs = DISPLAY_WINDOW_MS
 
@@ -305,26 +304,7 @@ async function loadStatus(): Promise<void> {
     loadError.value = ''
     // 服务端每秒采样并保留最近 5 分钟：切到后台、刷新页面或重新打开网页后，
     // 直接用完整历史回填图表，不再依赖浏览器定时器是否被节流。
-    if (data.history.length > 0) {
-      history.value = data.history.map(historyPointOf)
-      return
-    }
-    // 兼容未提供 history 的旧服务端：退回浏览器本地累积。
-    const now = Date.now()
-    const sample: HistorySample = {
-      time: now,
-      machineCpu: clamp01(data.cpu_usage),
-      processCpu: clamp01(data.process_cpu_usage),
-      processMemory: data.process_memory > 0 ? data.process_memory : null,
-      heapAlloc: data.heap_alloc > 0 ? data.heap_alloc : null,
-      readSpeed: currentReadSpeed.value,
-      networkRx: data.network_rx_speed,
-      networkTx: data.network_tx_speed,
-    }
-    history.value = [
-      ...history.value.filter((item) => now - item.time <= HISTORY_WINDOW_MS),
-      sample,
-    ]
+    history.value = data.history.map(historyPointOf)
   } catch (err) {
     if (!disposed) {
       // 保留上一次采样，同时明确提示数据已停止更新。

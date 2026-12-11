@@ -69,13 +69,16 @@ func validateTaskDataRemoval(task config.Task, dataDir string, tasks []config.Ta
 	}
 
 	if source := strings.TrimSpace(task.SourcePath); source != "" {
-		if absSource, err := filepath.Abs(source); err == nil {
-			foldSource := comparePath(absSource)
-			if foldTarget == foldSource || isAncestor(foldTarget, foldSource) {
+		// 与任务保存、备份预检共用同一套源/目标重叠判断（含符号链接解析），
+		// 避免删除校验与其他入口的规则漂移。
+		if err := fsutil.CheckSourceTargetOverlap(source, task.TargetPath); err != nil {
+			switch {
+			case errors.Is(err, fsutil.ErrTargetInsideSource), errors.Is(err, fsutil.ErrSameSourceTarget):
 				return "", errors.New("目标目录包含源目录，删除会丢失原始数据，已拒绝")
-			}
-			if isAncestor(foldSource, foldTarget) {
+			case errors.Is(err, fsutil.ErrSourceInsideTarget):
 				return "", errors.New("目标目录位于源目录内，无法安全区分备份数据与源数据，已拒绝")
+			default:
+				return "", fmt.Errorf("校验源目录与目标目录失败: %w", err)
 			}
 		}
 	}

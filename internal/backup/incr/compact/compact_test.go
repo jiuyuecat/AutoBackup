@@ -535,15 +535,14 @@ func TestRunFailureBeforeCommitKeepsOldVolumes(t *testing.T) {
 	}
 	originalFiles := listTargetFiles(t, env.dir)
 
-	compactTestHook = func(stage, volumeName string) error {
+	hook := func(stage, volumeName string) error {
 		if stage == "before-commit" {
 			return errors.New("注入的提交失败")
 		}
 		return nil
 	}
-	t.Cleanup(func() { compactTestHook = nil })
 
-	if _, err := Run(ctx, env.db, env.task, env.dir, nil, time.Now); err == nil ||
+	if _, err := runWith(ctx, env.db, env.task, env.dir, nil, time.Now, hook); err == nil ||
 		!strings.Contains(err.Error(), "注入的提交失败") {
 		t.Fatalf("期望注入错误，实际 %v", err)
 	}
@@ -1003,15 +1002,14 @@ func TestRunMergeCancelRollsBack(t *testing.T) {
 	filesBefore := listVolumeFiles(t, env.dir)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	compactTestHook = func(stage, volumeName string) error {
+	hook := func(stage, volumeName string) error {
 		if stage == "after-write" {
 			cancel()
 		}
 		return nil
 	}
-	t.Cleanup(func() { compactTestHook = nil })
 
-	if _, err := Run(ctx, env.db, env.task, env.dir, nil, time.Now); !errors.Is(err, context.Canceled) {
+	if _, err := runWith(ctx, env.db, env.task, env.dir, nil, time.Now, hook); !errors.Is(err, context.Canceled) {
 		t.Fatalf("期望取消错误，实际 %v", err)
 	}
 	assertRollbackUnchanged(t, env, fx, before, filesBefore)
@@ -1025,15 +1023,14 @@ func TestRunMergeFailureBeforeCommitKeepsOldVolumes(t *testing.T) {
 
 	before := snapshotBlockVolumes(t, env)
 	filesBefore := listVolumeFiles(t, env.dir)
-	compactTestHook = func(stage, volumeName string) error {
+	hook := func(stage, volumeName string) error {
 		if stage == "before-commit" {
 			return errors.New("注入的合并提交失败")
 		}
 		return nil
 	}
-	t.Cleanup(func() { compactTestHook = nil })
 
-	if _, err := Run(context.Background(), env.db, env.task, env.dir, nil, time.Now); err == nil ||
+	if _, err := runWith(context.Background(), env.db, env.task, env.dir, nil, time.Now, hook); err == nil ||
 		!strings.Contains(err.Error(), "注入的合并提交失败") {
 		t.Fatalf("期望注入错误，实际 %v", err)
 	}
