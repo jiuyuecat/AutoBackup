@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"testing"
+
+	"autobackup/internal/backup/incr/index"
 )
 
 // restoreCacheFixture 构造两个引用同一 blockset 的多块文件，并返回夹具、
@@ -165,5 +167,38 @@ func TestBlockStoreBlockCacheLRU(t *testing.T) {
 	s.close()
 	if _, ok := s.cached(int64(maxCachedBlocks + 15)); ok {
 		t.Fatal("close 应清空块缓存")
+	}
+}
+
+// TestBlockStoreCloseClearsVolumes 验证 close 清空卷记录（与 open/LRU 的清理对齐），
+// 且反复创建/关闭 blockStore 不会累积卷记录引用。
+func TestBlockStoreCloseClearsVolumes(t *testing.T) {
+	s := newBlockStore(t.TempDir())
+	s.volumes[1] = &index.RemoteVolume{Name: "a.dblock.zip"}
+	s.volumes[2] = &index.RemoteVolume{Name: "b.dblock.zip"}
+	if len(s.volumes) != 2 {
+		t.Fatalf("准备卷记录失败: %d", len(s.volumes))
+	}
+	s.close()
+	if len(s.volumes) != 0 {
+		t.Fatalf("close 后卷记录数 = %d, want 0", len(s.volumes))
+	}
+	// 重复关闭保持为空。
+	s.close()
+	if len(s.volumes) != 0 {
+		t.Fatalf("重复 close 后卷记录数 = %d, want 0", len(s.volumes))
+	}
+
+	// 反复创建/关闭不累积：每个新实例的卷记录都是空的。
+	for i := 0; i < 100; i++ {
+		next := newBlockStore(t.TempDir())
+		if len(next.volumes) != 0 {
+			t.Fatalf("第 %d 个新 blockStore 的卷记录非空: %d", i, len(next.volumes))
+		}
+		next.volumes[int64(i)] = &index.RemoteVolume{Name: "x.dblock.zip"}
+		next.close()
+		if len(next.volumes) != 0 {
+			t.Fatalf("第 %d 个 blockStore close 后卷记录未清空: %d", i, len(next.volumes))
+		}
 	}
 }

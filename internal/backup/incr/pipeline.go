@@ -4,8 +4,9 @@
 // 规格见 docs/DEVELOPMENT.md 第 9 节。卷格式由 volume 子包负责、索引库由
 // index 子包负责，本包只做编排，不重复实现格式细节。
 //
-// v1 串行处理变化文件，保证 dblock 写入、索引库写入与 fileset 组装始终是
-// 单写者。
+// 变化文件的切块与哈希由有界 worker 池并行完成；dblock 写入、索引库写入、
+// dindex/dlist 组装仍由单 goroutine 按路径顺序完成，保证卷内容确定且始终是
+// 单写者。worker 之间只通过带序号的 channel 传递切块结果。
 package incr
 
 import (
@@ -13,7 +14,9 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"sync"
 	"time"
 
 	"autobackup/internal/backup/incr/chunk"
@@ -68,7 +71,53 @@ func New(opts Options) *Pipeline {
 const (
 	defaultBlocksize  int64 = 1 << 20  // 1 MiB
 	defaultDblockSize int64 = 50 << 20 // 50 MiB
+
+	// maxRunWarnings 限制一次运行进入 Result.Warnings 的警告条数，与 state.Bus
+	// 的通知上限一致，避免海量跳过文件警告长期驻留运行历史。完整原文仍写入
+	// WARN 日志，不受此限制。
+	maxRunWarnings = 200
 )
+
+// 变化文件切块的并行度。包级变量只在测试中调整，用于覆盖串行/多 worker 路径；
+// 生产代码保持默认值，不修改。
+var (
+	// sealCommitAsync 控制封卷索引提交是否走后台流水线。生产恒为 true；
+	// 测试可临时置 false 得到与旧实现一致的同步串行参考实现，用于对拍。
+	sealCommitAsync = true
+
+	// sealRecordHook 仅供测试注入段B错误，生产恒为 nil。
+	sealRecordHook func(context.Context, *run, *volume.SealedVolume, *volume.SealedVolume, []core.BlockRef, map[blockKey]int64, string) ([]int64, []createdVolume, error)
+
+	// chunkDefaultWorkers 是读不到可用 CPU 数（chunkWorkerCPU 返回 0 或负数）
+	// 时，单个增量任务切块使用的默认 worker 数。
+	chunkDefaultWorkers = 4
+	// chunkWorkerCPU 返回可用 CPU 数；抽成变量便于测试注入固定值。
+	chunkWorkerCPU = runtime.NumCPU
+	// chunkMemoryBudget 是并行切块结果在内存中占用的总字节上限（按文件原始
+	// 大小保守估算）。超过该值的文件走串行流式路径，避免把整个备份读进内存。
+	chunkMemoryBudget = int64(128 << 20)
+	// chunkFileLimit 是单个文件进入并行缓冲的大小上限；更大的文件由消费端
+	// 边读边写，避免在内存里保留整份块数据。
+	chunkFileLimit = int64(64 << 20)
+)
+
+// chunkWorkerCount 返回本次处理实际启动的切块 worker 数：能读到 CPU 核数就
+// 按核数开启，读不到（<1）时用 chunkDefaultWorkers 兜底；不设固定上限，多核
+// 机器按实际核心数全部启用；最后按待处理文件数裁剪（文件很少时不启动多余
+// worker）。files<=1 时固定返回 1。
+func chunkWorkerCount(files int) int {
+	if files <= 1 {
+		return 1
+	}
+	workers := chunkWorkerCPU()
+	if workers < 1 {
+		workers = chunkDefaultWorkers
+	}
+	if workers > files {
+		workers = files
+	}
+	return workers
+}
 
 // Result 是一次增量备份的结果。
 //
@@ -105,6 +154,9 @@ func (p *Pipeline) Run(ctx context.Context, task config.Task) (Result, error) {
 
 	result, err = r.run(ctx)
 	if err != nil && !r.committed {
+		// 失败路径：先等待段B全部完成并应用结果，确保 cleanupFailure 能看到
+		// 所有已入队封卷（否则会漏掉正在后台提交的卷，留下孤儿卷/记录）。
+		r.shutdownSeals()
 		r.cleanupFailure()
 	}
 	result.Warnings = r.warnings
@@ -121,6 +173,7 @@ type blockKey struct {
 // newBlock 表示该块仍在当前未封卷的 dblock 中。
 type pendingBlock struct {
 	id       int64
+	volumeID int64 // 仅预加载的已有块：所在卷 ID，用于判断卷是否可用
 	newBlock bool
 }
 
@@ -153,8 +206,11 @@ type run struct {
 	db   *index.DB
 	lock fsutil.Lock
 
-	previous        []scan.PreviousEntry
-	previousLookups map[string]index.FileLookup
+	previous []scan.PreviousEntry
+	// unchangedKeys 在 Compare 之后、清空 previous 之前抽取：只包含未变化文件的
+	// filelookup 唯一键，供 buildFileList 按需批量回查完整记录。相比旧的
+	// previousLookups（全程常驻完整记录），它更小且只在 buildFileList 期间使用。
+	unchangedKeys   []index.FileLookupKey
 	previousFileSet *index.FileSet
 
 	// 运行前卷状态核对的结果：usableBlockVolumes 标记磁盘上确实存在的
@@ -165,17 +221,17 @@ type run struct {
 
 	current []core.Entry
 	changes scan.Changes
-	added   map[string]bool
-	changed map[string]bool
 	chunker *chunk.Chunker
+
+	// warnMu 保护 warnings 切片：切块 worker 遇到文件读取失败时也会调用 warn。
+	warnMu sync.Mutex
 
 	// 块与当前数据卷
 	blocks           map[blockKey]*pendingBlock
 	currentListItems map[string][]byte
 	writer           *volume.BlockWriter
 
-	// 已完成的变化条目
-	staged    map[string]*pendingFile
+	// 已完成的变化条目（按 Path 升序，二分查找）
 	processed []*pendingFile
 
 	// 新版本清单
@@ -195,6 +251,10 @@ type run struct {
 	activeAt   time.Time
 	activeDone int64
 
+	// 进度日志节流：记录上一次汇总时的处理数与时刻。
+	progressLoggedDone int64
+	progressLoggedAt   time.Time
+
 	uploadedBlocks int64
 	uploadedBytes  int64
 	reusedBlocks   int64
@@ -202,6 +262,46 @@ type run struct {
 	createdVolumes []createdVolume
 	committed      bool
 	warnings       []string
+
+	// sealCommit 把封卷的“索引记账”与“卷落盘”拆开，缩短封卷停顿。
+	// 段A（主 goroutine）：writer.Seal + journal.add + WriteIndexVolume +
+	// journal.add，卷文件原子改名后立即把段B任务入队并返回，让下一卷的
+	// 数据写入与段B的索引提交重叠。
+	// 段B（单一后台 goroutine，串行消费）：recordVolumes 索引事务 +
+	// journal.remove + block ID 回填 + 日志。索引库单连接只允许一个写事务，
+	// 因此段B必须串行，不能并发消费。
+	//
+	// 正确性约束：block ID 回填是硬依赖——buildFileList/ensureBlockSet 在
+	// 段B完成前不能读取未回填的 id。主流程在 buildFileList 前显式
+	// flushSeals 等待全部段B任务完成，确保 ID 回填与 createdVolumes/错误
+	// 收集对后续步骤可见。
+	sealTasks      chan *sealCommitTask
+	sealDone       chan struct{}
+	sealCtx        context.Context   // 段B事务使用的 ctx（来自 run 的 ctx）
+	sealTaskLog    []*sealCommitTask // 主 goroutine 记录入队顺序，供 flush 时按序应用结果
+	sealErr        error             // flushShutdown 后由主 goroutine 读取
+	sealStarted    bool
+	sealsProcessed bool // shutdown 幂等标志
+}
+
+// sealCommitTask 是一个封卷的段B任务：dblock/dindex 已在段A落盘并登记
+// pending，段B只负责索引事务提交。结果字段由段B goroutine 写入，主
+// goroutine 在 close(channel)+wait 后读取（happens-before 成立）。
+//
+// 注意：block ID 回填、journal.remove、createdVolumes 追加、日志与失败清理
+// 全部放在主 goroutine 的 applySealResult 中完成，避免与 processChanges
+// 的装配 goroutine 并发读写 r.blocks / r.createdVolumes。
+type sealCommitTask struct {
+	sealed    *volume.SealedVolume
+	indexVol  *volume.SealedVolume
+	blocks    []core.BlockRef
+	repoint   map[blockKey]int64 // segment A 时的 repointBlocks 快照
+	createdAt string             // 段A计算的 UTC RFC3339，避免段B并发调用注入时钟
+
+	// 段B写入：
+	blockIDs []int64
+	created  []createdVolume
+	err      error
 }
 
 // run 执行预检之后的一次完整备份。
@@ -237,7 +337,11 @@ func (r *run) run(ctx context.Context) (Result, error) {
 		Bus:        r.p.bus,
 		TaskID:     r.task.ID,
 	})
-	r.warnings = append(r.warnings, warnings...)
+	r.warnMu.Lock()
+	for _, warning := range warnings {
+		r.appendWarningLocked(warning)
+	}
+	r.warnMu.Unlock()
 	if err != nil {
 		return result, err
 	}
@@ -248,14 +352,10 @@ func (r *run) run(ctx context.Context) (Result, error) {
 	result.Bytes = r.totalSize
 
 	r.changes = scan.Compare(r.previous, entries)
-	r.added = make(map[string]bool, len(r.changes.Added))
-	for _, entry := range r.changes.Added {
-		r.added[entry.Path] = true
-	}
-	r.changed = make(map[string]bool, len(r.changes.Changed))
-	for _, entry := range r.changes.Changed {
-		r.changed[entry.Path] = true
-	}
+	// 对比完成后旧清单不再被任何流程使用（checkVolumeState 在对比前、buildFileList
+	// 改用批量回查），立即置空让 GC 回收，避免 ~99 万条精简记录常驻到 run 结束。
+	r.unchangedKeys = unchangedLookupKeys(r.previous, r.changes)
+	r.previous = nil
 
 	if len(r.changes.Added) == 0 && len(r.changes.Changed) == 0 && len(r.changes.Deleted) == 0 {
 		r.info("[%s] 无变化，跳过新版本", r.task.ID)
@@ -264,10 +364,28 @@ func (r *run) run(ctx context.Context) (Result, error) {
 		return result, nil
 	}
 
+	// 一次性预加载索引库中的全部块，建立内存去重缓存。几十万块约几十 MB，
+	// 换来运行期间零次逐块 FindBlock 查询（单连接串行是原性能瓶颈）。
+	if err := r.preloadBlocks(ctx); err != nil {
+		return result, err
+	}
+
+	// 段B后台提交器在写卷前启动；processChanges 中的每次封卷都会把段B任务
+	// 入队，立即开始下一卷的数据写入。sealCommitAsync=false 时不启动，走
+	// 与旧实现完全一致的同步串行路径（测试对拍用）。
+	if sealCommitAsync {
+		r.startSealCommitter(ctx)
+	}
+
 	if err := r.processChanges(ctx); err != nil {
 		return result, err
 	}
 	if err := r.sealCurrent(ctx); err != nil {
+		return result, err
+	}
+	// 段B的 block ID 回填是 buildFileList 的硬依赖：显式等待全部段B任务
+	// 完成，之后 createdVolumes/sealErr 都对当前 goroutine 可见。
+	if err := r.flushSeals(ctx); err != nil {
 		return result, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -376,15 +494,11 @@ func (p *Pipeline) prepare(ctx context.Context, task config.Task) (*run, error) 
 		target:             target,
 		startedAt:          p.now(),
 		db:                 db,
-		previousLookups:    make(map[string]index.FileLookup),
 		usableBlockVolumes: make(map[int64]bool),
 		repointBlocks:      make(map[blockKey]int64),
-		added:              make(map[string]bool),
-		changed:            make(map[string]bool),
 		chunker:            chunker,
 		blocks:             make(map[blockKey]*pendingBlock),
 		currentListItems:   make(map[string][]byte),
-		staged:             make(map[string]*pendingFile),
 		fileIDs:            make(map[string]int64),
 	}
 
@@ -410,6 +524,9 @@ func (p *Pipeline) prepare(ctx context.Context, task config.Task) (*run, error) 
 
 // close 释放运行资源。清理已完成（成功或失败）后调用。
 func (r *run) close() {
+	// 兜底：任何路径退出前都确保段B goroutine 退出，避免它仍在访问索引库
+	// 时被 db.Close() 打断，也避免遗留 goroutine（race/泄漏）。
+	r.shutdownSeals()
 	r.clearActive()
 	if r.lock != nil {
 		_ = r.lock.Unlock()
@@ -472,6 +589,7 @@ func (r *run) setActive(current string, force bool) {
 		BytesDone:   r.bytesDone,
 		CurrentFile: current,
 		OutputPath:  r.target,
+		StartedAt:   r.startedAt.UTC().Format(time.RFC3339),
 		// 写入目标的是上传到 dblock 的块字节（压缩前）；未变化的块不计入。
 		BytesWritten: r.uploadedBytes,
 	})
@@ -492,18 +610,134 @@ func (r *run) info(format string, args ...any) {
 	}
 }
 
+// debug 写 DEBUG 日志；Log 为 nil 时忽略。逐文件/逐块的明细用它记录，避免
+// 默认 INFO 级别下穿透到带锁的全局状态总线与 SSE。
+func (r *run) debug(format string, args ...any) {
+	if r.p.log != nil {
+		r.p.log.Debug(format, args...)
+	}
+}
+
+// 进度日志节流阈值：每处理 progressLogMinFiles 个文件或每
+// progressLogMinInterval（取先到者）打一条汇总 INFO。
+const (
+	progressLogMinFiles    int64 = 1000
+	progressLogMinInterval       = 10 * time.Second
+)
+
+// maybeLogProgress 在处理文件循环中按数量/时间双阈值打汇总 INFO；force 为
+// true 时忽略阈值，用于任务结束的终态汇总（即使不足 1000 个文件也要记录）。
+func (r *run) maybeLogProgress(force bool) {
+	since := r.procDone - r.progressLoggedDone
+	if !force && since < progressLogMinFiles &&
+		r.p.now().Sub(r.progressLoggedAt) < progressLogMinInterval {
+		return
+	}
+	r.info("[进度] 已处理 %d/%d 文件，新增 %d 块，复用 %d 块",
+		r.procDone, r.procTotal, r.uploadedBlocks, r.reusedBlocks)
+	r.progressLoggedDone = r.procDone
+	r.progressLoggedAt = r.p.now()
+}
+
+// appendWarningLocked 在写锁内追加一条警告：达到上限时丢弃最旧的一条，保留
+// 最新 maxRunWarnings 条，与 state.Bus 的环形淘汰行为一致。调用方持有 warnMu。
+func (r *run) appendWarningLocked(msg string) {
+	if len(r.warnings) < maxRunWarnings {
+		r.warnings = append(r.warnings, msg)
+		return
+	}
+	copy(r.warnings, r.warnings[1:])
+	r.warnings[len(r.warnings)-1] = msg
+}
+
 // warn 记录一条警告并写 WARN 日志。清理阶段的警告也通过它进入 Result。
+// 切块 worker 与装配 goroutine 都可能调用，warnings 的写入需加锁；logfile
+// 自身已有锁，日志与切片顺序不要求一致。Result.Warnings 最多保留最新
+// maxRunWarnings 条，但完整原文始终写 WARN 日志。
 func (r *run) warn(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
-	r.warnings = append(r.warnings, msg)
+	r.warnMu.Lock()
+	r.appendWarningLocked(msg)
+	r.warnMu.Unlock()
 	if r.p.log != nil {
 		r.p.log.Warn("%s", msg)
+	}
+	// 警告产生时即时推送到通知面板，不必等任务结束；文案简化为简短中文，
+	// 完整原始错误仍保留在 r.warnings（运行历史）与 WARN 日志中。结尾
+	// publishOutcome 会按相同文案调用 AddWarning，由 Bus 去重避免重复通知。
+	if r.p.bus != nil {
+		r.p.bus.AddWarning(SimplifySkipWarningText(r.task.ID, msg))
 	}
 }
 
 // sortEntriesByPath 按 Path 升序排列，供串行处理与清单生成使用。
 func sortEntriesByPath(entries []core.Entry) {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+}
+
+// unchangedLookupKeys 从变更前清单中抽取“未变化文件”的完整 filelookup 键。
+//
+// 用 Added/Changed/Deleted（变化条目通常远少于总量）建小 Map，再对 previous
+// 一次线性过滤，挑出未变化的条目。返回的键按 Path 升序，供 buildFileList 批量
+// 回查；只含四个小字段，相比保存完整 FileLookup（含 MetaJSON 等）内存显著降低，
+// 且对比后 previous 可立即释放。
+func unchangedLookupKeys(previous []scan.PreviousEntry, changes scan.Changes) []index.FileLookupKey {
+	addedChanged := make(map[string]struct{}, len(changes.Added)+len(changes.Changed))
+	for _, e := range changes.Added {
+		addedChanged[e.Path] = struct{}{}
+	}
+	for _, e := range changes.Changed {
+		addedChanged[e.Path] = struct{}{}
+	}
+	deleted := make(map[string]struct{}, len(changes.Deleted))
+	for _, e := range changes.Deleted {
+		deleted[e.Path] = struct{}{}
+	}
+	keys := make([]index.FileLookupKey, 0, len(previous))
+	for _, e := range previous {
+		if _, ok := addedChanged[e.Path]; ok {
+			continue
+		}
+		if _, ok := deleted[e.Path]; ok {
+			continue
+		}
+		keys = append(keys, index.FileLookupKey{
+			Path: e.Path, Type: e.Type, BlocksetID: e.BlocksetID, MetaHash: e.MetaHash,
+		})
+	}
+	return keys
+}
+
+// findProcessed 在 r.processed（按 Path 升序）中二分查找路径，返回对应条目；
+// 不存在返回 nil。processChanges 只把“变化且处理成功”的条目 append 进来，
+// 因此该函数天然排除了读取失败被跳过的文件，语义与旧的 staged map 一致。
+func (r *run) findProcessed(path string) *pendingFile {
+	i := sort.Search(len(r.processed), func(i int) bool {
+		return r.processed[i].entry.Path >= path
+	})
+	if i < len(r.processed) && r.processed[i].entry.Path == path {
+		return r.processed[i]
+	}
+	return nil
+}
+
+// entryPathAtLeast 返回一个断言函数，判断 entries[i].Path >= path，供 sort.Search 使用。
+func entryPathAtLeast(entries []core.Entry, path string) func(int) bool {
+	return func(i int) bool { return entries[i].Path >= path }
+}
+
+// isChangedPath 判断路径是否属于本次的变化条目（Added 或 Changed）。
+// 两个切片由 Compare 的归并输出保证按 Path 升序，故可二分查找。
+// 语义等价于旧的 r.added[path] || r.changed[path]：标记所有变化文件，
+// 包括读取失败被跳过的；调用方据此把“变化但未处理成功”的文件排除在新版本外。
+func (r *run) isChangedPath(path string) bool {
+	for _, entries := range [][]core.Entry{r.changes.Added, r.changes.Changed} {
+		i := sort.Search(len(entries), entryPathAtLeast(entries, path))
+		if i < len(entries) && entries[i].Path == path {
+			return true
+		}
+	}
+	return false
 }
 
 // formatElapsed 与全量引擎一致：>=1h 用 h、>=1m 用 m、否则用 s，两位小数。

@@ -746,7 +746,7 @@ function finishMockRepair(id: string, cancelled: boolean): void {
       recovered_blocks: 0,
       unrecovered_blocks: 0,
       unrecoverable_files: [],
-      warnings: [],
+      warnings: ["读取源文件 world/session.lock 失败: 读取文件 D:\\plot\\world\\session.lock 失败: read D:\\plot\\world\\session.lock: The process cannot access the file because another process has locked a portion of the file."],
       errors: [],
     }
   }
@@ -806,6 +806,8 @@ function beginRun(id: string): void {
     read_speed: 0,
     write_speed: 0,
     output_path: outputPath(task),
+    // 用任务实际启动时刻，前端据此计算累积平均 ETA。
+    started_at: new Date().toISOString(),
   })
   appendLog('INFO', `[扫描] 正在统计文件: ${task.source_path}`)
   const interval = setInterval(() => tickRun(id), 700)
@@ -1357,6 +1359,18 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
+  if (path === '/api/notifications/clear') {
+    if (method !== 'POST') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    warningBuffer.length = 0
+    message = ''
+    errorCount = 0
+    broadcast()
+    sendJSON(res, 200, { ok: true })
+    return
+  }
   if (path === '/api/logs') {
     if (method !== 'GET') {
       sendError(res, 405, 'method not allowed')
@@ -1472,6 +1486,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
         network_rx_speed: Math.round((2.4 + 1.2 * Math.sin(stamp / 4)) * 1024 ** 2),
         network_tx_speed: Math.round((0.6 + 0.4 * Math.sin(stamp / 6)) * 1024 ** 2),
         read_speed: Math.round(Math.max(0, Math.sin(stamp / 17)) * 6 * 1024 ** 2),
+        write_speed: Math.round(Math.max(0, Math.sin(stamp / 17 + 1)) * 3 * 1024 ** 2),
       }
     })
     sendJSON(res, 200, {

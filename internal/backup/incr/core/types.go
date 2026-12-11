@@ -20,11 +20,11 @@ const (
 )
 
 // Entry 是扫描结果中的一个条目（文件、目录或符号链接）。
-// Meta 保存平台元数据；MetaJSON/MetaHash 是写入清单与索引库使用的规范化形式。
+// Meta 保存平台元数据；MetaHash 是其规范化 JSON 的哈希，用于变化检测。
+// MetaJSON 不随条目常驻：写索引库时由 Meta 现场调用 MetaJSON 重建。
 type Entry struct {
 	Path     string // 相对路径，'/' 分隔，不含前导分隔符
 	Meta     fsutil.Meta
-	MetaJSON string
 	MetaHash string
 }
 

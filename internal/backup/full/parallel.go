@@ -16,14 +16,19 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"autobackup/internal/fsutil"
 )
 
 // 并行压缩的固定参数。包级变量只用于测试把预算/阈值调小以覆盖串行与分批
 // 路径，生产代码不修改。
 var (
-	// compressWorkers 是单次全量任务内的压缩 worker 数，与 CPU 核数一致；
-	// 多个任务同时运行时各自使用全部槽位（CPU 由操作系统调度分摊）。
-	compressWorkers = runtime.NumCPU()
+	// compressWorkerCPU 返回可用 CPU 数；抽成变量便于测试注入固定值。按核数
+	// 开启 worker，不设固定上限，多核机器按实际核心数全部启用。
+	compressWorkerCPU = runtime.NumCPU
+	// compressDefaultWorkers 是读不到可用 CPU 数（compressWorkerCPU 返回 0 或
+	// 负数）时，单次全量任务压缩使用的默认 worker 数。
+	compressDefaultWorkers = 4
 	// compressBudget 是单个任务内等待写入 zip 的压缩数据总预算（按原始
 	// 大小保守估算）。
 	compressBudget = int64(128 << 20)
@@ -108,11 +113,15 @@ func needsSerialCompression(entry *fileEntry) bool {
 	return entry.info.Size() > compressFileLimit
 }
 
+// compressionWorkerCount 返回单次全量任务启动的压缩 worker 数：能读到 CPU
+// 核数就按核数开启，读不到（<1）时用 compressDefaultWorkers 兜底。不设固定
+// 上限；多个任务同时运行时各自使用全部槽位（CPU 由操作系统调度分摊）。
 func compressionWorkerCount() int {
-	if compressWorkers < 1 {
-		return 1
+	workers := compressWorkerCPU()
+	if workers < 1 {
+		workers = compressDefaultWorkers
 	}
-	return compressWorkers
+	return workers
 }
 
 // compressEntry 读取并压缩单个文件，结果保存在内存中。打开失败返回 skip
@@ -142,9 +151,17 @@ func compressEntry(ctx context.Context, index int, entry fileEntry, level int, r
 		_ = fw.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			res.err = ctxErr
-		} else {
-			res.err = fmt.Errorf("读取文件 %s 失败: %w", entry.relPath, err)
+			return res
 		}
+		// Windows 上 os.Open 可以成功，但其他进程独占锁住文件时读取会报
+		// ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION。这类文件与打开失败
+		// 一样跳过，避免单个被占用文件导致整个备份任务失败。
+		if fsutil.IsFileBusy(err) {
+			res.skip = true
+			res.warning = fmt.Sprintf("跳过文件 %s: %v", entry.relPath, err)
+			return res
+		}
+		res.err = fmt.Errorf("读取文件 %s 失败: %w", entry.relPath, err)
 		return res
 	}
 	if err := fw.Close(); err != nil {

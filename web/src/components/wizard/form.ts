@@ -85,8 +85,8 @@ export function emptyForm(): TaskForm {
     exclude: [],
     exclude_dirs: [],
     schedule_mode: 'fixed',
-    schedule_time: '02:00',
-    schedule_times: ['02:00'],
+    schedule_time: '',
+    schedule_times: [],
     interval_value: 6,
     interval_unit: 'h',
     days: [...ALL_DAYS],
@@ -112,12 +112,12 @@ function parseSchedule(schedule: string): {
   if (interval) {
     return {
       mode: 'interval',
-      times: ['02:00'],
+      times: [],
       value: Number(interval[1]),
       unit: interval[2] as IntervalUnit,
     }
   }
-  return { mode: 'fixed', times: ['02:00'], value: 6, unit: 'h' }
+  return { mode: 'fixed', times: [], value: 6, unit: 'h' }
 }
 
 function parseDays(value: string): string[] {
@@ -157,7 +157,7 @@ export function formFromTask(task: TaskDTO): TaskForm {
       .filter((f) => f.kind === 'exclude_dir')
       .map((f) => f.pattern),
     schedule_mode: schedule.mode,
-    schedule_time: schedule.times[0] ?? '02:00',
+    schedule_time: schedule.times[0] ?? '',
     schedule_times: schedule.times,
     interval_value: schedule.value,
     interval_unit: schedule.unit,

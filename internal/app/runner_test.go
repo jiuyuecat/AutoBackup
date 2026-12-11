@@ -51,11 +51,17 @@ func TestPublishOutcomeToBus(t *testing.T) {
 	if snap.Message != "[task-a] 完成 — /backup/task-a.zip" {
 		t.Fatalf("message = %q", snap.Message)
 	}
-	if snap.WarningCount != 1 || snap.ErrorCount != 0 {
-		t.Fatalf("counts = %d/%d, want 0/1", snap.ErrorCount, snap.WarningCount)
+	// warningCount 等于列表条数：流式警告 [task-a] skip x 与结束摘要各一条。
+	if snap.WarningCount != 2 || snap.ErrorCount != 0 {
+		t.Fatalf("counts = %d/%d, want 0/2", snap.ErrorCount, snap.WarningCount)
 	}
-	if len(snap.Warnings) != 1 || snap.Warnings[0] != "[task-a] skip x" {
+	if len(snap.Warnings) != 2 || snap.Warnings[0] != "[task-a] skip x" {
 		t.Fatalf("warnings = %v", snap.Warnings)
+	}
+	// 流式警告与结束摘要都按内容去重：相同输入重复调用不会再来一条。
+	runner.publishOutcome(task, "done", "/backup/task-a.zip", []string{"skip x"}, nil)
+	if snap = bus.Snapshot(); len(snap.Warnings) != 2 {
+		t.Fatalf("相同警告与摘要重复调用不应追加: %v", snap.Warnings)
 	}
 
 	runner.publishOutcome(task, "error", "", nil, os.ErrPermission)

@@ -82,24 +82,44 @@ func (q *Queries) count(ctx context.Context, query string, arg any, what string)
 	return n, nil
 }
 
-// ListAllBlocks 返回全部块记录，按 id 升序。
-func (q *Queries) ListAllBlocks(ctx context.Context) ([]Block, error) {
+// StreamAllBlocks 逐行回调全部块记录，按 id 升序。
+//
+// 与 ListAllBlocks 相比，它不在内存中累积 []Block：调用方可以在回调中边读
+// 边填充自己的结构（例如预加载用的 map），消除“先建大 slice 再建 map”造成
+// 的瞬时内存翻倍。fn 返回的 error 会原样中止遍历并向上传递；回调期间不要
+// 在同一连接池上发起其它查询（本库限制为单连接，事务期间尤其如此）。
+func (q *Queries) StreamAllBlocks(ctx context.Context, fn func(*Block) error) error {
 	rows, err := q.q.QueryContext(ctx, `SELECT `+blockColumns+` FROM block ORDER BY id`)
 	if err != nil {
-		return nil, fmt.Errorf("查询全部块记录失败: %w", err)
+		return fmt.Errorf("查询全部块记录失败: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
-	blocks := make([]Block, 0)
 	for rows.Next() {
 		b, err := scanBlock(rows)
 		if err != nil {
-			return nil, fmt.Errorf("读取全部块记录失败: %w", err)
+			return fmt.Errorf("读取全部块记录失败: %w", err)
 		}
-		blocks = append(blocks, *b)
+		if err := fn(b); err != nil {
+			return err
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("读取全部块记录失败: %w", err)
+		return fmt.Errorf("读取全部块记录失败: %w", err)
+	}
+	return nil
+}
+
+// ListAllBlocks 返回全部块记录，按 id 升序。
+//
+// 保留给需要完整切片的调用方；追求低内存峰值时改用 StreamAllBlocks。
+func (q *Queries) ListAllBlocks(ctx context.Context) ([]Block, error) {
+	blocks := make([]Block, 0)
+	if err := q.StreamAllBlocks(ctx, func(b *Block) error {
+		blocks = append(blocks, *b)
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return blocks, nil
 }

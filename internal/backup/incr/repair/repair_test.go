@@ -19,7 +19,17 @@ import (
 	"autobackup/internal/backup/incr/verifytest"
 	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
+	"autobackup/internal/logfile"
 )
+
+// warnSink 捕获 WARN 日志，用于校验原始完整错误仍保留在日志里。
+type warnSink struct{ lines []string }
+
+func (s *warnSink) AddLog(_, level, msg string) {
+	if level == "warn" {
+		s.lines = append(s.lines, msg)
+	}
+}
 
 func repairTestTask(root, source, target string) config.Task {
 	return config.Task{
@@ -757,5 +767,36 @@ func TestRepairReportsUnrepairableManifest(t *testing.T) {
 	if len(second.Errors) != 1 || len(second.UnrepairableVolumes) != 1 {
 		t.Fatalf("第二次运行应只报一次 manifest 问题: errors=%v unrepairable=%v",
 			second.Errors, second.UnrepairableVolumes)
+	}
+}
+
+// TestWarnSimplifiesReportButKeepsRawLog 验证 warn 对“读取源文件…失败”这类
+// IO 警告：报告里只保留中文短因（RepairDialog 读到的是干净文案），而完整
+// 原始错误（绝对路径 + 英文）仍写入 WARN 日志供排障；业务警告保持原文。
+func TestWarnSimplifiesReportButKeepsRawLog(t *testing.T) {
+	sink := &warnSink{}
+	logger, err := logfile.Open(logfile.Options{Dir: t.TempDir(), Level: "warn", Sink: sink})
+	if err != nil {
+		t.Fatalf("创建日志失败: %v", err)
+	}
+	defer func() { _ = logger.Close() }()
+
+	r := &runner{opts: Options{Log: logger}}
+	const raw = `读取源文件 world/session.lock 失败: 读取文件 D:\plot\world\session.lock 失败: read D:\plot\world\session.lock: The process cannot access the file because another process has locked a portion of the file.`
+	r.warn("%s", raw)
+	r.warn("仅校验模式：没有修改任何卷或索引库")
+
+	if len(r.reportWarnings) != 2 {
+		t.Fatalf("报告警告数 = %d，期望 2: %v", len(r.reportWarnings), r.reportWarnings)
+	}
+	if got := r.reportWarnings[0]; got != "跳过 session.lock：文件被其他程序占用" {
+		t.Errorf("报告里的 IO 警告 = %q，期望简化短因", got)
+	}
+	if got := r.reportWarnings[1]; got != "仅校验模式：没有修改任何卷或索引库" {
+		t.Errorf("业务警告不应被简化: %q", got)
+	}
+	// 完整原文必须留在 WARN 日志，不能从排障链路丢失。
+	if len(sink.lines) != 2 || sink.lines[0] != raw {
+		t.Errorf("WARN 日志未保留完整原文: %v", sink.lines)
 	}
 }

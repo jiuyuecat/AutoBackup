@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"autobackup/internal/backup/incr"
 	"autobackup/internal/backup/incr/orphan"
 	"autobackup/internal/backup/incr/rebuild"
 	"autobackup/internal/backup/incr/repair"
@@ -747,7 +748,11 @@ func (m *Manager) publishOutcome(job Job, status Status, errText string, errorCo
 		if strings.TrimSpace(warning) == "" {
 			continue
 		}
-		prefixed = append(prefixed, fmt.Sprintf("[修复] %s", warning))
+		// IO 类警告（例如“读取源文件 x 失败: read ABS: 英文原文”）统一简化
+		// 为“跳过 <文件名>：<中文短因>”，与备份/扫描通知保持一致；业务类
+		// 警告（块序列校验失败等）由 WarningText 保留原文。报告里已简化过
+		// 的文案再次调用是幂等的，不会误伤。
+		prefixed = append(prefixed, "[修复] "+incr.SimplifyRepairWarningText(warning))
 	}
 
 	message := fmt.Sprintf("[修复] 作业 %s 完成", job.ID)

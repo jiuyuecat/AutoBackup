@@ -134,12 +134,13 @@ func (r *backupRunner) publishOutcome(task config.Task, status, output string, w
 	if r.bus == nil {
 		return
 	}
-	prefixed := make([]string, 0, len(warnings))
+	// 流式警告已在引擎产生时通过 Bus.AddWarning 推送；这里再次 AddWarning 同样的
+	// 中文短文案会被 Bus 按内容去重，不会重复弹通知，同时兼容尚未接线的警告来源。
 	for _, warning := range warnings {
 		if strings.TrimSpace(warning) == "" {
 			continue
 		}
-		prefixed = append(prefixed, fmt.Sprintf("[%s] %s", task.ID, warning))
+		r.bus.AddWarning(fsutil.WarningText(task.ID, warning))
 	}
 
 	message := fmt.Sprintf("[%s] 完成", task.ID)
@@ -159,7 +160,8 @@ func (r *backupRunner) publishOutcome(task config.Task, status, output string, w
 	if runErr != nil && status == "error" {
 		errorCount = 1
 	}
-	r.bus.PublishResult(message, prefixed, errorCount)
+	// 警告已由 AddWarning 追加；PublishResult 传 nil 避免重复，只写摘要与计数。
+	r.bus.PublishResult(message, nil, errorCount)
 }
 
 // cleanupFullTasks 在启动时对全量任务执行残留 .tmp 与 keep_count 清理。

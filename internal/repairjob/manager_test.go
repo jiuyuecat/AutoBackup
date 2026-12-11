@@ -400,13 +400,58 @@ func TestPublishOutcomeToBus(t *testing.T) {
 	}
 
 	snap := h.bus.Snapshot()
-	if snap.WarningCount != 1 || snap.ErrorCount != 1 {
-		t.Fatalf("Bus 计数 = %d/%d, 期望 1/1", snap.ErrorCount, snap.WarningCount)
+	// warningCount 等于列表条数：警告 [修复] w1 与结束摘要各一条。
+	if snap.WarningCount != 2 || snap.ErrorCount != 1 {
+		t.Fatalf("Bus 计数 = %d/%d, 期望 1/2", snap.ErrorCount, snap.WarningCount)
 	}
-	if len(snap.Warnings) != 1 || snap.Warnings[0] != "[修复] w1" {
+	if len(snap.Warnings) != 2 || snap.Warnings[0] != "[修复] w1" || snap.Warnings[1] != snap.Message {
 		t.Fatalf("Bus warnings = %v", snap.Warnings)
 	}
 	if !strings.Contains(snap.Message, "失败") || !strings.Contains(snap.Message, "bad volume") {
 		t.Fatalf("Bus message = %q", snap.Message)
+	}
+}
+
+// TestPublishOutcomeSimplifiesWarningText 验证右下角通知里的英文重复路径被
+// 折叠为一句中文短因；业务警告保持原文；两者都带 [修复] 前缀。
+func TestPublishOutcomeSimplifiesWarningText(t *testing.T) {
+	const raw = `读取源文件 world/session.lock 失败: 读取文件 D:\plot\world\session.lock 失败: read D:\plot\world\session.lock: The process cannot access the file because another process has locked a portion of the file.`
+	h := newRepairjobHarness(t)
+	h.task("inc-task", config.TaskTypeIncremental)
+	m := h.manager(func(context.Context, repair.Options) (repair.Report, error) {
+		return repair.Report{
+			Warnings: []string{raw, "仅校验模式：没有修改任何卷或索引库"},
+		}, nil
+	})
+	startRepairjobManager(t, m)
+
+	job, err := m.Submit("inc-task", ModeVerify)
+	if err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	waitRepairjob(t, m, job.ID)
+
+	snap := h.bus.Snapshot()
+	want := []string{
+		"[修复] 跳过 session.lock：文件被其他程序占用",
+		"[修复] 仅校验模式：没有修改任何卷或索引库",
+	}
+	if len(snap.Warnings) != len(want)+1 {
+		t.Fatalf("Bus warnings = %v，期望 %v 加一条结束摘要", snap.Warnings, want)
+	}
+	for i := range want {
+		if snap.Warnings[i] != want[i] {
+			t.Errorf("warning[%d] = %q, want %q", i, snap.Warnings[i], want[i])
+		}
+	}
+	// 结束摘要也进入通知列表（最后一条），仅校验前缀即可。
+	if !strings.Contains(snap.Warnings[len(snap.Warnings)-1], "完成") {
+		t.Errorf("摘要应进入通知列表: %q", snap.Warnings[len(snap.Warnings)-1])
+	}
+
+	// job.Warnings 与 Report.Warnings 是排障历史，应保留原始完整文案。
+	done, _ := m.Get(job.ID)
+	if len(done.Warnings) != 2 || done.Warnings[0] != raw {
+		t.Errorf("作业历史警告应保留原文: %v", done.Warnings)
 	}
 }

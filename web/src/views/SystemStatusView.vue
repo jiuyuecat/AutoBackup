@@ -7,7 +7,9 @@ import { fetchSystemStatus } from '../api/client'
 import type { ActiveProgress, SystemHistoryPoint, SystemStatus } from '../api/types'
 import { messageOf, useAppStore } from '../stores/app'
 import {
+  estimateETA,
   formatBytes,
+  formatCoarseETA,
   formatSpeed,
   phaseLabel,
   progressPercent,
@@ -28,6 +30,7 @@ interface HistorySample {
   processMemory: number | null
   heapAlloc: number | null
   readSpeed: number | null
+  writeSpeed: number | null
   networkRx: number | null
   networkTx: number | null
 }
@@ -88,6 +91,10 @@ const currentReadSpeed = computed(() =>
   activeTasks.value.reduce((sum, item) => sum + (Number(item.read_speed) || 0), 0),
 )
 
+const currentWriteSpeed = computed(() =>
+  activeTasks.value.reduce((sum, item) => sum + (Number(item.write_speed) || 0), 0),
+)
+
 const latestSample = computed<HistorySample | null>(() => {
   const list = history.value
   return list.length > 0 ? list[list.length - 1] : null
@@ -100,13 +107,16 @@ const visibleHistory = computed(() => {
   return list.filter((item) => item.time >= start)
 })
 
-const averageRead = computed(() => {
+function averageOf(pick: (sample: HistorySample) => number | null): number {
   const values = visibleHistory.value
-    .map((item) => item.readSpeed)
+    .map(pick)
     .filter((value): value is number => value !== null)
   if (values.length === 0) return 0
   return values.reduce((sum, value) => sum + value, 0) / values.length
-})
+}
+
+const averageRead = computed(() => averageOf((sample) => sample.readSpeed))
+const averageWrite = computed(() => averageOf((sample) => sample.writeSpeed))
 
 function pointsOf(pick: (sample: HistorySample) => number | null): ChartPoint[] {
   return visibleHistory.value.map((sample) => ({ time: sample.time, value: pick(sample) }))
@@ -140,12 +150,18 @@ const memorySeries = computed<ChartSeries[]>(() => [
   },
 ])
 
-const readSeries = computed<ChartSeries[]>(() => [
+const diskSeries = computed<ChartSeries[]>(() => [
   {
-    label: '源读取',
+    label: '读取',
     color: 'var(--warn)',
-    fill: true,
+    fill: false,
     points: pointsOf((sample) => sample.readSpeed),
+  },
+  {
+    label: '写入',
+    color: 'var(--accent)',
+    fill: false,
+    points: pointsOf((sample) => sample.writeSpeed),
   },
 ])
 
@@ -242,6 +258,19 @@ function percentOf(item: ActiveProgress): number {
   return progressPercent(item.bytes_done, item.bytes_total)
 }
 
+/** 与主页任务列表共用同一套累积平均 ETA；started_at 缺失时显示“计算中”。 */
+function etaOf(item: ActiveProgress): string {
+  const seconds = estimateETA(
+    item.started_at,
+    item.bytes_done,
+    item.bytes_total,
+    item.files_done,
+    item.files_total,
+    Date.now(),
+  )
+  return seconds === null ? '计算中' : formatCoarseETA(seconds)
+}
+
 function filesDone(item: ActiveProgress): number {
   return Number(item.files_done) || 0
 }
@@ -289,6 +318,7 @@ function historyPointOf(point: SystemHistoryPoint): HistorySample {
     processMemory: point.process_memory > 0 ? point.process_memory : null,
     heapAlloc: point.heap_alloc > 0 ? point.heap_alloc : null,
     readSpeed: Number.isFinite(point.read_speed) ? point.read_speed : null,
+    writeSpeed: Number.isFinite(point.write_speed) ? point.write_speed : null,
     networkRx: Number.isFinite(point.network_rx_speed) ? point.network_rx_speed : null,
     networkTx: Number.isFinite(point.network_tx_speed) ? point.network_tx_speed : null,
   }
@@ -389,6 +419,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="sys-active-speed">
               读 {{ formatSpeed(item.read_speed) }} · 写 {{ formatSpeed(item.write_speed) }}
+              <span class="sys-active-eta">· 剩余 {{ etaOf(item) }}</span>
             </div>
             <div class="sys-active-file">当前文件：{{ item.current_file || '—' }}</div>
           </article>
@@ -519,23 +550,29 @@ onBeforeUnmount(() => {
 
       <article class="card sys-hw-card sys-read-card">
         <div class="sys-hw-head">
-          <h2><AppIcon name="pulse" :size="15" /> 源读取</h2>
+          <h2><AppIcon name="pulse" :size="15" /> 磁盘速度</h2>
           <span class="hint">当前备份任务</span>
         </div>
         <div class="sys-hw-metrics">
           <span class="sys-metric">
             <span class="sys-dot dot-warn"></span>
-            <span>当前</span>
-            <strong>{{ formatSpeed(latestSample?.readSpeed ?? currentReadSpeed) }}</strong>
+            <span>读取</span>
+            <strong>
+              当前 {{ formatSpeed(latestSample?.readSpeed ?? currentReadSpeed) }} ·
+              平均 {{ formatSpeed(averageRead) }}
+            </strong>
           </span>
           <span class="sys-metric">
-            <span class="sys-dot dot-muted"></span>
-            <span>平均</span>
-            <strong>{{ formatSpeed(averageRead) }}</strong>
+            <span class="sys-dot dot-accent"></span>
+            <span>写入</span>
+            <strong>
+              当前 {{ formatSpeed(latestSample?.writeSpeed ?? currentWriteSpeed) }} ·
+              平均 {{ formatSpeed(averageWrite) }}
+            </strong>
           </span>
         </div>
         <StatusChart
-          :series="readSeries"
+          :series="diskSeries"
           :window-ms="historyWindowMs"
           :min-max="1024"
           :format-value="formatSpeed"
@@ -710,6 +747,11 @@ onBeforeUnmount(() => {
   margin-top: 5px;
   color: var(--ok);
   font-size: 10.5px;
+}
+
+.sys-active-eta {
+  color: var(--accent-2);
+  font-weight: 600;
 }
 
 .sys-active-file {

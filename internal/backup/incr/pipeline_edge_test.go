@@ -414,8 +414,7 @@ func TestPipelineLogs(t *testing.T) {
 	content := string(data)
 	for _, want := range []string{
 		"[扫描] 正在统计文件",
-		"[切块] a.txt",
-		"[去重] 新块 1, 复用 0",
+		"[进度] 已处理 1/1 文件，新增 1 块，复用 0 块",
 		"[写卷] ",
 		".dblock.zip",
 		"[" + task.ID + "] 完成 — 1 files",
@@ -423,6 +422,12 @@ func TestPipelineLogs(t *testing.T) {
 	} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("日志缺少 %q\n日志内容:\n%s", want, content)
+		}
+	}
+	// 逐文件/逐块明细已降为 DEBUG，默认 INFO 级别下不应再出现。
+	for _, unwanted := range []string{"[切块] a.txt", "[去重] 新块 1, 复用 0"} {
+		if strings.Contains(content, unwanted) {
+			t.Fatalf("默认 INFO 级别不应出现明细 %q\n日志内容:\n%s", unwanted, content)
 		}
 	}
 }

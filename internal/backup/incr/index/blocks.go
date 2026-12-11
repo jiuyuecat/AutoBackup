@@ -10,13 +10,21 @@ import (
 
 // --------------------------------- blockset ---------------------------------
 
+// commitFileSet 热路径上复用的 SQL。提取为常量，供普通 DAO 与预编译语句共用，
+// 保证两者语义完全一致。
+const (
+	sqlFindBlockSet        = `SELECT id, length, full_hash FROM blockset WHERE full_hash = ? AND length = ?`
+	sqlInsertBlockSet      = `INSERT INTO blockset (length, full_hash) VALUES (?, ?)`
+	sqlInsertBlockSetEntry = `INSERT INTO blocksetentry (blockset_id, idx, block_id) VALUES (?, ?, ?)`
+	sqlInsertBlockListHash = `INSERT INTO blocklisthash (blockset_id, idx, hash) VALUES (?, ?, ?)`
+)
+
 // InsertBlockSet 写入块序列并回填 ID。(full_hash, length) 唯一。
 func (q *Queries) InsertBlockSet(ctx context.Context, bs *BlockSet) error {
 	if bs == nil {
 		return errors.New("块序列记录不能为空")
 	}
-	res, err := q.q.ExecContext(ctx, `INSERT INTO blockset (length, full_hash) VALUES (?, ?)`,
-		bs.Length, bs.FullHash)
+	res, err := q.q.ExecContext(ctx, sqlInsertBlockSet, bs.Length, bs.FullHash)
 	if err != nil {
 		return fmt.Errorf("写入块序列 %q 失败: %w", bs.FullHash, err)
 	}
@@ -30,8 +38,10 @@ func (q *Queries) InsertBlockSet(ctx context.Context, bs *BlockSet) error {
 
 // FindBlockSet 按 (full_hash, length) 查找块序列；不存在时返回 ErrNotFound。
 func (q *Queries) FindBlockSet(ctx context.Context, fullHash string, length int64) (*BlockSet, error) {
-	row := q.q.QueryRowContext(ctx, `SELECT id, length, full_hash FROM blockset
-		WHERE full_hash = ? AND length = ?`, fullHash, length)
+	if findBlockSetHook != nil {
+		findBlockSetHook()
+	}
+	row := q.q.QueryRowContext(ctx, sqlFindBlockSet, fullHash, length)
 	bs, err := scanBlockSet(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("块序列 %q（长度 %d）: %w", fullHash, length, ErrNotFound)
@@ -40,6 +50,72 @@ func (q *Queries) FindBlockSet(ctx context.Context, fullHash string, length int6
 		return nil, fmt.Errorf("查询块序列 %q 失败: %w", fullHash, err)
 	}
 	return bs, nil
+}
+
+// ListBlockSetsByKeys 一次 IN 查询批量取回匹配 (full_hash, length) 的块序列，
+// 返回以二元组为键的 map。这与 blockset 的唯一键语义完全一致。
+//
+// 每批最多 batchQueryLimit 组，重复 key 会被去重；keys 为空时返回空 map。
+// 未命中的 key 不会出现在结果中，调用方按 FindBlockSet 的 ErrNotFound 语义
+// 处理。结果指针只在本批查询生命周期内有效。
+func (q *Queries) ListBlockSetsByKeys(ctx context.Context, keys []BlockSetKey) (map[BlockSetKey]*BlockSet, error) {
+	out := make(map[BlockSetKey]*BlockSet, len(keys))
+	unique := uniqueBlockSetKeys(keys)
+	for start := 0; start < len(unique); start += batchQueryLimit {
+		end := start + batchQueryLimit
+		if end > len(unique) {
+			end = len(unique)
+		}
+		if err := q.loadBlockSetsByKeys(ctx, unique[start:end], out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (q *Queries) loadBlockSetsByKeys(ctx context.Context, keys []BlockSetKey, out map[BlockSetKey]*BlockSet) error {
+	var b strings.Builder
+	b.WriteString(`SELECT id, length, full_hash FROM blockset WHERE (full_hash, length) IN (`)
+	args := make([]any, 0, len(keys)*2)
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`(?, ?)`)
+		args = append(args, k.FullHash, k.Length)
+	}
+	b.WriteByte(')')
+
+	rows, err := q.q.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return fmt.Errorf("批量查询块序列失败: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		bs, err := scanBlockSet(rows)
+		if err != nil {
+			return fmt.Errorf("读取批量块序列失败: %w", err)
+		}
+		out[bs.Key()] = bs
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("读取批量块序列失败: %w", err)
+	}
+	return nil
+}
+
+// uniqueBlockSetKeys 去重并保持首次出现的顺序，便于按批切片。
+func uniqueBlockSetKeys(keys []BlockSetKey) []BlockSetKey {
+	seen := make(map[BlockSetKey]struct{}, len(keys))
+	unique := make([]BlockSetKey, 0, len(keys))
+	for _, k := range keys {
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		unique = append(unique, k)
+	}
+	return unique
 }
 
 // GetBlockSet 按 ID 读取块序列；不存在时返回 ErrNotFound。
@@ -67,10 +143,33 @@ func scanBlockSet(scanner interface{ Scan(dest ...any) error }) (*BlockSet, erro
 
 // InsertBlockSetEntry 写入块序列中第 idx 个块（idx 从 0 开始）。
 func (q *Queries) InsertBlockSetEntry(ctx context.Context, blocksetID int64, idx int, blockID int64) error {
-	_, err := q.q.ExecContext(ctx, `INSERT INTO blocksetentry (blockset_id, idx, block_id)
-		VALUES (?, ?, ?)`, blocksetID, idx, blockID)
+	_, err := q.q.ExecContext(ctx, sqlInsertBlockSetEntry, blocksetID, idx, blockID)
 	if err != nil {
 		return fmt.Errorf("写入块序列 %d 的第 %d 个块失败: %w", blocksetID, idx, err)
+	}
+	return nil
+}
+
+// InsertBlockSetEntries 批量写入一个 blockset 的全部数据块，每批最多
+// batchInsertLimit 组。调用方应保证 entries 已按 idx 升序且无重复 idx。
+// 空列表直接返回 nil；需原子性时调用方应先 Begin 事务。
+func (q *Queries) InsertBlockSetEntries(ctx context.Context, entries []BlockSetEntry) error {
+	for start := 0; start < len(entries); start += batchInsertLimit {
+		end := start + batchInsertLimit
+		if end > len(entries) {
+			end = len(entries)
+		}
+		batch := entries[start:end]
+		values := make([]string, len(batch))
+		args := make([]any, 0, len(batch)*3)
+		for i, e := range batch {
+			values[i] = `(?, ?, ?)`
+			args = append(args, e.BlockSetID, e.Idx, e.BlockID)
+		}
+		query := `INSERT INTO blocksetentry (blockset_id, idx, block_id) VALUES ` + strings.Join(values, ",")
+		if _, err := q.q.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("批量写入 %d 个块序列条目失败: %w", len(batch), err)
+		}
 	}
 	return nil
 }
@@ -102,10 +201,33 @@ func (q *Queries) ListBlockSetEntries(ctx context.Context, blocksetID int64) ([]
 
 // InsertBlockListHash 记录 blockset 第 idx 个 blocklist 块的哈希。
 func (q *Queries) InsertBlockListHash(ctx context.Context, blocksetID int64, idx int, hash string) error {
-	_, err := q.q.ExecContext(ctx, `INSERT INTO blocklisthash (blockset_id, idx, hash)
-		VALUES (?, ?, ?)`, blocksetID, idx, hash)
+	_, err := q.q.ExecContext(ctx, sqlInsertBlockListHash, blocksetID, idx, hash)
 	if err != nil {
 		return fmt.Errorf("写入块序列 %d 的第 %d 个 blocklist 哈希失败: %w", blocksetID, idx, err)
+	}
+	return nil
+}
+
+// InsertBlockListHashes 批量写入一个 blockset 的全部 blocklist 哈希，每批最多
+// batchInsertLimit 组。调用方应保证 hashes 已按 idx 升序且无重复 idx。
+// 空列表直接返回 nil；需原子性时调用方应先 Begin 事务。
+func (q *Queries) InsertBlockListHashes(ctx context.Context, hashes []BlockListHash) error {
+	for start := 0; start < len(hashes); start += batchInsertLimit {
+		end := start + batchInsertLimit
+		if end > len(hashes) {
+			end = len(hashes)
+		}
+		batch := hashes[start:end]
+		values := make([]string, len(batch))
+		args := make([]any, 0, len(batch)*3)
+		for i, h := range batch {
+			values[i] = `(?, ?, ?)`
+			args = append(args, h.BlockSetID, h.Idx, h.Hash)
+		}
+		query := `INSERT INTO blocklisthash (blockset_id, idx, hash) VALUES ` + strings.Join(values, ",")
+		if _, err := q.q.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("批量写入 %d 个 blocklist 哈希失败: %w", len(batch), err)
+		}
 	}
 	return nil
 }
@@ -155,8 +277,19 @@ func (q *Queries) InsertBlock(ctx context.Context, b *Block) error {
 	return nil
 }
 
+// findBlockHook 由测试注入，用于统计 FindBlock 的调用次数（确认 pipeline
+// 预加载后运行期间不再逐块查询）。生产路径为 nil。
+var findBlockHook func()
+
+// SetFindBlockHookForTest 注入 FindBlock 调用钩子，仅供测试使用。
+// 传入 nil 可清除钩子。
+func SetFindBlockHookForTest(hook func()) { findBlockHook = hook }
+
 // FindBlock 按 (hash, size) 查找块记录；不存在时返回 ErrNotFound。
 func (q *Queries) FindBlock(ctx context.Context, hash string, size int64) (*Block, error) {
+	if findBlockHook != nil {
+		findBlockHook()
+	}
 	row := q.q.QueryRowContext(ctx, `SELECT `+blockColumns+` FROM block
 		WHERE hash = ? AND size = ?`, hash, size)
 	b, err := scanBlock(row)

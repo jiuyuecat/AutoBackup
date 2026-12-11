@@ -5,11 +5,16 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ---------------------------------- fileset ---------------------------------
 
 const filesetColumns = `id, volume_id, timestamp, file_count, total_size, is_full, source_os`
+
+// batchInsertLimit 是单条批量 INSERT 携带的最大 VALUES 组数。远低于 SQLite
+// 的 SQLITE_MAX_COMPOUND_SELECT / 变量上限，也避免生成过长的 SQL 文本。
+const batchInsertLimit = 500
 
 // InsertFileSet 写入版本记录并回填 ID。
 func (q *Queries) InsertFileSet(ctx context.Context, fs *FileSet) error {
@@ -121,12 +126,39 @@ func scanFileSet(scanner interface{ Scan(dest ...any) error }) (*FileSet, error)
 
 // -------------------------------- filesetentry -------------------------------
 
+// sqlInsertFileSetEntry 是 commitFileSet 热路径上复用的插入语句。
+const sqlInsertFileSetEntry = `INSERT INTO filesetentry (fileset_id, file_id) VALUES (?, ?)`
+
 // InsertFileSetEntry 把文件加入版本。
 func (q *Queries) InsertFileSetEntry(ctx context.Context, filesetID, fileID int64) error {
-	_, err := q.q.ExecContext(ctx, `INSERT INTO filesetentry (fileset_id, file_id) VALUES (?, ?)`,
-		filesetID, fileID)
+	_, err := q.q.ExecContext(ctx, sqlInsertFileSetEntry, filesetID, fileID)
 	if err != nil {
 		return fmt.Errorf("把文件 %d 加入版本 %d 失败: %w", fileID, filesetID, err)
+	}
+	return nil
+}
+
+// InsertFileSetEntries 把一批文件加入版本，每批最多 batchInsertLimit 组。
+// fileIDs 应是不重复的文件 ID 列表；重复值会触发主键冲突（与逐条
+// InsertFileSetEntry 的语义一致）。空列表直接返回 nil。需跨批原子性时
+// 调用方应先 Begin 事务。
+func (q *Queries) InsertFileSetEntries(ctx context.Context, filesetID int64, fileIDs []int64) error {
+	for start := 0; start < len(fileIDs); start += batchInsertLimit {
+		end := start + batchInsertLimit
+		if end > len(fileIDs) {
+			end = len(fileIDs)
+		}
+		batch := fileIDs[start:end]
+		values := make([]string, len(batch))
+		args := make([]any, 0, len(batch)*2)
+		for i, fileID := range batch {
+			values[i] = `(?, ?)`
+			args = append(args, filesetID, fileID)
+		}
+		query := `INSERT INTO filesetentry (fileset_id, file_id) VALUES ` + strings.Join(values, ",")
+		if _, err := q.q.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("批量把 %d 个文件加入版本 %d 失败: %w", len(batch), filesetID, err)
+		}
 	}
 	return nil
 }

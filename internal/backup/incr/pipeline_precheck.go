@@ -232,9 +232,9 @@ func (r *run) cleanTmp() ([]string, error) {
 
 // loadPrevious 读取最新版本及其文件记录，转换为变化检测输入。
 //
-// 没有版本时 previous 为空切片（首次运行）。previousLookups 同时保留完整
-// 的 filelookup，供未变化条目重建 dlist 记录。最新版本本身保存在
-// previousFileSet，供运行前的卷状态核对使用。
+// 没有版本时 previous 为空切片（首次运行）。只保留精简的 PreviousEntry
+// （含 BlocksetID，供后续批量回查完整 filelookup）；不再全程持有完整的
+// filelookup 映射。最新版本本身保存在 previousFileSet，供运行前的卷状态核对使用。
 func (r *run) loadPrevious(ctx context.Context) error {
 	fileset, err := r.db.LatestFileSet(ctx)
 	if errors.Is(err, index.ErrNotFound) {
@@ -254,12 +254,12 @@ func (r *run) loadPrevious(ctx context.Context) error {
 	r.previous = make([]scan.PreviousEntry, 0, len(lookups))
 	for _, lookup := range lookups {
 		r.previous = append(r.previous, scan.PreviousEntry{
-			Path:     lookup.Path,
-			Type:     lookup.Type,
-			Size:     lookup.Size,
-			MetaHash: lookup.MetaHash,
+			Path:       lookup.Path,
+			Type:       lookup.Type,
+			Size:       lookup.Size,
+			MetaHash:   lookup.MetaHash,
+			BlocksetID: lookup.BlocksetID,
 		})
-		r.previousLookups[lookup.Path] = lookup
 	}
 	return nil
 }
@@ -313,7 +313,6 @@ func (r *run) checkVolumeState(ctx context.Context) error {
 	// 让全部文件按新增处理：重新读取、重新切块。块记录本身仍可复用
 	// （所在卷可用时），缺失卷中的块由 writeBlock 迁移到本次新卷。
 	r.previous = []scan.PreviousEntry{}
-	r.previousLookups = make(map[string]index.FileLookup)
 
 	listed := missing
 	suffix := ""

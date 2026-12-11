@@ -23,7 +23,6 @@ func scanCur(path, typ string, size int64, hash string) core.Entry {
 	return core.Entry{
 		Path:     path,
 		Meta:     fsutil.Meta{Type: typ, Size: size},
-		MetaJSON: `{"type":"` + typ + `"}`,
 		MetaHash: hash,
 	}
 }
@@ -60,6 +59,7 @@ func TestCompareUnchanged(t *testing.T) {
 		scanCur("a", "dir", 0, "hash-dir"),
 		scanCur("a/file.txt", "file", 3, "hash-file"),
 	}
+	sortCompareInputs(previous, current)
 
 	changes := Compare(previous, current)
 	if len(changes.Added) != 0 || len(changes.Changed) != 0 || len(changes.Deleted) != 0 {
@@ -128,6 +128,7 @@ func TestCompareAddedDeletedAndSorting(t *testing.T) {
 		scanCur("d", "dir", 0, "hd-new"),
 		scanCur("u", "file", 1, "hu"),
 	}
+	sortCompareInputs(previous, current)
 
 	changes := Compare(previous, current)
 	if got := scanEntryPaths(changes.Added); !slices.Equal(got, []string{"b", "y"}) {

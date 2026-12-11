@@ -20,6 +20,12 @@ func TestSystemStatus(t *testing.T) {
 		{ID: "gamma", Name: "Gamma", Type: "full"},
 	})
 	bus.UpdateActive(state.Active{TaskID: "alpha", Phase: "processing"})
+	// 阶段初始化后速率为 0；用足够长的真实间隔喂入字节增量，
+	// 让 UpdateActive 计算出可读/可写的平滑速率。
+	time.Sleep(220 * time.Millisecond)
+	bus.UpdateActive(state.Active{
+		TaskID: "alpha", Phase: "processing", BytesDone: 1000, BytesWritten: 400,
+	})
 	bus.PublishResult("", []string{"警告一", "警告二"}, 0)
 
 	startedAt := time.Now().Add(-90 * time.Second)
@@ -134,6 +140,12 @@ func TestSystemStatus(t *testing.T) {
 	if body.History[0].ProcessMemory == 0 {
 		t.Error("history[0].process_memory 应大于 0")
 	}
+	if body.History[0].ReadSpeed <= 0 {
+		t.Errorf("history[0].read_speed = %f，期望聚合读速度 > 0", body.History[0].ReadSpeed)
+	}
+	if body.History[0].WriteSpeed <= 0 {
+		t.Errorf("history[0].write_speed = %f，期望聚合写速度 > 0", body.History[0].WriteSpeed)
+	}
 
 	// 契约要求 snake_case 字段名与数字类型直接输出，避免前端解析差异。
 	raw := rec.Body.String()
@@ -146,6 +158,8 @@ func TestSystemStatus(t *testing.T) {
 		`"process_cpu_usage":`,
 		`"network_rx_speed":`,
 		`"network_tx_speed":`,
+		`"read_speed":`,
+		`"write_speed":`,
 		`"memory_total":`,
 		`"process_memory":`,
 		`"sample_interval_ms":`,

@@ -31,6 +31,9 @@ type Active struct {
 	ReadSpeed   float64 `json:"read_speed"`
 	WriteSpeed  float64 `json:"write_speed"`
 	OutputPath  string  `json:"output_path"`
+	// StartedAt 是本次任务开始运行的时刻（UTC RFC3339），前端据此计算累积平均速率与 ETA；
+	// 与“下次运行”无关，任务重启后由引擎重新填入当前开始时刻。
+	StartedAt string `json:"started_at"`
 
 	// BytesWritten 是已写入目标（压缩后的卷/zip）的字节数，仅用于在
 	// UpdateActive 内计算 WriteSpeed，不进入 JSON。
@@ -266,17 +269,61 @@ func (b *Bus) appendWarningLocked(msg string) {
 	b.warnings[len(b.warnings)-1] = msg
 }
 
+// hasWarningLocked 判断警告列表中是否已有完全相同的条目；调用方必须持有 b.mu。
+func (b *Bus) hasWarningLocked(msg string) bool {
+	for _, existing := range b.warnings {
+		if existing == msg {
+			return true
+		}
+	}
+	return false
+}
+
+// AddWarning 立即把一条警告推送到通知面板，并同步唤醒所有 SSE 订阅者。
+//
+// 与 PublishResult 的区别：AddWarning 不改写 message/error_count，且不等待任务
+// 结束。这让“文件被占用/无权限”等跳过警告在产生时就能显示。warning_count 递增，
+// 表示当前批次新收到的警告数；完全相同的文本只会保留一条，避免全量/扫描两遍
+// 遍历或任务结束摘要重复推送造成刷屏。
+func (b *Bus) AddWarning(msg string) {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.hasWarningLocked(msg) {
+		return
+	}
+	b.appendWarningLocked(msg)
+	b.warningCount = len(b.warnings)
+	b.notifyLocked()
+}
+
+// ClearWarnings 清空全部通知（警告列表、计数与提示消息），并通知前端刷新。
+// 已读水位、逐条关闭等纯前端状态由 NotificationCenter 自行处理。
+func (b *Bus) ClearWarnings() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.warnings = []string{}
+	b.warningCount = 0
+	b.errorCount = 0
+	b.message = ""
+	b.notifyLocked()
+}
+
 // PublishResult 记录一次备份/恢复/维护作业结束的界面摘要。
 //
-// message 覆盖当前提示消息；warnings 中非空且本次调用内重复的条目只追加
-// 一次；warning_count 是本调用写入的去重后警告数；error_count 由调用方
-// 根据本次结果给出。生产路径应在任务/作业结束时调用一次，避免重复写。
+// message 覆盖当前提示消息（toast 仍然只由该字段驱动），同时作为一条普通
+// 通知追加进 warnings 列表，使通知面板可回看；与列表已有条目按内容去重。
+// warnings 中非空、且与 Bus 中已有条目不重复的才追加（流式警告已入 Bus 时
+// 不会重复弹通知）。warning_count 始终等于当前通知列表条数；error_count 由
+// 调用方根据本次结果给出。生产路径应在任务/作业结束时调用一次。
 func (b *Bus) PublishResult(message string, warnings []string, errorCount int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	seen := make(map[string]struct{}, len(warnings))
-	written := 0
 	for _, warning := range warnings {
 		warning = strings.TrimSpace(warning)
 		if warning == "" {
@@ -286,15 +333,27 @@ func (b *Bus) PublishResult(message string, warnings []string, errorCount int) {
 			continue
 		}
 		seen[warning] = struct{}{}
+		// 流式警告已经在 Bus 中（全量/增量运行时的 addWarning/AddWarning），
+		// 这里只跳过重复条目；首次出现的警告仍然追加。
+		if b.hasWarningLocked(warning) {
+			continue
+		}
 		b.appendWarningLocked(warning)
-		written++
+	}
+	// 结束摘要同样进入通知列表：按内容去重，与 warnings（含本次传入的内容）
+	// 重复时不再追加；消息本身仍写入 message 字段供 toast 使用，互不影响。
+	if summary := strings.TrimSpace(message); summary != "" {
+		if !b.hasWarningLocked(summary) {
+			b.appendWarningLocked(summary)
+		}
 	}
 	if errorCount < 0 {
 		errorCount = 0
 	}
 	b.message = message
 	b.errorCount = errorCount
-	b.warningCount = written
+	// warningCount 始终等于当前通知列表条数，避免流式警告在任务结束时被清零。
+	b.warningCount = len(b.warnings)
 	b.notifyLocked()
 }
 

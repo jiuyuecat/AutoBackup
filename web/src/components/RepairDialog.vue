@@ -18,7 +18,14 @@ import type {
 } from '../api/types'
 import { useDialogFocus } from '../composables/useDialogFocus'
 import { messageOf } from '../stores/app'
-import { formatBytes, formatDateTime, phaseLabel, progressPercent, statusInfo } from '../utils/format'
+import {
+  formatBytes,
+  formatDateTime,
+  phaseLabel,
+  progressPercent,
+  simplifyWarning,
+  statusInfo,
+} from '../utils/format'
 import { isTerminalJobStatus } from '../utils/restore'
 import AppIcon from './AppIcon.vue'
 
@@ -302,6 +309,46 @@ const reportErrors = computed(() =>
 const jobWarnings = computed(() =>
   job.value === null ? [] : job.value.warnings.slice(0, MAX_REPORT_ITEMS),
 )
+
+/** 警告展示：IO 类错误简化为“文件名：中文短因”，原文保留在 title 里。 */
+const simplifiedReportWarnings = computed(() => reportWarnings.value.map(simplifyWarning))
+const simplifiedJobWarnings = computed(() => jobWarnings.value.map(simplifyWarning))
+const simplifiedOrphanJobWarnings = computed(() =>
+  orphanJobWarnings.value.slice(0, MAX_REPORT_ITEMS).map(simplifyWarning),
+)
+
+/**
+ * “仅校验”跑完（done）后允许直接在本弹窗启动修复。
+ * 修复/重建/清理模式，或作业未到终态时不显示该按钮。
+ */
+const canRepairAfterVerify = computed(() => {
+  const current = job.value
+  return (
+    current !== null &&
+    current.status === 'done' &&
+    current.mode === 'verify' &&
+    !isActive.value &&
+    !starting.value
+  )
+})
+
+async function repairAfterVerify(): Promise<void> {
+  if (!canRepairAfterVerify.value) return
+  const mySession = session
+  const taskId = props.taskId
+  starting.value = true
+  error.value = ''
+  try {
+    const started = await startRepair(taskId, 'repair')
+    if (mySession !== session || !props.open) return
+    applyStartedJob(started)
+  } catch (err) {
+    if (mySession !== session || !props.open) return
+    error.value = `启动修复失败：${messageOf(err)}`
+  } finally {
+    if (mySession === session) starting.value = false
+  }
+}
 
 function formatCount(value: number): string {
   const n = Number(value)
@@ -969,13 +1016,11 @@ onBeforeUnmount(() => {
                     </h4>
                     <ul class="warning-list">
                       <li
-                        v-for="(warning, index) in orphanJobWarnings.slice(
-                          0,
-                          MAX_REPORT_ITEMS,
-                        )"
+                        v-for="(warning, index) in simplifiedOrphanJobWarnings"
                         :key="index"
+                        :title="warning.original"
                       >
-                        {{ warning }}
+                        {{ warning.text }}
                       </li>
                     </ul>
                     <p v-if="orphanJobWarnings.length > MAX_REPORT_ITEMS" class="hint">
@@ -1153,8 +1198,12 @@ onBeforeUnmount(() => {
                     警告（{{ formatCount(report.warnings.length) }}）
                   </h4>
                   <ul class="warning-list">
-                    <li v-for="(warning, index) in reportWarnings" :key="index">
-                      {{ warning }}
+                    <li
+                      v-for="(warning, index) in simplifiedReportWarnings"
+                      :key="index"
+                      :title="warning.original"
+                    >
+                      {{ warning.text }}
                     </li>
                   </ul>
                   <p v-if="reportWarnings.length < report.warnings.length" class="hint">
@@ -1180,8 +1229,12 @@ onBeforeUnmount(() => {
                     警告（{{ formatCount(job.warnings.length) }}）
                   </h4>
                   <ul class="warning-list">
-                    <li v-for="(warning, index) in jobWarnings" :key="index">
-                      {{ warning }}
+                    <li
+                      v-for="(warning, index) in simplifiedJobWarnings"
+                      :key="index"
+                      :title="warning.original"
+                    >
+                      {{ warning.text }}
                     </li>
                   </ul>
                   <p v-if="jobWarnings.length < job.warnings.length" class="hint">
@@ -1205,8 +1258,22 @@ onBeforeUnmount(() => {
               >
                 {{ canceling ? '取消中…' : '取消作业' }}
               </button>
-              <button v-else type="button" class="btn btn-primary" @click="close">
+              <button
+                type="button"
+                class="btn"
+                :class="canRepairAfterVerify ? 'btn-ghost' : 'btn-primary'"
+                @click="close"
+              >
                 关闭
+              </button>
+              <button
+                v-if="canRepairAfterVerify"
+                type="button"
+                class="btn btn-primary"
+                :disabled="starting"
+                @click="repairAfterVerify"
+              >
+                {{ starting ? '启动中…' : '修复' }}
               </button>
             </div>
           </template>

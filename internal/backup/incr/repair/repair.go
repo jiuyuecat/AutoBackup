@@ -24,6 +24,7 @@ import (
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/config"
+	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
 )
 
@@ -352,14 +353,22 @@ func (r *runner) progress(phase, current string) {
 }
 
 // warn 记录一条警告；超过报告上限后只累计计数，由 finalizeReport 输出
-// 一条汇总提示并写日志。
+// 一条汇总提示。
+//
+// 完整原始警告（含绝对路径与英文 IO 错误）只写入 WARN 日志，供排障使用；
+// 进入 Report.Warnings 的字符串先经 fsutil.WarningText 简化，IO 类警告被
+// 改写为“跳过 <文件名>：<中文短因>”，业务类警告保持原文。这样 RepairDialog
+// 读取报告时不会显示重复路径，前端显示层无需再解析英文原文。
 func (r *runner) warn(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	if r.opts.Log != nil {
+		r.opts.Log.Warn("%s", msg)
+	}
 	if len(r.reportWarnings) >= maxReportItems {
 		r.suppressedWarnings++
 		return
 	}
-	msg := fmt.Sprintf(format, args...)
-	r.reportWarnings = append(r.reportWarnings, msg)
+	r.reportWarnings = append(r.reportWarnings, fsutil.WarningText("", msg))
 }
 
 // addError 记录一条错误；超过报告上限后只累计计数。

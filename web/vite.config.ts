@@ -1,4 +1,5 @@
-import { defineConfig, loadEnv } from 'vite'
+import { defineConfig } from 'vitest/config'
+import { loadEnv } from 'vite'
 import type { ProxyOptions } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { mockApiPlugin } from './dev/mock-api.ts'
@@ -41,6 +42,12 @@ export default defineConfig(({ mode }) => {
       port: 4173,
       strictPort: true,
       ...(proxy === undefined ? {} : { proxy }),
+    },
+    // 纯函数单元测试在 node 环境运行，不引入 jsdom/happy-dom；
+    // 只收集 src 下的 .test.ts，构建产物与 dev/ 不参与测试。
+    test: {
+      environment: 'node',
+      include: ['src/**/*.test.ts'],
     },
   }
 })

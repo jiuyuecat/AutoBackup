@@ -43,11 +43,39 @@ type FileLookup struct {
 	LinkTarget string
 }
 
+// Key 返回 FileLookup 的唯一键，供批量查询结果建内存 map 使用。
+// BlocksetID=0 与数据库 NULL 等价，key 中统一用 0 表示。
+func (f FileLookup) Key() FileLookupKey {
+	return FileLookupKey{
+		Path: f.Path, Type: f.Type, BlocksetID: f.BlocksetID, MetaHash: f.MetaHash,
+	}
+}
+
+// FileLookupKey 是 filelookup 的唯一键，与 ux_filelookup 的
+// (path, type, ifnull(blockset_id,0), meta_hash) 一一对应。
+type FileLookupKey struct {
+	Path       string
+	Type       string
+	BlocksetID int64
+	MetaHash   string
+}
+
 // BlockSet 是文件内容的块序列（按 full_hash + length 去重）。
 type BlockSet struct {
 	ID       int64
 	Length   int64
 	FullHash string
+}
+
+// Key 返回 BlockSet 的唯一键，供批量查询结果建内存 map 使用。
+func (b BlockSet) Key() BlockSetKey {
+	return BlockSetKey{FullHash: b.FullHash, Length: b.Length}
+}
+
+// BlockSetKey 是 blockset 的唯一键 (full_hash, length)。
+type BlockSetKey struct {
+	FullHash string
+	Length   int64
 }
 
 // BlockSetEntry 是 blockset 中第 idx 个数据块。

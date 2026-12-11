@@ -73,13 +73,14 @@ func newBlockStore(dir string) *blockStore {
 	}
 }
 
-// close 关闭全部已打开的卷并清空块缓存。可重复调用。
+// close 关闭全部已打开的卷、清空卷记录与块缓存。可重复调用。
 func (s *blockStore) close() {
 	s.mu.Lock()
 	for name, volume := range s.open {
 		_ = volume.file.Close()
 		delete(s.open, name)
 	}
+	s.volumes = make(map[int64]*index.RemoteVolume)
 	s.order = nil
 	s.mu.Unlock()
 

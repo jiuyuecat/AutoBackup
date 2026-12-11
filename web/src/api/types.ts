@@ -82,6 +82,8 @@ export interface ActiveProgress {
   read_speed: number
   write_speed: number
   output_path: string
+  /** 本次任务开始运行的时刻（UTC RFC3339）；缺失时 ETA 显示“计算中”。 */
+  started_at: string
 }
 
 export interface LogEntry {
@@ -130,6 +132,7 @@ export interface SystemHistoryPoint {
   network_rx_speed: number
   network_tx_speed: number
   read_speed: number
+  write_speed: number
 }
 
 /** GET /api/system 的运行状态快照；字段均为 snake_case。 */

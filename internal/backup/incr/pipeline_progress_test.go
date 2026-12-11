@@ -2,6 +2,7 @@ package incr
 
 import (
 	"testing"
+	"time"
 
 	"autobackup/internal/backup/incr/core"
 	"autobackup/internal/config"
@@ -23,9 +24,11 @@ func TestSumFileBytesIgnoresNonFiles(t *testing.T) {
 
 func TestSetActiveUsesChangedBytesAndThrottles(t *testing.T) {
 	bus := state.New(0)
+	startedAt := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
 	r := &run{
 		p:         &Pipeline{bus: bus},
 		task:      config.Task{ID: "progress"},
+		startedAt: startedAt,
 		procTotal: 2,
 		procBytes: 100,
 	}
@@ -34,6 +37,10 @@ func TestSetActiveUsesChangedBytesAndThrottles(t *testing.T) {
 	active := pipelineActive(t, bus, "progress")
 	if active.BytesTotal != 100 || active.FilesDone != 0 {
 		t.Fatalf("初始进度 = %+v，期望 BytesTotal=100 FilesDone=0", active)
+	}
+	// started_at 必须是本次运行开始时刻（UTC RFC3339），与“下次运行”无关。
+	if active.StartedAt != startedAt.Format(time.RFC3339) {
+		t.Fatalf("started_at = %q，期望 %q", active.StartedAt, startedAt.Format(time.RFC3339))
 	}
 
 	// 100 条 < 128 且间隔不足 100ms：不应刷新。

@@ -24,6 +24,7 @@ type systemHistoryPoint struct {
 	NetworkRxSpeed  float64 `json:"network_rx_speed"`
 	NetworkTxSpeed  float64 `json:"network_tx_speed"`
 	ReadSpeed       float64 `json:"read_speed"`
+	WriteSpeed      float64 `json:"write_speed"`
 }
 
 // systemBody 是 /api/system 的响应结构，供前端系统状态页展示只读运行信息。
@@ -108,8 +109,10 @@ func (s *Server) collectSystem(now time.Time) systemBody {
 		processMemory = mem.Sys
 	}
 	var readSpeed float64
+	var writeSpeed float64
 	for _, active := range snap.Active {
 		readSpeed += active.ReadSpeed
+		writeSpeed += active.WriteSpeed
 	}
 
 	// 零值表示启动时间未知：started_at 仍输出合法的零时刻，uptime 归零，
@@ -160,6 +163,7 @@ func (s *Server) collectSystem(now time.Time) systemBody {
 		NetworkRxSpeed:  sample.networkRxSpeed,
 		NetworkTxSpeed:  sample.networkTxSpeed,
 		ReadSpeed:       readSpeed,
+		WriteSpeed:      writeSpeed,
 	}
 
 	s.systemMu.Lock()

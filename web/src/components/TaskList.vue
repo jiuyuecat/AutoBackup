@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import type { ActiveProgress, TaskRow } from '../api/types'
 import AppIcon from './AppIcon.vue'
 import type { IconName } from './icons'
 import {
+  estimateETA,
   formatBytes,
+  formatCoarseETA,
   formatSpeed,
   isActiveStatus,
   phaseLabel,
@@ -82,6 +84,55 @@ function percentOf(id: string): number {
   return item === undefined ? 0 : progressPercent(item.bytes_done, item.bytes_total)
 }
 
+/**
+ * ETA 用“累积平均速率”计算（见 estimateETA）：done/elapsed 本身已稳定，
+ * 不再需要 EMA 二次平滑。只保留“任务重新开始”时清缓存与粗粒度显示。
+ */
+interface EtaState {
+  /** 上一次的任务开始时刻；变化时视为任务重启，丢弃旧值。 */
+  startedAt: string
+  /** 该任务最近一次算出的有效剩余秒数，供瞬时速度缺失时沿用。 */
+  seconds: number | null
+}
+
+/** 每个运行任务一份状态；任务结束后移除，下次启动从零开始。 */
+const etaState = new Map<string, EtaState>()
+
+function etaOf(id: string): string {
+  const item = activeOf(id)
+  if (item === undefined) return '计算中'
+
+  // 当前时间由前端在 SSE 帧到达时取，不依赖后端持续推 now。
+  const seconds = estimateETA(
+    item.started_at,
+    item.bytes_done,
+    item.bytes_total,
+    item.files_done,
+    item.files_total,
+    Date.now(),
+  )
+  let state = etaState.get(id)
+  if (state === undefined || state.startedAt !== item.started_at) {
+    state = { startedAt: item.started_at, seconds: null }
+    etaState.set(id, state)
+  }
+  if (seconds !== null) state.seconds = seconds
+  // started_at 缺失（旧后端/mock）或 elapsed 太短时返回“计算中”，不报错。
+  if (state.seconds === null) return '计算中'
+  return formatCoarseETA(state.seconds)
+}
+
+/** 任务不再运行时清掉状态，确保下次启动不沿用旧值。 */
+watch(
+  () => props.active.map((item) => item.task_id),
+  (ids) => {
+    const running = new Set(ids)
+    for (const id of etaState.keys()) {
+      if (!running.has(id)) etaState.delete(id)
+    }
+  },
+)
+
 function orderedIDs(): string[] {
   return props.rows.map((row) => row.id)
 }
@@ -150,7 +201,7 @@ function move(id: string, delta: number): void {
 <template>
   <div class="tasklist">
     <article
-      v-for="(row, index) in rows"
+      v-for="row in rows"
       :key="row.id"
       class="task-item"
       :class="{
@@ -184,30 +235,6 @@ function move(id: string, delta: number): void {
               <circle cx="11" cy="8" r="1.25" />
               <circle cx="5" cy="13" r="1.25" />
               <circle cx="11" cy="13" r="1.25" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            class="task-sort-btn"
-            :disabled="index === 0 || busy || !sortable"
-            :aria-label="`上移任务 ${row.name}`"
-            title="上移"
-            @click="move(row.id, -1)"
-          >
-            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
-              <path d="M4 10l4-4 4 4" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            class="task-sort-btn"
-            :disabled="index === rows.length - 1 || busy || !sortable"
-            :aria-label="`下移任务 ${row.name}`"
-            title="下移"
-            @click="move(row.id, 1)"
-          >
-            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
-              <path d="M4 6l4 4 4-4" />
             </svg>
           </button>
         </div>
@@ -420,6 +447,7 @@ function move(id: string, delta: number): void {
               读 {{ formatSpeed(activeOf(row.id)?.read_speed) }} · 写
               {{ formatSpeed(activeOf(row.id)?.write_speed) }}
             </span>
+            <span class="task-progress-eta">{{ etaOf(row.id) }}</span>
           </div>
           <div class="task-progress-file">
             当前文件：{{ activeOf(row.id)?.current_file || '—' }}
@@ -488,8 +516,7 @@ function move(id: string, delta: number): void {
   padding-left: 6px;
 }
 
-.task-drag-handle,
-.task-sort-btn {
+.task-drag-handle {
   display: grid;
   place-items: center;
   flex-shrink: 0;
@@ -500,13 +527,10 @@ function move(id: string, delta: number): void {
   border-radius: 5px;
   background: transparent;
   color: var(--muted);
+  cursor: grab;
   transition:
     background 0.15s ease,
     color 0.15s ease;
-}
-
-.task-drag-handle {
-  cursor: grab;
 }
 
 .task-drag-handle:active {
@@ -517,28 +541,17 @@ function move(id: string, delta: number): void {
   fill: currentColor;
 }
 
-.task-sort-btn svg {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.task-drag-handle:hover:not(:disabled),
-.task-sort-btn:hover:not(:disabled) {
+.task-drag-handle:hover:not(:disabled) {
   background: var(--accent-soft);
   color: var(--accent-2);
 }
 
-.task-drag-handle:focus-visible,
-.task-sort-btn:focus-visible {
+.task-drag-handle:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 
-.task-drag-handle:disabled,
-.task-sort-btn:disabled {
+.task-drag-handle:disabled {
   color: #58585e;
   cursor: not-allowed;
 }
@@ -881,6 +894,11 @@ function move(id: string, delta: number): void {
 
 .task-progress-foot {
   margin-top: 5px;
+}
+
+.task-progress-eta {
+  color: var(--accent-2);
+  font-weight: 600;
 }
 
 .task-progress-file {

@@ -123,6 +123,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/api/state":
 		s.handleState(w, r)
+	case r.URL.Path == "/api/notifications/clear":
+		s.handleClearNotifications(w, r)
 	case r.URL.Path == "/api/events":
 		s.handleEvents(w, r)
 	case r.URL.Path == "/api/version":

@@ -74,6 +74,41 @@ func patternBytes(seed, size int) []byte {
 	return data
 }
 
+// withCompressionWorkers 在测试期间替换 CPU 数与默认 worker 数，结束时恢复。
+func withCompressionWorkers(t *testing.T, cpuValue, defaultWorkers int) {
+	t.Helper()
+	oldCPU, oldDefault := compressWorkerCPU, compressDefaultWorkers
+	compressWorkerCPU = func() int { return cpuValue }
+	compressDefaultWorkers = defaultWorkers
+	t.Cleanup(func() {
+		compressWorkerCPU = oldCPU
+		compressDefaultWorkers = oldDefault
+	})
+}
+
+// TestCompressionWorkerCount 验证 worker 数按 CPU 核数开启、CPU 读不到时取
+// 默认值 4，且多核机器不被固定上限截断。
+func TestCompressionWorkerCount(t *testing.T) {
+	withCompressionWorkers(t, 8, 4)
+	if got := compressionWorkerCount(); got != 8 {
+		t.Fatalf("CPU=8 时 worker 数 = %d, want 8", got)
+	}
+	// 64 核机器按 64 开启，不再被 16 截断。
+	withCompressionWorkers(t, 64, 4)
+	if got := compressionWorkerCount(); got != 64 {
+		t.Fatalf("CPU=64 时 worker 数 = %d, want 64", got)
+	}
+	// CPU 读不到（0 或负数）时取默认值 4。
+	withCompressionWorkers(t, 0, 4)
+	if got := compressionWorkerCount(); got != 4 {
+		t.Fatalf("CPU=0 时 worker 数 = %d, want 默认 4", got)
+	}
+	withCompressionWorkers(t, -1, 4)
+	if got := compressionWorkerCount(); got != 4 {
+		t.Fatalf("CPU=-1 时 worker 数 = %d, want 默认 4", got)
+	}
+}
+
 // TestParallelZipMatchesSequential 覆盖 25 个大小不一的文件（含中文名、空格名、
 // 空文件、只读文件、嵌套目录），断言并行产物的条目数量、顺序、名称、内容、
 // CRC、mtime、权限位与旧顺序实现一致。
@@ -430,6 +465,31 @@ func TestParallelOpenFailureWarnsAndContinues(t *testing.T) {
 	got := readZipBytesOrdered(t, buf.Bytes())
 	if len(got) != 1 || got[0].name != "ok.txt" || string(got[0].data) != "ok content" {
 		t.Fatalf("zip 条目不符合预期: %+v", got)
+	}
+}
+
+// TestRunStateUpdateReportsStartedAt 验证进度上报把本次运行开始时刻写入
+// Active.StartedAt（UTC RFC3339），供前端计算累积平均 ETA。
+func TestRunStateUpdateReportsStartedAt(t *testing.T) {
+	bus := state.New(10)
+	started := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	engine := New(Options{Bus: bus, Now: func() time.Time { return started }})
+	rs := &runState{
+		engine:     engine,
+		taskID:     "eta",
+		outputPath: "out.zip",
+		startedAt:  started,
+		warned:     make(map[string]struct{}),
+	}
+	rs.update("scanning", 0, 0, "")
+	var active state.Active
+	for _, a := range bus.Snapshot().Active {
+		if a.TaskID == "eta" {
+			active = a
+		}
+	}
+	if active.StartedAt != started.Format(time.RFC3339) {
+		t.Fatalf("started_at = %q，期望 %q", active.StartedAt, started.Format(time.RFC3339))
 	}
 }
 

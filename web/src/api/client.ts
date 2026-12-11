@@ -1,4 +1,5 @@
 import type {
+  ActiveProgress,
   CleanupReport,
   ConfigImportAction,
   ConfigImportItem,
@@ -127,12 +128,33 @@ function asArray<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : []
 }
 
+/**
+ * 单条运行中任务归一化：started_at 缺失时填空串，前端 ETA 会据此显示“计算中”。
+ * 其余字段按空值/0 处理，避免旧后端或 mock 缺字段导致页面崩溃。
+ */
+function normalizeActive(raw: unknown): ActiveProgress {
+  const record = asRecord(raw)
+  return {
+    task_id: textField(record, 'task_id'),
+    phase: textField(record, 'phase'),
+    files_total: numberField(record, 'files_total'),
+    files_done: numberField(record, 'files_done'),
+    bytes_total: numberField(record, 'bytes_total'),
+    bytes_done: numberField(record, 'bytes_done'),
+    current_file: textField(record, 'current_file'),
+    read_speed: numberField(record, 'read_speed'),
+    write_speed: numberField(record, 'write_speed'),
+    output_path: textField(record, 'output_path'),
+    started_at: textField(record, 'started_at'),
+  }
+}
+
 /** /api/state 返回裸快照；字段缺失时按空值/0 处理，避免页面崩溃。 */
 export function normalizeSnapshot(raw: unknown): StateSnapshot {
   const record = raw !== null && typeof raw === 'object' ? (raw as Partial<StateSnapshot>) : {}
   return {
     tasks: asArray(record.tasks),
-    active: asArray(record.active),
+    active: asArray<unknown>(record.active).map(normalizeActive),
     logs: asArray(record.logs),
     warnings: asArray(record.warnings),
     message: typeof record.message === 'string' ? record.message : '',
@@ -777,6 +799,7 @@ function normalizeSystemHistory(raw: unknown): SystemHistoryPoint[] {
       network_rx_speed: numberField(record, 'network_rx_speed'),
       network_tx_speed: numberField(record, 'network_tx_speed'),
       read_speed: numberField(record, 'read_speed'),
+      write_speed: numberField(record, 'write_speed'),
     })
   }
   return points

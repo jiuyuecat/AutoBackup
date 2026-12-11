@@ -106,8 +106,15 @@ func TestScanBasicTree(t *testing.T) {
 		"中文 目录/空格 文件.txt":     int64(len("中文")),
 	}
 	for _, entry := range entries {
-		if entry.MetaJSON == "" || entry.MetaHash == "" {
-			t.Fatalf("条目 %q 缺少 MetaJSON/MetaHash", entry.Path)
+		// MetaJSON 不再随扫描结果常驻，写库时由 Meta 现场重建；这里验证
+		// 同一 Meta 重建出的 JSON 与 MetaHash 一致。
+		metaJSON, metaHash, err := core.MetaJSON(entry.Meta)
+		if err != nil {
+			t.Fatalf("编码 %q 元数据失败: %v", entry.Path, err)
+		}
+		if metaJSON == "" || entry.MetaHash == "" || metaHash != entry.MetaHash {
+			t.Fatalf("条目 %q MetaJSON/MetaHash 不一致: json=%q hash=%q want=%q",
+				entry.Path, metaJSON, entry.MetaHash, metaHash)
 		}
 		if strings.HasPrefix(entry.Path, "/") || strings.Contains(entry.Path, `\`) {
 			t.Fatalf("条目路径 %q 必须使用 '/' 分隔且不含前导分隔符", entry.Path)
@@ -131,13 +138,13 @@ func TestScanBasicTree(t *testing.T) {
 	}
 
 	// dlist 约定：目录的 size 在 MetaJSON 中也必须为 0。
-	emptyDir := scanEntryByPath(t, entries, "emptyDir")
-	if !strings.Contains(emptyDir.MetaJSON, `"size":0`) {
-		t.Fatalf("目录 MetaJSON = %s, want size 0", emptyDir.MetaJSON)
+	emptyDirJSON, _, err := core.MetaJSON(scanEntryByPath(t, entries, "emptyDir").Meta)
+	if err != nil || !strings.Contains(emptyDirJSON, `"size":0`) {
+		t.Fatalf("目录 MetaJSON = %s, want size 0 (err %v)", emptyDirJSON, err)
 	}
-	rootFile := scanEntryByPath(t, entries, "root.txt")
-	if !strings.Contains(rootFile.MetaJSON, `"size":5`) {
-		t.Fatalf("文件 MetaJSON = %s, want size 5", rootFile.MetaJSON)
+	rootFileJSON, _, err := core.MetaJSON(scanEntryByPath(t, entries, "root.txt").Meta)
+	if err != nil || !strings.Contains(rootFileJSON, `"size":5`) {
+		t.Fatalf("文件 MetaJSON = %s, want size 5 (err %v)", rootFileJSON, err)
 	}
 }
 
@@ -424,8 +431,9 @@ func TestScanSymlinks(t *testing.T) {
 		if entry.Meta.LinkTarget != target {
 			t.Fatalf("%q LinkTarget = %q, want %q", path, entry.Meta.LinkTarget, target)
 		}
-		if !strings.Contains(entry.MetaJSON, `"link_target":"`+target+`"`) {
-			t.Fatalf("%q MetaJSON = %s, want link_target %q", path, entry.MetaJSON, target)
+		metaJSON, _, err := core.MetaJSON(entry.Meta)
+		if err != nil || !strings.Contains(metaJSON, `"link_target":"`+target+`"`) {
+			t.Fatalf("%q MetaJSON = %s, want link_target %q (err %v)", path, metaJSON, target, err)
 		}
 	}
 }

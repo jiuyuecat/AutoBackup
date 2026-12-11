@@ -31,6 +31,35 @@ const errorCount = computed(() => store.snapshot.error_count)
 // 头部计数按当前仍可见的通知显示，逐条关闭后同步减少（服务端总数只用于列表数据来源）。
 const warnCount = computed(() => visibleWarnings.value.length)
 const badgeText = computed(() => (unread.value > 99 ? '99+' : String(unread.value)))
+const clearing = ref(false)
+
+async function clearAll(): Promise<void> {
+  if (clearing.value) return
+  clearing.value = true
+  try {
+    const res = await fetch('/api/notifications/clear', {
+      method: 'POST',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+    })
+    if (!res.ok) return
+    dismissed.value.clear()
+    readCount.value = 0
+    summary.value = ''
+    if (summaryTimer !== undefined) {
+      window.clearTimeout(summaryTimer)
+      summaryTimer = undefined
+    }
+    // 服务端清空后下一次状态推送会带来空列表；这里立即本地清空避免等待一帧。
+    store.snapshot.warnings = []
+    store.snapshot.warning_count = 0
+    store.snapshot.error_count = 0
+  } catch {
+    // 清除失败时保留现有通知，用户可重试。
+  } finally {
+    clearing.value = false
+  }
+}
 
 function dismissWarning(key: number): void {
   dismissed.value.add(key)
@@ -123,6 +152,14 @@ onBeforeUnmount(() => {
           <span>通知</span>
         </div>
         <div class="notification-head-right">
+          <button
+            type="button"
+            class="notification-clear"
+            title="清除所有通知"
+            aria-label="清除所有通知"
+            :disabled="clearing || visibleWarnings.length === 0"
+            @click="clearAll"
+          >清除</button>
           <span class="notification-count count-error">错误 {{ errorCount }}</span>
           <span class="notification-count count-warning">警告 {{ warnCount }}</span>
         </div>
@@ -311,6 +348,26 @@ onBeforeUnmount(() => {
 
 .count-warning {
   color: var(--warn);
+}
+
+.notification-clear {
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.notification-clear:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent-2);
+}
+
+.notification-clear:disabled {
+  cursor: default;
+  opacity: 0.45;
 }
 
 .notification-list {

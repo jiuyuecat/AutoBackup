@@ -78,6 +78,223 @@ export function formatSpeed(value: number | null | undefined): string {
 }
 
 /**
+ * 把秒数格式化为中文时长：不足 1 分钟显示秒，否则显示“分秒”，
+ * 超过 1 小时显示“小时分”。向上取整避免剩余时间被低估到 0。
+ */
+export function formatDuration(value: number | null | undefined): string {
+  let seconds = Number(value)
+  if (!Number.isFinite(seconds) || seconds <= 0) return '—'
+  seconds = Math.ceil(seconds)
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  const secs = seconds % 60
+  if (hours > 0) return minutes > 0 ? `${hours}小时${minutes}分` : `${hours}小时`
+  if (minutes > 0) return `${minutes}分${secs}秒`
+  return `${secs}秒`
+}
+
+/**
+ * ETA 的粗粒度展示：统一按 5 秒量化避免逐秒跳，但仍保留秒数；
+ * 不足 1 分钟显示“大约 X 秒”（类似 Windows 资源管理器），
+ * 1 分钟以上显示“剩余 X分Y秒”，超过 1 小时只显示到分钟。
+ */
+export function formatCoarseETA(seconds: number | null | undefined): string {
+  const value = Number(seconds)
+  if (!Number.isFinite(value) || value <= 0) return '即将完成'
+  const rounded = Math.ceil(value / 5) * 5
+  if (rounded < 60) return `大约 ${rounded} 秒`
+  const hours = Math.floor(rounded / 3600)
+  const minutes = Math.floor((rounded % 3600) / 60)
+  const secs = rounded % 60
+  if (hours > 0) return minutes > 0 ? `剩余 ${hours}小时${minutes}分` : `剩余 ${hours}小时`
+  return `剩余 ${minutes}分${secs}秒`
+}
+
+/** ETA 的最短观察窗口：不足 3 秒的累计平均样本太少，刚启动时给出一个离谱数字。 */
+export const ETA_MIN_ELAPSED_SECONDS = 3
+
+/**
+ * 用“累积平均速率”估算剩余秒数（Windows 资源管理器式），供主页任务列表与
+ * 系统状态页共用。速率 = 自任务开始以来的 done / elapsed，不使用瞬时速度，
+ * 因此机械盘忽快忽慢时数字不会剧烈跳动。
+ *
+ * 字节与文件两个维度分别估算后取较小值：很多小文件时 MB/s 偏低但实际推进很快，
+ * 取 min 可避免文件维度已接近完成、字节维度却高估剩余时间。
+ *
+ * @returns 剩余秒数（0 表示已完成）；数据不足或非法时返回 null，调用方显示“计算中”。
+ */
+export function estimateETA(
+  startedAt: string | null | undefined,
+  bytesDone: number | null | undefined,
+  bytesTotal: number | null | undefined,
+  filesDone: number | null | undefined,
+  filesTotal: number | null | undefined,
+  nowMs: number,
+): number | null {
+  const start = Date.parse(String(startedAt ?? ''))
+  if (!Number.isFinite(start) || !Number.isFinite(nowMs)) return null
+  const elapsed = (nowMs - start) / 1000
+  if (!Number.isFinite(elapsed) || elapsed < ETA_MIN_ELAPSED_SECONDS) return null
+
+  const done = Number(bytesDone)
+  const total = Number(bytesTotal)
+  const fDone = Number(filesDone)
+  const fTotal = Number(filesTotal)
+  if (![done, total, fDone, fTotal].every((value) => Number.isFinite(value))) return null
+
+  // total<=0 表示总量未知（例如扫描阶段），该维度不参与估算。
+  // 某维度已完成时不产生 0 候选，否则 min 会被 0 拉低、把只完成一半的任务误报为“即将完成”。
+  const byteEta = total > 0 && done > 0 && done < total ? (total - done) / (done / elapsed) : null
+  const fileEta =
+    fTotal > 0 && fDone > 0 && fDone < fTotal ? (fTotal - fDone) / (fDone / elapsed) : null
+  if (byteEta !== null && fileEta !== null) return Math.min(byteEta, fileEta)
+  if (byteEta !== null) return byteEta
+  if (fileEta !== null) return fileEta
+
+  // 没有任何有效样本：只有“已知总量且所有已知维度都已完成”才算真正完成。
+  const byteKnown = total > 0
+  const fileKnown = fTotal > 0
+  const complete =
+    (byteKnown || fileKnown) &&
+    (!byteKnown || done >= total) &&
+    (!fileKnown || fDone >= fTotal)
+  return complete ? 0 : null
+}
+
+/**
+ * 用已处理字节速度估算剩余时间。总量未知、速度未稳定（<=0）或已完成时返回占位文案。
+ * 展示粒度由 formatCoarseETA 统一控制；新代码优先使用 estimateETA（累积平均 + 文件融合）。
+ */
+export function formatETA(
+  bytesDone: number | null | undefined,
+  bytesTotal: number | null | undefined,
+  speed: number | null | undefined,
+): string {
+  const done = Number(bytesDone)
+  const total = Number(bytesTotal)
+  const rate = Number(speed)
+  if (!Number.isFinite(done) || !Number.isFinite(total) || !Number.isFinite(rate)) {
+    return '计算中'
+  }
+  if (total <= 0 || rate <= 0) return '计算中'
+  const remaining = total - done
+  if (remaining <= 0) return '即将完成'
+  return formatCoarseETA(remaining / rate)
+}
+
+// ---- 校验/修复警告的中文短因（语义对齐 internal/fsutil.SkipCauseText） ----
+
+export interface WarningDisplay {
+  /** 展示文本：能识别为 IO 错误时为“相对文件名：中文短因”，否则保持原文。 */
+  text: string
+  /** 完整原文，保留在 hover title 里便于排障。 */
+  original: string
+  simplified: boolean
+}
+
+const IO_CAUSES: Array<{ pattern: RegExp; cause: string }> = [
+  {
+    pattern:
+      /The process cannot access the file because another process has locked a portion of the file|ERROR_SHARING_VIOLATION|ERROR_LOCK_VIOLATION/i,
+    cause: '文件被其他程序占用',
+  },
+  {
+    pattern: /Access is denied|ERROR_ACCESS_DENIED|permission denied/i,
+    cause: '没有读取权限',
+  },
+  {
+    pattern:
+      /The system cannot find the file specified|ERROR_FILE_NOT_FOUND|no such file or directory/i,
+    cause: '文件不存在',
+  },
+]
+
+const IO_ACTION = /(?:open|read|write|stat|lstat|close|chmod|chown)\s+/i
+const SKIP_PREFIXES = ['跳过特殊文件 ', '跳过文件 ', '跳过目录 ']
+const ZH_CAUSES = ['文件被其他程序占用', '没有读取权限', '文件不存在', '读取失败']
+
+function skipCauseOf(text: string): string {
+  for (const item of IO_CAUSES) {
+    if (item.pattern.test(text)) return item.cause
+  }
+  return '读取失败'
+}
+
+/** 业务警告（例如“仅校验模式：没有修改任何卷或索引库”）不含 IO 特征，保持原文。 */
+function isLikelyIO(text: string, skipText: boolean): boolean {
+  if (IO_ACTION.test(text)) return true
+  if (IO_CAUSES.some((item) => item.pattern.test(text))) return true
+  return skipText && ZH_CAUSES.some((cause) => text.includes(cause))
+}
+
+function shortPath(raw: string): string {
+  let path = raw.trim()
+  path = path.replace(/^读取(?:源)?文件\s+/, '')
+  path = path.replace(/^(?:open|read|write)\s+/i, '')
+  path = path.replace(/\s*失败$/, '').replace(/[:：]$/, '')
+  // 绝对路径只留文件名；相对路径（如 world/session.lock）保留目录便于定位。
+  if (/^[A-Za-z]:[\\/]/.test(path)) {
+    const parts = path.split(/[\\/]/).filter(Boolean)
+    return parts[parts.length - 1] ?? ''
+  }
+  path = path.replace(/\\/g, '/')
+  if (path.startsWith('/')) {
+    const parts = path.split('/').filter(Boolean)
+    return parts[parts.length - 1] ?? ''
+  }
+  return path.trim()
+}
+
+/** 把一条原始 warning 简化为“相对文件名：中文短因”；无法识别的警告原样返回。 */
+export function simplifyWarning(raw: string | null | undefined): WarningDisplay {
+  const original = String(raw ?? '').trim()
+  const fallback: WarningDisplay = { text: original, original, simplified: false }
+  if (original === '') return fallback
+
+  let rest = original
+  let path = ''
+  let errPart = ''
+  for (const prefix of SKIP_PREFIXES) {
+    if (rest.startsWith(prefix)) {
+      rest = rest.slice(prefix.length)
+      break
+    }
+  }
+
+  const sourceMatch = rest.match(/^读取源文件\s+(.+?)\s+失败[:：]\s*([\s\S]*)$/)
+  const actionMatch = rest.match(/[:：]\s*(?:open|read|write|stat|lstat|close|chmod|chown)\s+/i)
+  if (sourceMatch !== null) {
+    path = sourceMatch[1]
+    errPart = sourceMatch[2]
+  } else if (actionMatch !== null && actionMatch.index !== undefined) {
+    path = rest.slice(0, actionMatch.index)
+    errPart = rest.slice(actionMatch.index).replace(/^[:：]\s*/, '')
+  } else {
+    // 用“: ”/“：”作分隔符，避免把 Windows 盘符 C: 误当成路径与错误的分界。
+    let sep = rest.indexOf(': ')
+    let sepLen = 2
+    if (sep < 0) {
+      sep = rest.indexOf('：')
+      sepLen = 1
+    }
+    if (sep < 0) return fallback
+    path = rest.slice(0, sep)
+    errPart = rest.slice(sep + sepLen)
+  }
+
+  const skipText =
+    SKIP_PREFIXES.some((prefix) => original.startsWith(prefix)) || sourceMatch !== null
+  if (!isLikelyIO(errPart, skipText) && !isLikelyIO(original, skipText)) return fallback
+
+  const name = shortPath(path)
+  const cause = skipCauseOf(errPart)
+  // 与后端 fsutil.WarningText 语义一致：跳过类警告保留“跳过”前缀，
+  // 用户能一眼看出这是一个被跳过的文件而不是普通说明。
+  const text = name === '' ? cause : `跳过 ${name}：${cause}`
+  return { text, original, simplified: text !== original }
+}
+
+/**
  * 展示用日期时间：RFC3339 的 T/Z 去掉，只保留日期和时间，不改变 UTC 时刻；
  * 服务端已经格式化好的本地时间文本原样返回。
  */

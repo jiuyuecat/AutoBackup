@@ -115,7 +115,13 @@ function selectWorkdays(form: TaskForm): void {
     </div>
 
     <div class="field" :class="{ invalid: errors.schedule_days }">
-      <span class="field-label">星期过滤</span>
+      <div class="field-head">
+        <span class="field-label">星期过滤</span>
+        <div class="day-shortcuts">
+          <button type="button" class="link-btn" @click="selectAll(form)">每天</button>
+          <button type="button" class="link-btn" @click="selectWorkdays(form)">工作日</button>
+        </div>
+      </div>
       <div class="day-row">
         <button
           v-for="day in ALL_DAYS"
@@ -129,11 +135,16 @@ function selectWorkdays(form: TaskForm): void {
           {{ DAY_LABELS[day] }}
         </button>
       </div>
-      <div class="day-shortcuts">
-        <button type="button" class="link-btn" @click="selectAll(form)">每天</button>
-        <button type="button" class="link-btn" @click="selectWorkdays(form)">工作日</button>
-      </div>
       <div v-if="errors.schedule_days" class="field-error">{{ errors.schedule_days }}</div>
     </div>
   </div>
 </template>
+
+<style scoped>
+.field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+</style>

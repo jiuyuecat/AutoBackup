@@ -112,6 +112,7 @@ func (e *Engine) Run(ctx context.Context, task config.Task) (Result, error) {
 		engine:     e,
 		taskID:     task.ID,
 		outputPath: outputPath,
+		startedAt:  started,
 		warned:     make(map[string]struct{}),
 	}
 	defer e.clearActive(task.ID)
@@ -148,7 +149,7 @@ func (e *Engine) Run(ctx context.Context, task config.Task) (Result, error) {
 	// 与参考实现一致：先按 keep_count 清理旧备份，再记录完成日志。
 	if task.AutoDelete && task.KeepCount > 0 {
 		for _, msg := range e.removeOldBackups(ctx, task) {
-			rs.recordWarning(msg)
+			rs.addWarning(msg)
 		}
 	}
 
@@ -168,6 +169,8 @@ type runState struct {
 	engine     *Engine
 	taskID     string
 	outputPath string
+	// startedAt 是本次运行开始时刻；写入 Active.StartedAt 供前端计算累积平均 ETA。
+	startedAt time.Time
 
 	filesTotal int64
 	bytesTotal int64
@@ -193,16 +196,27 @@ func (rs *runState) update(phase string, filesDone, bytesDone int64, current str
 		BytesDone:   bytesDone,
 		CurrentFile: current,
 		OutputPath:  rs.outputPath,
+		StartedAt:   rs.startedAt.UTC().Format(time.RFC3339),
 
 		BytesWritten: rs.bytesWritten,
 	})
 }
 
 // addWarning 记录并输出一条警告（自动去重，扫描/压缩两遍遍历不会重复刷屏）。
+// 同时立即通过 Bus.AddWarning 推送到通知面板，不必等到任务结束。
 func (rs *runState) addWarning(msg string) {
 	if rs.recordWarning(msg) {
 		rs.engine.warn("%s", msg)
+		if rs.engine.bus != nil {
+			// 推送给前端的是简化后的中文短因；完整原始错误已由上面的日志保留。
+			rs.engine.bus.AddWarning(simplifyWarning(rs.taskID, msg))
+		}
 	}
+}
+
+// simplifyWarning 把原始 warning 改写为推送前端的中文短文案，见 fsutil.WarningText。
+func simplifyWarning(taskID, msg string) string {
+	return fsutil.WarningText(taskID, msg)
 }
 
 // recordWarning 只记录警告，不写日志；返回是否为首次出现。

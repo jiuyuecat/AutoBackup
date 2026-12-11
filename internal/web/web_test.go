@@ -116,11 +116,43 @@ func TestStateReflectsBusUpdates(t *testing.T) {
 	if len(snap.Logs) != 1 || snap.Logs[0].Msg != "开始" || snap.Logs[0].Level != "info" {
 		t.Errorf("日志未反映: %+v", snap.Logs)
 	}
-	if len(snap.Warnings) != 1 || snap.Warnings[0] != "源目录不可读" {
-		t.Errorf("警告未反映: %+v", snap.Warnings)
+	if len(snap.Warnings) != 2 || snap.Warnings[0] != "源目录不可读" || snap.Warnings[1] != "任务结束" {
+		t.Errorf("警告与结束摘要未反映: %+v", snap.Warnings)
 	}
-	if snap.ErrorCount != 1 || snap.WarningCount != 1 || snap.Message != "任务结束" {
+	if snap.ErrorCount != 1 || snap.WarningCount != 2 || snap.Message != "任务结束" {
 		t.Errorf("计数/消息未反映: errors=%d warnings=%d message=%q", snap.ErrorCount, snap.WarningCount, snap.Message)
+	}
+}
+
+func TestClearNotifications(t *testing.T) {
+	bus := state.New(10)
+	bus.AddWarning("[t] 跳过 session.lock：文件被其他程序占用")
+	s := newTestServer(t, bus)
+
+	// GET 不允许。
+	if rec := doRequest(s, http.MethodGet, "/api/notifications/clear"); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET 状态码 = %d，期望 405", rec.Code)
+	}
+
+	rec := doRequest(s, http.MethodPost, "/api/notifications/clear")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST 状态码 = %d，期望 200", rec.Code)
+	}
+	if snap := bus.Snapshot(); len(snap.Warnings) != 0 || snap.WarningCount != 0 || snap.Message != "" {
+		t.Fatalf("清除后仍有通知: %+v", snap)
+	}
+
+	// 非同源写入应被拒绝，通知保持不变。
+	bus.AddWarning("[t] 保留")
+	req := httptest.NewRequest(http.MethodPost, "/api/notifications/clear", nil)
+	req.Header.Set("Origin", "http://evil.example")
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("跨站清除状态码 = %d，期望 403", rec.Code)
+	}
+	if snap := bus.Snapshot(); len(snap.Warnings) != 1 || snap.Warnings[0] != "[t] 保留" {
+		t.Fatalf("跨站请求不应清除通知: %+v", snap)
 	}
 }
 
