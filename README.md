@@ -68,7 +68,3 @@ docs/             规格、进度与部署文档
 - [开发规格与阶段计划](docs/DEVELOPMENT.md)
 - [进度清单](docs/PROGRESS.md)
 - [部署与使用](docs/DEPLOYMENT.md)
-
-## 当前状态
-
-P0–P6 已完成，发布版本 `V1.24`。全量测试、竞态检测、Windows/Linux 交叉构建与浏览器验收通过；正式 Linux 发行版的 systemd 部署建议在目标机复验一次。
