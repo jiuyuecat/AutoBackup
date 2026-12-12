@@ -132,6 +132,8 @@ func Run(ctx context.Context, opts Options) error {
 		Log:    logger,
 		Runner: runner,
 	})
+	// 注入状态总线，使任务级暂停通过 active[].paused 暴露到 /api/state。
+	sched.SetBus(bus)
 	if err := sched.Start(runCtx); err != nil {
 		return fmt.Errorf("启动调度器失败: %w", err)
 	}

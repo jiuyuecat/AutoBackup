@@ -28,6 +28,7 @@ import (
 	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
 	"autobackup/internal/state"
+	"autobackup/internal/taskpause"
 )
 
 // Options 是 Pipeline 的配置。
@@ -49,6 +50,60 @@ type Pipeline struct {
 	log      *logfile.Logger
 	bus      *state.Bus
 	now      func() time.Time
+
+	// sealAsyncByTask 按任务 ID 保存“下次启动使用的封卷模式”令牌：
+	// key=taskID，value=bool。app 每次启动增量任务前调用
+	// SetSealAsyncForTask 写入，prepare 用 LoadAndDelete 取出并消费，整个
+	// 运行期只读 run.sealAsync 快照。按任务隔离后，多个任务并发启动时
+	// 各自的设置不会互相覆盖，也不会被对方读到。
+	sealAsyncByTask sync.Map
+
+	// sealMu 保护 sealAsync/sealAsyncSet：它们是未指定任务令牌时的默认值
+	// （SetSealAsync 入口，测试与直接调用方使用）。prepare 未取到任务令牌时
+	// 回退到该默认值；仍取不到则用包变量 sealCommitAsync。
+	sealMu       sync.RWMutex
+	sealAsync    bool
+	sealAsyncSet bool
+}
+
+// SetSealAsync 设置“没有按任务指定令牌时”的默认封卷模式。
+// true 走后台 seal worker 双缓冲，false 走同步串行封卷。对已启动的运行无影响。
+//
+// 生产路径（app 层）应使用 SetSealAsyncForTask 按任务设置，避免并发任务
+// 共享同一份默认值而串味；本方法保留给测试与直接调用方。
+func (p *Pipeline) SetSealAsync(async bool) {
+	p.sealMu.Lock()
+	p.sealAsync = async
+	p.sealAsyncSet = true
+	p.sealMu.Unlock()
+}
+
+// SetSealAsyncForTask 设置指定任务下一次启动使用的封卷模式。prepare 会
+// LoadAndDelete 消费该值，因此只影响紧接的一次运行；同一任务重复设置时后写
+// 覆盖先写。任务若在 Run 之前异常退出，残留条目会在下次启动时被覆盖/消费，
+// 条目数上限是任务数，无需额外清理。
+func (p *Pipeline) SetSealAsyncForTask(taskID string, async bool) {
+	p.sealAsyncByTask.Store(taskID, async)
+}
+
+// takeSealAsync 取出并消费任务级封卷模式令牌；不存在时回退到默认值。
+func (p *Pipeline) takeSealAsync(taskID string) bool {
+	if value, ok := p.sealAsyncByTask.LoadAndDelete(taskID); ok {
+		if async, ok := value.(bool); ok {
+			return async
+		}
+	}
+	return p.currentSealAsync()
+}
+
+// currentSealAsync 返回未按任务指定时的封卷模式：显式设置优先，否则取包变量默认值。
+func (p *Pipeline) currentSealAsync() bool {
+	p.sealMu.RLock()
+	defer p.sealMu.RUnlock()
+	if p.sealAsyncSet {
+		return p.sealAsync
+	}
+	return sealCommitAsync
 }
 
 // New 创建增量备份编排器。
@@ -81,12 +136,23 @@ const (
 // 变化文件切块的并行度。包级变量只在测试中调整，用于覆盖串行/多 worker 路径；
 // 生产代码保持默认值，不修改。
 var (
-	// sealCommitAsync 控制封卷索引提交是否走后台流水线。生产恒为 true；
-	// 测试可临时置 false 得到与旧实现一致的同步串行参考实现，用于对拍。
+	// sealCommitAsync 是封卷模式的最终兜底默认值：既没有按任务设置
+	// （SetSealAsyncForTask）也没有默认设置（SetSealAsync）时，prepare 用它
+	// 初始化本次运行的快照。生产恒为 true；测试可临时置 false 得到与旧实现
+	// 一致的同步串行参考实现，用于对拍。一旦显式设置，以设置值为准，本变量
+	// 不再参与。
 	sealCommitAsync = true
 
-	// sealRecordHook 仅供测试注入段B错误，生产恒为 nil。
+	// sealRecordHook 仅供测试注入索引事务错误，生产恒为 nil。
 	sealRecordHook func(context.Context, *run, *volume.SealedVolume, *volume.SealedVolume, []core.BlockRef, map[blockKey]int64, string) ([]int64, []createdVolume, error)
+
+	// sealWorkerHook 仅供测试在 worker 开始处理一个封卷任务时注入行为（例如
+	// 阻塞以观察主 goroutine 是否继续推进），生产恒为 nil。
+	sealWorkerHook func(*sealCommitTask)
+
+	// sealHandoffHook 仅供测试在主 goroutine 把一个封卷任务移交给 worker 后
+	// 调用，用于观察主流程是否能在 worker 封卷期间推进到下一卷，生产恒为 nil。
+	sealHandoffHook func(*sealCommitTask)
 
 	// chunkDefaultWorkers 是读不到可用 CPU 数（chunkWorkerCPU 返回 0 或负数）
 	// 时，单个增量任务切块使用的默认 worker 数。
@@ -145,6 +211,10 @@ func (p *Pipeline) Run(ctx context.Context, task config.Task) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+	// 暂停门闸：未暂停立即返回；暂停时原地冻结，继续后接着跑；取消优先。
+	if err := taskpause.Wait(ctx); err != nil {
+		return result, err
+	}
 
 	r, err := p.prepare(ctx, task)
 	if err != nil {
@@ -154,8 +224,10 @@ func (p *Pipeline) Run(ctx context.Context, task config.Task) (Result, error) {
 
 	result, err = r.run(ctx)
 	if err != nil && !r.committed {
-		// 失败路径：先等待段B全部完成并应用结果，确保 cleanupFailure 能看到
-		// 所有已入队封卷（否则会漏掉正在后台提交的卷，留下孤儿卷/记录）。
+		// 失败路径：先等待后台 seal worker 全部完成（含 journal 清理）、
+		// 应用结果，确保 cleanupFailure 能看到所有已入队封卷（否则会漏掉
+		// 正在后台封存的卷，留下孤儿卷/记录）。worker 退出后才调用
+		// cleanupFailure，其中的 journal.clear 不会与 worker 的 add/remove 并发。
 		r.shutdownSeals()
 		r.cleanupFailure()
 	}
@@ -197,6 +269,11 @@ type createdVolume struct {
 type run struct {
 	p    *Pipeline
 	task config.Task
+
+	// sealAsync 是本次 run 启动时快照的封卷模式，整个运行期固定不变。
+	// 绝不在 run 过程中再读 Pipeline 的字段，保证同一任务不会前后混用
+	// 异步/同步编排。
+	sealAsync bool
 
 	source string
 	target string
@@ -263,42 +340,50 @@ type run struct {
 	committed      bool
 	warnings       []string
 
-	// sealCommit 把封卷的“索引记账”与“卷落盘”拆开，缩短封卷停顿。
-	// 段A（主 goroutine）：writer.Seal + journal.add + WriteIndexVolume +
-	// journal.add，卷文件原子改名后立即把段B任务入队并返回，让下一卷的
-	// 数据写入与段B的索引提交重叠。
-	// 段B（单一后台 goroutine，串行消费）：recordVolumes 索引事务 +
-	// journal.remove + block ID 回填 + 日志。索引库单连接只允许一个写事务，
-	// 因此段B必须串行，不能并发消费。
+	// sealWorker 把整段封卷（dblock 落盘 + pending 登记 + dindex 落盘 +
+	// pending 登记 + 索引事务 + pending 移除）全部从主 goroutine 移入一个
+	// 后台单 goroutine。主 goroutine 在 ShouldSeal 时只做快照与移交，立即
+	// 返回继续压缩/写入下一卷；机械盘 fsync 不再造成主流程锯齿停顿。
+	//
+	// worker 是唯一调用 journal.add/remove 的地方，journal.clear 仍在主
+	// goroutine，但只在 worker 退出后（flush/shutdown 之后）调用。索引库
+	// 单连接只允许一个写事务，因此 worker 也必须串行消费，不能并发。
 	//
 	// 正确性约束：block ID 回填是硬依赖——buildFileList/ensureBlockSet 在
-	// 段B完成前不能读取未回填的 id。主流程在 buildFileList 前显式
-	// flushSeals 等待全部段B任务完成，确保 ID 回填与 createdVolumes/错误
+	// worker 完成前不能读取未回填的 id。主流程在 buildFileList 前显式
+	// flushSeals 等待全部任务完成，确保 ID 回填与 createdVolumes/错误
 	// 收集对后续步骤可见。
 	sealTasks      chan *sealCommitTask
 	sealDone       chan struct{}
-	sealCtx        context.Context   // 段B事务使用的 ctx（来自 run 的 ctx）
+	sealCtx        context.Context   // worker 事务使用的 ctx（来自 run 的 ctx）
 	sealTaskLog    []*sealCommitTask // 主 goroutine 记录入队顺序，供 flush 时按序应用结果
 	sealErr        error             // flushShutdown 后由主 goroutine 读取
 	sealStarted    bool
 	sealsProcessed bool // shutdown 幂等标志
 }
 
-// sealCommitTask 是一个封卷的段B任务：dblock/dindex 已在段A落盘并登记
-// pending，段B只负责索引事务提交。结果字段由段B goroutine 写入，主
-// goroutine 在 close(channel)+wait 后读取（happens-before 成立）。
+// sealCommitTask 是一个完整的封卷任务。主 goroutine 在 ShouldSeal 时把
+// writer、块列表快照、blocklist 快照与 repoint 快照一并移交，并在主
+// goroutine 内立刻清零这些块对应的 newBlock（writeBlock 依赖它判断跨卷
+// 重复引用的 blocklist 块是否要写入当前 dindex）。
 //
-// 注意：block ID 回填、journal.remove、createdVolumes 追加、日志与失败清理
-// 全部放在主 goroutine 的 applySealResult 中完成，避免与 processChanges
-// 的装配 goroutine 并发读写 r.blocks / r.createdVolumes。
+// worker 串行执行：writer.Seal → journal.add(dblock) → WriteIndexVolume
+// → journal.add(dindex) → recordVolumes 索引事务 → journal.remove（成功
+// 或失败清理后）。journal 的 add/remove 都在 worker 内；主 goroutine 只在
+// 结果应用阶段回填 block ID、追加 createdVolumes、记日志与收集错误。
+//
+// 结果字段由 worker 写入，主 goroutine 在 close(channel)+wait 后读取
+// （happens-before 成立）。
 type sealCommitTask struct {
+	writer    *volume.BlockWriter // 移交后只由 worker 使用（单 worker 串行）
+	listItems map[string][]byte   // currentListItems 深拷贝快照，worker 只读
 	sealed    *volume.SealedVolume
 	indexVol  *volume.SealedVolume
-	blocks    []core.BlockRef
-	repoint   map[blockKey]int64 // segment A 时的 repointBlocks 快照
-	createdAt string             // 段A计算的 UTC RFC3339，避免段B并发调用注入时钟
+	blocks    []core.BlockRef    // writer.Blocks() 快照，清零 newBlock 前取得
+	repoint   map[blockKey]int64 // 移交时的 repointBlocks 快照
+	createdAt string             // 移交时计算的 UTC RFC3339，避免并发调用注入时钟
 
-	// 段B写入：
+	// worker 写入：
 	blockIDs []int64
 	created  []createdVolume
 	err      error
@@ -359,6 +444,7 @@ func (r *run) run(ctx context.Context) (Result, error) {
 
 	if len(r.changes.Added) == 0 && len(r.changes.Changed) == 0 && len(r.changes.Deleted) == 0 {
 		r.info("[%s] 无变化，跳过新版本", r.task.ID)
+		// 无变化路径在 startSealWorker 之前返回，没有 worker 在跑，clear 安全。
 		r.journal.clear()
 		r.removeEmptyTmpDir()
 		return result, nil
@@ -370,11 +456,13 @@ func (r *run) run(ctx context.Context) (Result, error) {
 		return result, err
 	}
 
-	// 段B后台提交器在写卷前启动；processChanges 中的每次封卷都会把段B任务
-	// 入队，立即开始下一卷的数据写入。sealCommitAsync=false 时不启动，走
-	// 与旧实现完全一致的同步串行路径（测试对拍用）。
-	if sealCommitAsync {
-		r.startSealCommitter(ctx)
+	// 后台 seal worker 在写卷前启动；processChanges 中每次 ShouldSeal 都把
+	// 当前 writer 与快照整个移交给 worker，主流程立即开始下一卷。worker
+	// 串行完成整段封卷（含 fsync 与索引事务），不再卡住主 goroutine。
+	// r.sealAsync=false 时不启动，走与旧实现完全一致的同步串行路径
+	// （测试对拍/用户手动关闭双缓冲时用）。
+	if r.sealAsync {
+		r.startSealWorker(ctx)
 	}
 
 	if err := r.processChanges(ctx); err != nil {
@@ -383,12 +471,17 @@ func (r *run) run(ctx context.Context) (Result, error) {
 	if err := r.sealCurrent(ctx); err != nil {
 		return result, err
 	}
-	// 段B的 block ID 回填是 buildFileList 的硬依赖：显式等待全部段B任务
-	// 完成，之后 createdVolumes/sealErr 都对当前 goroutine 可见。
+	// worker 的 block ID 回填是 buildFileList 的硬依赖：显式等待全部封卷
+	// 任务完成，之后 createdVolumes/sealErr 都对当前 goroutine 可见。
 	if err := r.flushSeals(ctx); err != nil {
 		return result, err
 	}
 	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	// 封卷全部完成、进入清单阶段前的门闸：此处没有在途 worker 任务或 DB 事务，
+	// 暂停只冻结主流程的下一阶段，不会让 flushSeals 等不到 worker。
+	if err := taskpause.Wait(ctx); err != nil {
 		return result, err
 	}
 
@@ -400,6 +493,9 @@ func (r *run) run(ctx context.Context) (Result, error) {
 	result.Bytes = bytes
 
 	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if err := taskpause.Wait(ctx); err != nil {
 		return result, err
 	}
 
@@ -415,7 +511,8 @@ func (r *run) run(ctx context.Context) (Result, error) {
 	result.NewVersion = true
 	result.Timestamp = r.startedAt.UTC().Format(time.RFC3339)
 
-	// 版本提交成功：pending 清单里不应再有本任务的卷，删除清单文件。
+	// 版本提交成功：pending 清单里不应再有本任务的卷。worker 已在 flushSeals
+	// 中退出（journal.add/remove 全部完成），此处 clear 安全。
 	r.journal.clear()
 
 	elapsed := r.p.now().Sub(r.startedAt)
@@ -449,12 +546,23 @@ func (p *Pipeline) prepare(ctx context.Context, task config.Task) (*run, error) 
 	if task.Blocksize < 0 {
 		return nil, fmt.Errorf("块大小 %d 无效：不能为负数", task.Blocksize)
 	}
+	if task.Blocksize > config.MaxIncrementalBlocksize {
+		return nil, fmt.Errorf("块大小 %d 字节无效：不能超过 %d 字节（64 MiB）",
+			task.Blocksize, config.MaxIncrementalBlocksize)
+	}
 	if task.DblockSize == 0 {
 		task.DblockSize = defaultDblockSize
 	}
 	if task.DblockSize < 0 {
 		return nil, fmt.Errorf("数据卷大小 %d 无效：不能为负数", task.DblockSize)
 	}
+	if task.DblockSize > config.MaxIncrementalDblockSize {
+		return nil, fmt.Errorf("数据卷大小 %d 字节无效：不能超过 %d 字节（1 GiB）",
+			task.DblockSize, config.MaxIncrementalDblockSize)
+	}
+	// 注意：dblock_size >= 2*blocksize 的相互约束只在 config.ValidateTask 校验。
+	// pipeline 被直接调用（测试/CLI）时允许 dblock_size == blocksize，用于构造
+	// “每块封一个卷”的边界测试数据；该场景不会 OOM，只是卷数量多。
 
 	source, target, targetCreated, err := precheckPaths(task)
 	if err != nil {
@@ -487,9 +595,13 @@ func (p *Pipeline) prepare(ctx context.Context, task config.Task) (*run, error) 
 		}
 	}
 
+	// 运行期冻结：构造 run 时一次性快照封卷模式，之后所有判断只读
+	// r.sealAsync。任务级令牌在此消费（LoadAndDelete），保证并发任务不会读到
+	// 彼此的设置；运行中再改 Pipeline 设置也不影响本次运行。
 	r := &run{
 		p:                  p,
 		task:               task,
+		sealAsync:          p.takeSealAsync(task.ID),
 		source:             source,
 		target:             target,
 		startedAt:          p.now(),
@@ -524,8 +636,8 @@ func (p *Pipeline) prepare(ctx context.Context, task config.Task) (*run, error) 
 
 // close 释放运行资源。清理已完成（成功或失败）后调用。
 func (r *run) close() {
-	// 兜底：任何路径退出前都确保段B goroutine 退出，避免它仍在访问索引库
-	// 时被 db.Close() 打断，也避免遗留 goroutine（race/泄漏）。
+	// 兜底：任何路径退出前都确保 seal worker 退出，避免它仍在写 journal
+	// 或访问索引库时被 db.Close() 打断，也避免遗留 goroutine（race/泄漏）。
 	r.shutdownSeals()
 	r.clearActive()
 	if r.lock != nil {

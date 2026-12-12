@@ -177,5 +177,23 @@ func (d *DB) initialize(ctx context.Context) error {
 	if err := d.migrate(ctx); err != nil {
 		return err
 	}
+	// 单 v1 schema 不做版本升级；新增的 repair_verify_plan 表用幂等建表让
+	// 老 v1 库平滑获得能力，而不改变 schema_migrations 版本。
+	if err := d.ensureRepairTables(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureRepairTables 幂等创建校验修复计划表。可重复调用。
+func (d *DB) ensureRepairTables(ctx context.Context) error {
+	if _, err := d.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS repair_verify_plan (
+		id         INTEGER PRIMARY KEY CHECK (id = 1),
+		signature  TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		payload    TEXT NOT NULL
+	)`); err != nil {
+		return fmt.Errorf("创建校验修复计划表失败: %w", err)
+	}
 	return nil
 }

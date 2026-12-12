@@ -99,6 +99,16 @@ var schemaV1 = []string{
 		block_volume_id INTEGER NOT NULL REFERENCES remotevolume(id),
 		PRIMARY KEY (index_volume_id, block_volume_id)
 	)`,
+	// repair_verify_plan 保存最近一次 verify 的块级修复计划，供紧随其后的
+	// repair 直接复用，避免整轮重扫。单行记录，signature 绑定卷文件签名；
+	// 签名不匹配或修复成功后即失效。该表在每次 Open 都幂等创建（见 ensureRepairTables），
+	// 以便老 v1 库平滑获得该能力而不引入 schema 版本升级。
+	`CREATE TABLE IF NOT EXISTS repair_verify_plan (
+		id         INTEGER PRIMARY KEY CHECK (id = 1),
+		signature  TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		payload    TEXT NOT NULL
+	)`,
 	// 对账/保留/校验的查询热路径依赖这些二级索引，直接随 v1 建好。
 	`CREATE INDEX ix_block_volume ON block(volume_id)`,
 	`CREATE INDEX ix_blocksetentry_block ON blocksetentry(block_id)`,

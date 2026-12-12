@@ -339,7 +339,9 @@ async function repairAfterVerify(): Promise<void> {
   starting.value = true
   error.value = ''
   try {
-    const started = await startRepair(taskId, 'repair')
+    // 校验完成后直接修复：带上复用意图，后端会校验签名/TTL 后决定是否跳过
+    // 整轮重扫；签名不匹配会自动回退到完整校验，行为对旧后端无影响。
+    const started = await startRepair(taskId, 'repair', true)
     if (mySession !== session || !props.open) return
     applyStartedJob(started)
   } catch (err) {

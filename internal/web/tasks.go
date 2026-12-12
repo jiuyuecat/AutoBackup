@@ -164,6 +164,10 @@ func (s *Server) handleTaskPath(w http.ResponseWriter, r *http.Request) {
 			s.taskRun(w, r, id)
 		case "cancel":
 			s.taskCancel(w, r, id)
+		case "pause":
+			s.taskPause(w, r, id)
+		case "resume":
+			s.taskResume(w, r, id)
 		case "versions":
 			s.taskVersions(w, r, id)
 		case "files":
@@ -556,6 +560,56 @@ func (s *Server) taskCancel(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	if !s.sched.Cancel(id) {
 		writeError(w, r, http.StatusConflict, "任务不在调度器中")
+		return
+	}
+	writeJSON(w, r, http.StatusOK, okBody{OK: true})
+}
+
+// taskPause 暂停运行中或排队中的任务；任务不存在/状态不符时返回 409。
+func (s *Server) taskPause(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST")
+		return
+	}
+	if s.store == nil {
+		s.storeUnavailable(w, r)
+		return
+	}
+	if _, err := s.store.GetTask(r.Context(), id); err != nil {
+		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		return
+	}
+	if s.sched == nil {
+		s.schedulerUnavailable(w, r)
+		return
+	}
+	if !s.sched.PauseTask(id) {
+		writeError(w, r, http.StatusConflict, "任务不在运行或排队中，无法暂停")
+		return
+	}
+	writeJSON(w, r, http.StatusOK, okBody{OK: true})
+}
+
+// taskResume 恢复已暂停的任务；任务不存在或未暂停时返回 409。
+func (s *Server) taskResume(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST")
+		return
+	}
+	if s.store == nil {
+		s.storeUnavailable(w, r)
+		return
+	}
+	if _, err := s.store.GetTask(r.Context(), id); err != nil {
+		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		return
+	}
+	if s.sched == nil {
+		s.schedulerUnavailable(w, r)
+		return
+	}
+	if !s.sched.ResumeTask(id) {
+		writeError(w, r, http.StatusConflict, "任务未暂停或不在调度器中")
 		return
 	}
 	writeJSON(w, r, http.StatusOK, okBody{OK: true})

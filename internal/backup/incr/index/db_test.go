@@ -255,6 +255,7 @@ func TestAPIMethodsOnDBAndTx(t *testing.T) {
 		"ListBlockVolumeNamesByFileSet",
 		"InsertBlockListHash", "ListBlockListHashes",
 		"InsertDeletedBlockIgnore", "InsertIndexBlockLink", "ListIndexBlockLinks",
+		"SaveVerifyPlan", "GetVerifyPlan", "DeleteVerifyPlan",
 	}
 	for _, target := range []struct {
 		name string

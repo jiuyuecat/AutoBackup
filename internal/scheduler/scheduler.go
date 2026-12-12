@@ -2,7 +2,8 @@
 //
 // 调度器只维护 idle/queued/running 状态机与触发逻辑，不实现备份本身：
 // 调用方通过 Runner 注入执行器。任务配置与 task_state 持久化在
-// config.Store；调度器不依赖 internal/state，UI 状态由 app 层同步。
+// config.Store；UI 状态由 app 层同步。可选的 state.Bus（SetBus 注入）
+// 仅用于把任务级暂停暴露到 /api/state 的 active[].paused。
 package scheduler
 
 import (
@@ -16,6 +17,8 @@ import (
 
 	"autobackup/internal/config"
 	"autobackup/internal/logfile"
+	"autobackup/internal/state"
+	"autobackup/internal/taskpause"
 )
 
 // 调度器内部状态，与 Status 返回值一致。
@@ -65,6 +68,9 @@ type taskEntry struct {
 	cancel  context.CancelFunc
 	done    chan struct{} // 当前运行结束时关闭；无运行时为 nil
 	removed bool          // 运行期间任务被删除，结束后从内存表移除
+	// gate 是任务级暂停门闸，懒创建于 PauseTask（含 queued 状态），
+	// 在 take 时注入 runCtx；每次运行结束时清空，保证下次运行拿到全新门闸。
+	gate *taskpause.Gate
 }
 
 // runJob 是队列中取出的一次运行。
@@ -101,6 +107,18 @@ type Scheduler struct {
 	// 同一 owner 重复获取只算一次，释放只影响自己的引用。
 	pauses  map[string]struct{}
 	initErr error
+
+	// bus 用于暴露任务级暂停状态到 /api/state.active[].paused；可为 nil，
+	// 由 app 初始化时通过 SetBus 注入，保持 New/Options 签名不变。
+	bus *state.Bus
+}
+
+// SetBus 注入状态总线，使任务级 Pause/Resume 能同步更新 Active.Paused。
+// 可在 Start 前或运行中调用；未注入时暂停功能仍生效，只是不暴露到 /api/state。
+func (s *Scheduler) SetBus(bus *state.Bus) {
+	s.mu.Lock()
+	s.bus = bus
+	s.mu.Unlock()
 }
 
 // New 构造调度器，不做 IO。opts 非法时错误记录在内部，由 Start 返回。
@@ -321,6 +339,7 @@ func (s *Scheduler) Cancel(taskID string) bool {
 	case statusQueued:
 		s.removeQueuedLocked(taskID)
 		entry.status = statusIdle
+		s.clearTaskGateLocked(entry)
 		// 入队时 next 已被清零；取消排队必须按当前计划重算，否则 checkDue
 		// 会永远跳过零值，任务直到重启/改计划都不会再自动运行。
 		next, nextErr := nextRunAfterCancel(entry.task, entry.lastRun, s.now())
@@ -350,6 +369,80 @@ func (s *Scheduler) Cancel(taskID string) bool {
 	default:
 		s.mu.Unlock()
 		return true
+	}
+}
+
+// PauseTask 暂停指定任务：任务必须存在且处于 running 或 queued 状态。
+// 门闸在首次暂停时懒创建；queued 任务暂停后，一旦被 dispatch 注入门闸即冻结。
+// 同时把 bus 中该任务的 Active.Paused 置为 true。返回是否成功暂停。
+func (s *Scheduler) PauseTask(taskID string) bool {
+	s.mu.Lock()
+	entry := s.tasks[taskID]
+	if entry == nil || (entry.status != statusRunning && entry.status != statusQueued) {
+		s.mu.Unlock()
+		return false
+	}
+	if entry.gate == nil {
+		entry.gate = taskpause.New()
+	}
+	entry.gate.Pause()
+	// 必须在持有 s.mu 时更新 bus：run() 结束时会持同一把锁清门闸并写
+	// paused=false，若这里解锁后再写 true，会把已结束任务的暂停态永久写回，
+	// 而门闸已为 nil，ResumeTask 再也无法清除。
+	if s.bus != nil {
+		s.bus.SetActivePaused(taskID, true)
+	}
+	s.mu.Unlock()
+
+	s.logInfo("任务 %s 已暂停", taskID)
+	return true
+}
+
+// ResumeTask 恢复指定任务：取消其门闸的暂停状态，并清除 Active.Paused。
+// 任务不存在或没有暂停门闸时返回 false。
+func (s *Scheduler) ResumeTask(taskID string) bool {
+	s.mu.Lock()
+	entry := s.tasks[taskID]
+	if entry == nil || entry.gate == nil || !entry.gate.IsPaused() {
+		s.mu.Unlock()
+		return false
+	}
+	entry.gate.Resume()
+	// 与 PauseTask 相同，bus 更新必须在 s.mu 内完成，保持与门闸状态的顺序一致。
+	if s.bus != nil {
+		s.bus.SetActivePaused(taskID, false)
+	}
+	s.mu.Unlock()
+
+	s.logInfo("任务 %s 已继续", taskID)
+	return true
+}
+
+// IsPaused 返回指定任务当前是否处于任务级暂停状态。
+func (s *Scheduler) IsPaused(taskID string) bool {
+	s.mu.Lock()
+	entry := s.tasks[taskID]
+	var gate *taskpause.Gate
+	if entry != nil {
+		gate = entry.gate
+	}
+	s.mu.Unlock()
+	return gate != nil && gate.IsPaused()
+}
+
+// clearTaskGateLocked 清除任务的暂停门闸并同步 Active.Paused；调用方必须持有 s.mu。
+// 在任务结束、取消或从队列移除时调用，保证下次运行拿到全新门闸，不继承暂停态。
+// bus 更新同样必须在锁内完成，避免与 PauseTask 的写回顺序错乱。
+// ClearActivePaused 会移除从未有过真实进度的占位 active 条目：排队任务暂停后
+// 取消/删除时引擎从未启动，只有这里能清理，否则会残留空记录。
+func (s *Scheduler) clearTaskGateLocked(entry *taskEntry) {
+	if entry.gate == nil {
+		return
+	}
+	entry.gate.Resume() // 唤醒可能阻塞在 Wait 的 goroutine，避免泄漏
+	entry.gate = nil
+	if s.bus != nil {
+		s.bus.ClearActivePaused(entry.task.ID)
 	}
 }
 
@@ -536,6 +629,7 @@ func (s *Scheduler) reload(ctx context.Context) {
 		case statusQueued:
 			s.removeQueuedLocked(id)
 			entry.status = statusIdle
+			s.clearTaskGateLocked(entry)
 			delete(s.tasks, id)
 			s.logInfo("任务 %s 已被删除，已从队列移除", id)
 		default:
@@ -577,6 +671,13 @@ func (s *Scheduler) take(ctx context.Context) (*runJob, bool) {
 		}
 
 		runCtx, cancel := context.WithCancel(ctx)
+		// 每次运行都创建新门闸（结束后清空），因此运行中 PauseTask 总能找到
+		// 已注入 context 的门闸；queued 期间若已被暂停则沿用那个门闸，
+		// 一旦 dispatch 即冻结，直到 ResumeTask 或 ctx 取消（取消优先）。
+		if entry.gate == nil {
+			entry.gate = taskpause.New()
+		}
+		runCtx = taskpause.WithGate(runCtx, entry.gate)
 		entry.status = statusRunning
 		entry.next = time.Time{}
 		entry.cancel = cancel
@@ -634,6 +735,7 @@ func (s *Scheduler) run(job *runJob) {
 	entry.cancel = nil
 	entry.lastRun = job.startedAt
 	entry.next = next
+	s.clearTaskGateLocked(entry)
 	if entry.removed {
 		delete(s.tasks, task.ID)
 	}
@@ -754,6 +856,7 @@ func (s *Scheduler) shutdown() {
 	for _, taskID := range s.queue {
 		if entry := s.tasks[taskID]; entry != nil && entry.status == statusQueued {
 			entry.status = statusIdle
+			s.clearTaskGateLocked(entry)
 		}
 	}
 	s.queue = nil

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -361,6 +362,107 @@ func TestSealPipelinePendingJournalReconcile(t *testing.T) {
 		if _, ok := byPath[fmt.Sprintf("base%d.bin", i)]; !ok {
 			t.Fatalf("对账后旧版本缺少 base%d.bin", i)
 		}
+	}
+}
+
+// TestSealWorkerDoesNotBlockMain 验证后台 worker 路径下，封卷（含 fsync 与
+// 索引事务）在 worker 中执行时主流程能继续压缩/写入下一卷。测试用钩子阻塞
+// 第一个封卷任务，观察第二个任务很快被 worker 接收；若封卷仍在主 goroutine
+// 同步执行，则第二个任务无法在超时前开始。
+func TestSealWorkerDoesNotBlockMain(t *testing.T) {
+	withChunkWorkers(t, 1, 1)
+	withSealAsync(t, true)
+
+	h := pipelineNewHarness(t)
+	task := h.task("seal-noblock")
+	task.Blocksize = 128 << 10
+	task.DblockSize = 256 << 10
+	// 12 个不可压缩文件，每个约 200KB，制造至少 3 次封卷。
+	for i := 0; i < 12; i++ {
+		h.write(fmt.Sprintf("n%02d.bin", i), pipelineRandomBytes(t, 200<<10))
+	}
+
+	var (
+		mu          sync.Mutex
+		handoffs    int
+		workerSeen  int
+		firstRun    = make(chan struct{})
+		firstHanded = make(chan struct{})
+		second      = make(chan struct{})
+		releaseSim  = make(chan struct{})
+	)
+	// worker 阻塞在第一个封卷任务；只有主 goroutine 不等待 worker 完成时，
+	// 才会继续处理下一卷并触发第二次移交。
+	sealWorkerHook = func(*sealCommitTask) {
+		mu.Lock()
+		workerSeen++
+		first := workerSeen == 1
+		mu.Unlock()
+		if first {
+			close(firstRun)
+			<-releaseSim // 模拟慢速 fsync/索引事务。
+		}
+	}
+	sealHandoffHook = func(*sealCommitTask) {
+		mu.Lock()
+		handoffs++
+		n := handoffs
+		mu.Unlock()
+		if n == 1 {
+			close(firstHanded)
+		} else if n == 2 {
+			close(second)
+		}
+	}
+	t.Cleanup(func() {
+		sealWorkerHook = nil
+		sealHandoffHook = nil
+		select {
+		case <-releaseSim:
+		default:
+			close(releaseSim)
+		}
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.run(task)
+		done <- err
+	}()
+
+	select {
+	case <-firstHanded:
+	case err := <-done:
+		t.Fatalf("运行过早结束: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("主流程未移交第一个封卷任务")
+	}
+	select {
+	case <-firstRun:
+	case <-time.After(10 * time.Second):
+		t.Fatal("worker 未开始处理第一个封卷任务")
+	}
+
+	// 第一个封卷被 worker 阻塞时，主流程应继续写下一卷并触发第二次移交。
+	select {
+	case <-second:
+	case err := <-done:
+		t.Fatalf("运行过早结束: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("第一个封卷被阻塞时，第二个封卷任务迟迟未移交；封卷可能仍在主 goroutine 同步执行")
+	}
+
+	close(releaseSim)
+	if err := <-done; err != nil {
+		t.Fatalf("运行失败: %v", err)
+	}
+
+	db := h.openIndex(task.ID)
+	if got := len(pipelineVolumeFiles(t, h.target, ".dblock.zip")); got < 3 {
+		t.Fatalf("dblock 卷数 = %d, want >= 3", got)
+	}
+	if blocks, err := db.ListAllBlocks(context.Background()); err != nil || len(blocks) == 0 {
+		t.Fatalf("索引库无块: %d %v", len(blocks), err)
 	}
 }
 

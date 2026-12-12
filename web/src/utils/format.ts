@@ -147,7 +147,11 @@ export function estimateETA(
   const byteEta = total > 0 && done > 0 && done < total ? (total - done) / (done / elapsed) : null
   const fileEta =
     fTotal > 0 && fDone > 0 && fDone < fTotal ? (fTotal - fDone) / (fDone / elapsed) : null
-  if (byteEta !== null && fileEta !== null) return Math.min(byteEta, fileEta)
+  // 取 max 而非 min：文件维度在"小文件先处理完、剩大文件"时会远超字节进度，
+  // min 会系统性低估 ETA（实测文件完成 81% 而字节仅 60% 时，min 报 3 分钟、
+  // 真实超过 10 分钟）。宁可高估也不要低估——用户看到提前完成会开心，
+  // 看到"还剩3分钟却跑了10分钟"则会失去信任。
+  if (byteEta !== null && fileEta !== null) return Math.max(byteEta, fileEta)
   if (byteEta !== null) return byteEta
   if (fileEta !== null) return fileEta
 

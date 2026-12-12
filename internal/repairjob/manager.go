@@ -91,14 +91,15 @@ type Options struct {
 
 // jobEntry 是队列中的作业及其执行所需的私有字段；字段由 Manager.mu 保护。
 type jobEntry struct {
-	job         Job
-	task        config.Task
-	names       []string
-	others      []string
-	cleanupMode orphan.CleanupMode
-	allowDList  bool
-	cancel      context.CancelFunc
-	done        chan struct{}
+	job             Job
+	task            config.Task
+	names           []string
+	others          []string
+	cleanupMode     orphan.CleanupMode
+	allowDList      bool
+	reuseVerifyPlan bool
+	cancel          context.CancelFunc
+	done            chan struct{}
 	// coordHeld 表示该作业已在共享协调器中登记，终态时需要 End；由
 	// Manager.mu 保护，避免重复释放。
 	coordHeld bool
@@ -229,6 +230,10 @@ type SubmitRequest struct {
 	// AllowDList 表示用户已确认可以把未记录的 dlist 一起隔离或删除；
 	// 为 false 时存在未记录 dlist 直接拒绝清理。
 	AllowDList bool
+	// ReuseVerifyPlan 表示 repair 作业应优先复用上次 verify 落盘的块级修复
+	// 计划（签名/TTL/磁盘一致性校验通过才命中，否则回退完整 inspect）。
+	// 仅对 ModeRepair 生效；不传时保持原有全量扫描行为。
+	ReuseVerifyPlan bool
 }
 
 // Submit 以任务 ID 与模式提交作业；等价于只填 TaskID/Mode 的 SubmitRequest。
@@ -262,6 +267,7 @@ func (m *Manager) SubmitRequest(req SubmitRequest) (*Job, error) {
 		return nil, err
 	}
 	entry.allowDList = req.AllowDList
+	entry.reuseVerifyPlan = req.ReuseVerifyPlan && mode == ModeRepair
 	if m.restoreActive != nil && m.restoreActive(entry.job.TaskID) {
 		return nil, &restoreJobActiveError{taskID: entry.job.TaskID}
 	}
@@ -606,11 +612,12 @@ func (m *Manager) runJob(ctx context.Context, entry *jobEntry) {
 // executeVerifyRepair 调用现有 repair 引擎，保持 verify/repair 的原有行为。
 func (m *Manager) executeVerifyRepair(ctx context.Context, entry *jobEntry) jobOutcome {
 	report, runErr := m.run(ctx, repair.Options{
-		Task:       entry.task,
-		IndexPath:  filepath.Join(m.dataDir, "index", entry.job.TaskID+".db"),
-		Log:        m.log,
-		Now:        m.now,
-		VerifyOnly: entry.job.Mode == ModeVerify,
+		Task:            entry.task,
+		IndexPath:       filepath.Join(m.dataDir, "index", entry.job.TaskID+".db"),
+		Log:             m.log,
+		Now:             m.now,
+		VerifyOnly:      entry.job.Mode == ModeVerify,
+		ReuseVerifyPlan: entry.reuseVerifyPlan,
 		Progress: func(progress repair.Progress) {
 			m.applyProgress(entry, progress)
 		},

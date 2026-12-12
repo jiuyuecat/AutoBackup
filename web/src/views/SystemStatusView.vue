@@ -931,7 +931,8 @@ onBeforeUnmount(() => {
   order: 3;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
-  align-items: start;
+  /* 沿用 V1.12 队列/运行中任务的等高修法：拉伸两卡，避免磁盘速度指标变长后底部错位。 */
+  align-items: stretch;
 }
 
 .sys-server-card {

@@ -14,6 +14,7 @@ import (
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/backup/incr/volume"
 	"autobackup/internal/fsutil"
+	"autobackup/internal/taskpause"
 )
 
 // preloadBlocks 在变化文件处理开始前一次性把索引库中的全部块读入内存，
@@ -104,6 +105,10 @@ func (r *run) processChanges(ctx context.Context) error {
 			if runCtx.Err() != nil {
 				return
 			}
+			// 派发循环顶部尚未持有预算或 channel 槽位，阻塞在门闸上安全。
+			if err := taskpause.Wait(runCtx); err != nil {
+				return
+			}
 			size := entry.Meta.Size
 			if size < 0 {
 				size = 0
@@ -132,6 +137,13 @@ func (r *run) processChanges(ctx context.Context) error {
 					if !ok {
 						return
 					}
+					// 已从队列取出任务但尚未开始切块；此时不持有下游需要的
+					// channel 槽位或输出资源，阻塞到 Resume 后接着切块。错误时
+					// 必须归还本次任务占用的预算，避免预算泄漏导致派发端死锁。
+					if err := taskpause.Wait(runCtx); err != nil {
+						budget.release(job.reserved)
+						return
+					}
 					res := r.chunkFile(runCtx, job.index, entries[job.index], job.reserved)
 					select {
 					case results <- res:
@@ -153,6 +165,12 @@ assemble:
 	for i := range entries {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			err = ctxErr
+			break
+		}
+		// 装配循环每条目写入前检查门闸：暂停时原地冻结，不会写入半个条目，
+		// 也不持下游 channel 槽位；取消优先由下面的统一分支处理。
+		if waitErr := taskpause.Wait(ctx); waitErr != nil {
+			err = waitErr
 			break
 		}
 		entry := &entries[i]
@@ -187,6 +205,12 @@ assemble:
 						pending[got.index] = got
 					case <-runCtx.Done():
 						err = runCtx.Err()
+						break assemble
+					}
+					// 结果已收进本地 pending，未占用 channel 槽位，阻塞不会让
+					// worker 卡在发送上；取消由 runCtx.Done() 分支优先处理。
+					if waitErr := taskpause.Wait(ctx); waitErr != nil {
+						err = waitErr
 						break assemble
 					}
 				}
@@ -349,6 +373,11 @@ func (r *run) commitChunks(ctx context.Context, entry core.Entry, content core.F
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		// 每块写入前检查门闸：此处不持有 channel 槽位或索引事务，暂停时在本块
+		// 边界冻结，继续后接着写下一块。无门闸时 Wait 返回 ctx.Err()，语义不变。
+		if err := taskpause.Wait(ctx); err != nil {
+			return nil, err
+		}
 		data := []byte(nil)
 		if i < len(blockData) {
 			data = blockData[i]
@@ -359,6 +388,9 @@ func (r *run) commitChunks(ctx context.Context, entry core.Entry, content core.F
 	}
 	for _, list := range content.BlockLists {
 		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
 			return nil, err
 		}
 		if err := r.writeBlock(ctx, list.Ref, list.Data, true); err != nil {
@@ -389,6 +421,12 @@ func (r *run) processFile(ctx context.Context, entry core.Entry) (*pendingFile, 
 			callbackErr = ctxErr
 			return ctxErr
 		}
+		// 大文件流式切块的每块回调在装配 goroutine 执行，不持下游资源；
+		// 门闸错误经 callbackErr 向上传递，与取消错误同路径处理。
+		if waitErr := taskpause.Wait(ctx); waitErr != nil {
+			callbackErr = waitErr
+			return waitErr
+		}
 		if werr := r.writeBlock(ctx, ref, data, false); werr != nil {
 			callbackErr = werr
 			return werr
@@ -413,6 +451,9 @@ func (r *run) processFile(ctx context.Context, entry core.Entry) (*pendingFile, 
 	// 写入 list/<hash> 条目。
 	for _, list := range content.BlockLists {
 		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
 			return nil, err
 		}
 		if err := r.writeBlock(ctx, list.Ref, list.Data, true); err != nil {
@@ -489,16 +530,17 @@ func (r *run) writeBlock(ctx context.Context, ref core.BlockRef, data []byte, li
 	return nil
 }
 
-// sealCommitBuffer 是段B任务队列的缓冲深度。段B只在索引库中做事务提交，
-// 缓冲足够深时主流程的封卷入队不会阻塞，从而与下一卷的数据写入重叠。
-// 缓冲满时入队会阻塞，作为背压保证不会无限堆积任务；正确性不受影响。
+// sealCommitBuffer 是封卷任务队列的缓冲深度。worker 在后台完成全部封卷 IO
+// 与索引事务，缓冲足够深时主流程的移交不会阻塞，从而与下一卷的数据写入
+// 重叠。缓冲满时移交会阻塞，作为背压保证不会无限堆积任务；正确性不受影响。
 const sealCommitBuffer = 128
 
-// startSealCommitter 启动段B后台提交器。必须在任何 writeBlock/sealCurrent
-// 之前调用；段B goroutine 生命周期由 flushSeals/shutdownSeals 管理。
-// ctx 是本次运行的 ctx：取消后 recordVolumes 的事务随 ctx 回滚（与串行实现
-// 一致），段B任务仍会被串行消费完，由 flush/shutdown 统一收集错误与清理。
-func (r *run) startSealCommitter(ctx context.Context) {
+// startSealWorker 启动后台封卷 worker（单一 goroutine）。必须在任何
+// writeBlock/sealCurrent 之前调用；worker 生命周期由 flushSeals/shutdownSeals
+// 管理。ctx 是本次运行的 ctx：取消后 recordVolumes 事务随 ctx 回滚（与串行
+// 实现一致），worker 仍会把已接收的任务串行处理完并清理文件/journal，由
+// flush/shutdown 统一收集错误。
+func (r *run) startSealWorker(ctx context.Context) {
 	if r.sealStarted {
 		return
 	}
@@ -510,36 +552,129 @@ func (r *run) startSealCommitter(ctx context.Context) {
 	go func() {
 		defer close(r.sealDone)
 		for task := range r.sealTasks {
-			r.doSealCommit(task)
+			r.doSealTask(task)
 		}
 	}()
 }
 
-// doSealCommit 在段B goroutine 中串行执行 recordVolumes 索引事务。
-// 索引库单连接只允许一个写事务，因此段B必须是单 goroutine，不可并发。
-// 只写任务自己的结果字段，不触碰 run 的其他状态。
-func (r *run) doSealCommit(task *sealCommitTask) {
+// doSealTask 在 worker goroutine 中串行完成一整段封卷，顺序固定为：
+//
+//	writer.Seal → journal.add(dblock) → WriteIndexVolume → journal.add(dindex)
+//	→ recordVolumes 索引事务 → journal.remove（成功/失败都要移除已添加的卷名）
+//
+// journal 的 add 与 remove 都收敛在这里，主 goroutine 完全不碰；索引库单连接
+// 只允许一个写事务，worker 也必须串行，不能并发消费。worker 只写任务自己的
+// 结果字段，不触碰 r.blocks/r.createdVolumes 等主 goroutine 独占的状态。
+func (r *run) doSealTask(task *sealCommitTask) {
+	// writer/listItems 只在 worker 内使用，任务完成后立即释放，避免随
+	// sealTaskLog 常驻到 flush；blocks/repoint 留给主 goroutine 的
+	// applySealResult 使用（回填 block ID），在那里统一清空。
+	defer func() {
+		task.listItems = nil
+		task.writer = nil
+	}()
+
+	ctx := r.sealCtx
+	writer := task.writer
+
+	if sealWorkerHook != nil {
+		sealWorkerHook(task)
+	}
+
+	// 取消可能在移交后、worker 取到任务前发生：此时卷还没落盘，直接 Abort
+	// 删除临时文件，与串行实现在 Seal 前检查 ctx 的行为一致。
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = writer.Abort()
+		task.err = ctxErr
+		return
+	}
+
+	// 1. dblock：manifest + Close + fsync + 原子改名 + SyncDir（重 IO）。
+	sealed, err := writer.Seal()
+	task.sealed = sealed
+	if err != nil {
+		if sealed != nil {
+			r.removeVolumeFile(sealed.Path)
+		}
+		_ = writer.Abort()
+		if errors.Is(err, volume.ErrNoBlocks) {
+			// 空卷：与串行实现一致视为成功，无文件也无 journal 记录。
+			return
+		}
+		task.err = err
+		return
+	}
+
+	// dblock 已原子改名但尚未记账：先登记 pending，随后才写 dindex，保证
+	// 崩溃对账能精确清理“已落盘未记账”的卷。
+	r.journal.add(sealed.Name)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		r.removeVolumeFile(sealed.Path)
+		r.journal.remove(sealed.Name)
+		task.err = ctxErr
+		return
+	}
+
+	// 2. dindex：完整压缩 + fsync + 原子改名（另一段重 IO）。
+	indexVol, err := volume.WriteIndexVolume(volume.WriteIndexOptions{
+		TargetDir:   r.target,
+		TaskID:      r.task.ID,
+		Blocksize:   r.task.Blocksize,
+		SourceOS:    fsutil.OSName(),
+		Now:         r.p.now,
+		BlockVolume: *sealed,
+		Blocks:      task.blocks,
+		ListItems:   task.listItems,
+	})
+	task.indexVol = indexVol
+	if err != nil {
+		if indexVol != nil {
+			r.removeVolumeFile(indexVol.Path)
+		}
+		r.removeVolumeFile(sealed.Path)
+		r.journal.remove(sealed.Name)
+		task.err = err
+		return
+	}
+	r.journal.add(indexVol.Name)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		r.removeVolumeFile(indexVol.Path)
+		r.removeVolumeFile(sealed.Path)
+		r.journal.remove(sealed.Name, indexVol.Name)
+		task.err = ctxErr
+		return
+	}
+
+	// 3. 索引事务：取消时随 ctx 回滚，与串行实现一致。
 	var ids []int64
 	var created []createdVolume
-	var err error
 	if sealRecordHook != nil {
-		ids, created, err = sealRecordHook(r.sealCtx, r, task.sealed, task.indexVol, task.blocks, task.repoint, task.createdAt)
+		ids, created, err = sealRecordHook(ctx, r, sealed, indexVol, task.blocks, task.repoint, task.createdAt)
 	} else {
-		ids, created, err = r.recordVolumesSnapshot(r.sealCtx, task.sealed, task.indexVol, task.blocks, task.repoint, task.createdAt)
+		ids, created, err = r.recordVolumesSnapshot(ctx, sealed, indexVol, task.blocks, task.repoint, task.createdAt)
 	}
 	if err != nil {
-		// 与串行实现一致：取消优先于底层错误返回 context.Canceled。
-		if ctxErr := r.sealCtx.Err(); ctxErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
 			err = ctxErr
 		}
+		// 事务未提交：删除本次写出的两个卷文件，旧卷不动；pending 记录
+		// 一并移除，不留孤儿卷、也不留错误的 journal 项。
+		r.removeVolumeFile(indexVol.Path)
+		r.removeVolumeFile(sealed.Path)
+		r.journal.remove(sealed.Name, indexVol.Name)
+		task.err = err
+		return
 	}
+
+	// 索引库已提交：两个卷都已记账，pending 记录可以移除。
+	r.journal.remove(sealed.Name, indexVol.Name)
 	task.blockIDs = ids
 	task.created = created
-	task.err = err
 }
 
-// flushSeals 关闭段B队列并等待全部任务完成，然后按入队顺序应用结果：
-// block ID 回填、journal.remove、createdVolumes 追加、日志与失败清理。
+// flushSeals 关闭 worker 队列并等待全部任务完成，然后按入队顺序应用结果：
+// block ID 回填、createdVolumes 追加、日志与错误收集。journal.add/remove 与
+// 卷文件清理都由 worker 在后台完成，apply 阶段不再触碰 journal。
 // 必须在 buildFileList 之前调用——block ID 回填是后续 blockset 装配的硬依赖。
 // 幂等：重复调用只返回首次收集到的错误。
 func (r *run) flushSeals(ctx context.Context) error {
@@ -559,8 +694,10 @@ func (r *run) flushSeals(ctx context.Context) error {
 	return r.sealErr
 }
 
-// shutdownSeals 是失败/关闭路径上的兜底：确保段B goroutine 退出并应用已入队
-// 任务的结果（使 createdVolumes 完整，供 cleanupFailure 清理）。幂等。
+// shutdownSeals 是失败/关闭路径上的兜底：确保 worker 退出、journal 清理
+// 完成，并应用已入队任务的结果（使 createdVolumes 完整，供 cleanupFailure
+// 清理）。幂等。cleanupFailure 中的 journal.clear 只在本函数返回后调用，
+// 因此不会与 worker 的 add/remove 并发。
 func (r *run) shutdownSeals() {
 	if r == nil || !r.sealStarted || r.sealsProcessed {
 		return
@@ -568,33 +705,36 @@ func (r *run) shutdownSeals() {
 	_ = r.flushSeals(context.Background())
 }
 
-// applySealResult 在主 goroutine 中应用一个段B任务的结果。所有对 r.blocks、
-// r.createdVolumes、r.journal 的写都只在主 goroutine 进行，与装配 goroutine
-// 处理其他块互不冲突。
+// applySealResult 在主 goroutine 中应用一个封卷任务的结果：block ID 回填、
+// createdVolumes 追加、日志与错误收集。journal 与卷文件已由 worker 处理。
 func (r *run) applySealResult(task *sealCommitTask) {
-	// 结果已应用（含失败路径）：释放段A快照持有的块列表与 repoint 映射，避免
-	// 多卷运行期间全部封卷数据一直挂在 sealTaskLog 上直到 run 结束。所需信息
-	// 已吸收到 journal/createdVolumes/blocks，此处清空安全。
+	// 结果已应用（含失败路径）：释放移交快照持有的引用，避免多卷运行期间
+	// 全部封卷数据一直挂在 sealTaskLog 上直到 run 结束。所需信息已吸收到
+	// journal/createdVolumes/blocks，此处清空安全。
 	defer func() {
 		task.blocks = nil
 		task.repoint = nil
+		task.listItems = nil
+		task.writer = nil
 	}()
 
+	if task.sealed == nil {
+		// 空卷（ErrNoBlocks）或取消时 worker 已中止 writer：没有可应用结果，
+		// 但错误仍需收集。
+		if task.err != nil && r.sealErr == nil {
+			r.sealErr = task.err
+		}
+		return
+	}
 	if task.err != nil {
-		// 与串行实现一致：索引事务失败时删除本次写出的两个卷文件，
-		// 旧卷不动；journal 条目保留，由 cleanupFailure 统一清理。
-		r.removeVolumeFile(task.indexVol.Path)
-		r.removeVolumeFile(task.sealed.Path)
+		// 卷文件与 journal 已由 worker 清理；这里只收集错误。
 		if r.sealErr == nil {
 			r.sealErr = task.err
 		}
 		return
 	}
 
-	// 索引库已提交：两个卷的 pending 记录可以移除。
-	r.journal.remove(task.sealed.Name, task.indexVol.Name)
 	r.createdVolumes = append(r.createdVolumes, task.created...)
-
 	for i, ref := range task.blocks {
 		block, ok := r.blocks[blockKey{hash: ref.Hash, size: ref.Size}]
 		if !ok {
@@ -606,10 +746,16 @@ func (r *run) applySealResult(task *sealCommitTask) {
 	r.info("[写卷] %s (%d 块, %d 字节)", task.sealed.Name, len(task.blocks), task.sealed.Size)
 }
 
-// sealCurrent 封存当前 dblock：段A同步完成卷落盘与入队，段B异步做索引提交。
+// sealCurrent 在主 goroutine 只做“移交”：把当前 writer 与相关快照交给后台
+// seal worker，随后立刻清空自己的 writer/currentListItems/repointBlocks，返回
+// 继续压缩/写入下一卷。重 IO（两个卷的 fsync）与索引事务全在 worker 中完成。
 //
-// 顺序固定为“dblock 原子改名 → dindex 原子改名 → 索引记账（异步）”。段A的
-// 每一步失败都会删除本次写出的文件；已提交的旧卷不受影响。
+// 移交前必须在主 goroutine 同步清零 block.newBlock：writeBlock 依赖它判断
+// “跨卷重复引用的 blocklist 块是否需要再写入当前卷的 currentListItems”。若
+// 延迟到 worker，下一卷遇到上一卷已封存的 blocklist 块时会误把它再加进当前
+// dindex，破坏与串行实现逐字节一致。ID 回填才是硬依赖，留到 flush 完成。
+//
+// r.sealAsync=false 时走与旧实现完全一致的同步串行路径（对拍/手动关闭双缓冲）。
 func (r *run) sealCurrent(ctx context.Context) error {
 	if r.writer == nil {
 		return nil
@@ -621,56 +767,48 @@ func (r *run) sealCurrent(ctx context.Context) error {
 		_ = writer.Abort()
 		return err
 	}
-
-	// ---- 段A（同步，主 goroutine）----
-	sealed, err := writer.Seal()
-	if err != nil {
-		if sealed != nil {
-			r.removeVolumeFile(sealed.Path)
-		}
+	// 封卷移交/同步封存前检查门闸：此时 writer 已从 r 摘下但尚未落盘，暂停时
+	// 原地冻结，继续后再封存；不在 worker 内部等待，避免 flushSeals 等不到。
+	if err := taskpause.Wait(ctx); err != nil {
 		_ = writer.Abort()
-		if errors.Is(err, volume.ErrNoBlocks) {
-			return nil
-		}
-		return fmt.Errorf("封存数据卷失败: %w", err)
-	}
-	// dblock 已原子改名到正式路径，但尚未记账；先写入 pending 清单。
-	r.journal.add(sealed.Name)
-
-	blocks := writer.Blocks()
-	if err := ctx.Err(); err != nil {
-		r.removeVolumeFile(sealed.Path)
 		return err
 	}
 
-	indexVol, err := volume.WriteIndexVolume(volume.WriteIndexOptions{
-		TargetDir:   r.target,
-		TaskID:      r.task.ID,
-		Blocksize:   r.task.Blocksize,
-		SourceOS:    fsutil.OSName(),
-		Now:         r.p.now,
-		BlockVolume: *sealed,
-		Blocks:      blocks,
-		ListItems:   r.currentListItems,
-	})
-	if err != nil {
-		if indexVol != nil {
-			r.removeVolumeFile(indexVol.Path)
+	// ---- 同步串行实现（r.sealAsync=false，对拍/用户关闭双缓冲）----
+	// 顺序与旧实现一致：dblock 落盘 → journal.add → dindex 落盘 →
+	// journal.add → 索引事务 → journal.remove。
+	if !r.sealAsync {
+		sealed, err := writer.Seal()
+		if err != nil {
+			if sealed != nil {
+				r.removeVolumeFile(sealed.Path)
+			}
+			_ = writer.Abort()
+			if errors.Is(err, volume.ErrNoBlocks) {
+				return nil
+			}
+			return fmt.Errorf("封存数据卷失败: %w", err)
 		}
-		r.removeVolumeFile(sealed.Path)
-		return fmt.Errorf("写索引卷失败: %w", err)
-	}
-	r.journal.add(indexVol.Name)
-
-	if err := ctx.Err(); err != nil {
-		r.removeVolumeFile(indexVol.Path)
-		r.removeVolumeFile(sealed.Path)
-		return err
-	}
-
-	// ---- 段B（异步，后台单 goroutine 串行）----
-	// 测试对拍：关闭异步时走与旧实现一致的同步提交路径。
-	if !sealCommitAsync {
+		r.journal.add(sealed.Name)
+		blocks := writer.Blocks()
+		indexVol, err := volume.WriteIndexVolume(volume.WriteIndexOptions{
+			TargetDir:   r.target,
+			TaskID:      r.task.ID,
+			Blocksize:   r.task.Blocksize,
+			SourceOS:    fsutil.OSName(),
+			Now:         r.p.now,
+			BlockVolume: *sealed,
+			Blocks:      blocks,
+			ListItems:   r.currentListItems,
+		})
+		if err != nil {
+			if indexVol != nil {
+				r.removeVolumeFile(indexVol.Path)
+			}
+			r.removeVolumeFile(sealed.Path)
+			return fmt.Errorf("写索引卷失败: %w", err)
+		}
+		r.journal.add(indexVol.Name)
 		blockIDs, err := r.recordVolumes(ctx, sealed, indexVol, blocks)
 		if err != nil {
 			r.removeVolumeFile(indexVol.Path)
@@ -692,54 +830,57 @@ func (r *run) sealCurrent(ctx context.Context) error {
 		return nil
 	}
 
-	// repointBlocks 在此处快照：段B只读取快照，避免与后续 writeBlock 对新
-	// key 的写入并发（r.repointBlocks 由主 goroutine 独占写）。
+	// ---- 异步 worker 路径 ----
+	// 快照必须在主 goroutine 完成：blocks 来自 writer，清零 newBlock 之前取；
+	// currentListItems 的 byte slice 与 repointBlocks 都要深拷贝，之后主
+	// goroutine 重置自己的 map，worker 只读快照。
+	blocks := writer.Blocks()
+	listItems := make(map[string][]byte, len(r.currentListItems))
+	for hash, data := range r.currentListItems {
+		listItems[hash] = append([]byte(nil), data...)
+	}
 	repoint := make(map[blockKey]int64, len(r.repointBlocks))
 	for key, id := range r.repointBlocks {
 		repoint[key] = id
 	}
 	task := &sealCommitTask{
-		sealed:    sealed,
-		indexVol:  indexVol,
+		writer:    writer,
 		blocks:    blocks,
+		listItems: listItems,
 		repoint:   repoint,
 		createdAt: r.p.now().UTC().Format(time.RFC3339),
 	}
-	select {
-	case r.sealTasks <- task:
-		// 只在入队成功后登记：若因取消未入队，段B不会处理该任务，
-		// 记入日志会导致 applySealResult 读到未填充的 blockIDs。
-		r.sealTaskLog = append(r.sealTaskLog, task)
-	case <-ctx.Done():
-		// 入队时已取消（缓冲满且 ctx 同时结束）：段A已把两个卷原子改名落盘
-		// 并登记 journal。这里同步执行段B——用已取消的 ctx 事务必然失败并
-		// 回滚，applySealResult 随即删除本次卷文件，保证不留孤儿卷、也不
-		// 依赖 cleanupFailure 的 journal 清理（它在失败路径会 clear journal）。
-		r.doSealCommit(task)
-		r.applySealResult(task)
-		return ctx.Err()
-	}
 
-	// block.newBlock 标记必须同步清零：writeBlock 依赖它判断“跨卷重复引用的
-	// blocklist 块是否需要再写入当前卷的 currentListItems”。如果延迟到段B，
-	// 下一卷遇到上一卷已封存的 blocklist 块时会误把它再加进当前 dindex，
-	// 破坏与串行实现逐字节一致。ID 回填才是硬依赖，留到 flush 完成。
+	// 立刻清零 newBlock，让写下一卷时 blocklist 跨卷引用判断正确。
 	for _, ref := range blocks {
 		if block, ok := r.blocks[blockKey{hash: ref.Hash, size: ref.Size}]; ok {
 			block.newBlock = false
 		}
 	}
-
-	// dindex 写完后立即清空当前卷的 blocklist 集合，让下一卷从干净状态开始。
-	// 段A已经把 currentListItems 的内容传递给 WriteIndexVolume（其内部按哈希
-	// 排序并同步写入卷），不再需要它；段B只处理块 ID 与索引库。
+	// 下一卷使用干净的 blocklist 集合；快照已交给 worker，不必再持有。
 	r.currentListItems = make(map[string][]byte)
+
+	select {
+	case r.sealTasks <- task:
+		// 只在入队成功后登记：若因取消未入队，worker 不会处理该任务，
+		// 记入日志会导致 applySealResult 读到未填充的结果字段。
+		r.sealTaskLog = append(r.sealTaskLog, task)
+		if sealHandoffHook != nil {
+			sealHandoffHook(task)
+		}
+	case <-ctx.Done():
+		// 入队时已取消（缓冲满且 ctx 同时结束）：卷尚未落盘。这里直接在
+		// 主 goroutine 中止 writer（删除临时文件），不登记任务，保证不留
+		// 临时卷；没有 journal 记录，也不依赖 cleanupFailure。
+		_ = writer.Abort()
+		return ctx.Err()
+	}
 	return nil
 }
 
 // recordVolumes 在单个索引事务中记录 dblock、dindex、块与 indexblocklink。
 // 返回与 blocks 顺序一致的块记录 ID。它使用当前 r.repointBlocks 的快照，
-// 并在成功时把 createdVolumes 追加到 r——供不启用段B的调用/测试使用。
+// 并在成功时把 createdVolumes 追加到 r——供同步串行路径/测试使用。
 func (r *run) recordVolumes(ctx context.Context, sealed, indexVol *volume.SealedVolume, blocks []core.BlockRef) ([]int64, error) {
 	repoint := make(map[blockKey]int64, len(r.repointBlocks))
 	for key, id := range r.repointBlocks {
@@ -753,10 +894,10 @@ func (r *run) recordVolumes(ctx context.Context, sealed, indexVol *volume.Sealed
 	return ids, nil
 }
 
-// recordVolumesSnapshot 是段B的核心：在单个索引事务中记录 dblock、dindex、
-// 块与 indexblocklink。repoint 是段A时的 repointBlocks 快照，避免段B读取
+// recordVolumesSnapshot 在单个索引事务中记录 dblock、dindex、块与
+// indexblocklink。repoint 是移交时的 repointBlocks 快照，避免 worker 读取
 // 主 goroutine 仍在写入的 map。返回的 createdVolumes 由主 goroutine 在
-// applySealResult 中追加，不在段B内触碰共享状态。
+// applySealResult 中追加，不在 worker 内触碰共享状态。
 func (r *run) recordVolumesSnapshot(ctx context.Context, sealed, indexVol *volume.SealedVolume, blocks []core.BlockRef, repoint map[blockKey]int64, createdAt string) ([]int64, []createdVolume, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {

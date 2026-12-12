@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,6 +79,10 @@ func (r *backupRunner) RunTask(ctx context.Context, task config.Task) error {
 		result, err := r.engine.Run(ctx, task)
 		files, bytes, output, warnings, runErr = result.Files, result.Bytes, result.OutputPath, result.Warnings, err
 	case config.TaskTypeIncremental:
+		// 每次启动前读一次设置并按任务 ID 写入令牌：运行中的任务不受设置变化
+		// 影响，下一个启动的任务使用新值；并发任务各自消费自己的令牌，不会
+		// 读到其他任务的设置。缺失/非法值按默认 true（双缓冲开启）处理。
+		r.pipeline.SetSealAsyncForTask(task.ID, r.incrementalSealAsync(ctx))
 		result, err := r.pipeline.Run(ctx, task)
 		files, bytes, warnings, runErr = result.Files, result.Bytes, result.Warnings, err
 		if result.NewVersion {
@@ -126,6 +131,29 @@ func (r *backupRunner) RunTask(ctx context.Context, task config.Task) error {
 	}
 	r.publishOutcome(task, status, output, warnings, runErr)
 	return runErr
+}
+
+// incrementalSealAsync 读取 incr.seal_async 设置，解析为布尔值；读取失败、
+// 键缺失或值非法时按默认 true（后台双缓冲开启）处理。
+func (r *backupRunner) incrementalSealAsync(ctx context.Context) bool {
+	if r.store == nil {
+		return true
+	}
+	settings, err := r.store.GetSettings(ctx)
+	if err != nil {
+		r.log.Warn("读取增量封卷设置失败，使用默认开启: %v", err)
+		return true
+	}
+	value, ok := settings[config.SettingSealAsync]
+	if !ok {
+		return true
+	}
+	async, err := strconv.ParseBool(strings.TrimSpace(value))
+	if err != nil {
+		r.log.Warn("增量封卷设置值 %q 无效，使用默认开启", value)
+		return true
+	}
+	return async
 }
 
 // publishOutcome 把一次备份的结束摘要、警告与计数写入共享状态。

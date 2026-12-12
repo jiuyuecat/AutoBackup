@@ -171,8 +171,7 @@ func (r *runner) writeDIndex(ctx context.Context, bv *blockVolumeState) error {
 		return fmt.Errorf("登记索引卷关联失败: %w", err)
 	}
 	bv.indexVolumes = append(bv.indexVolumes, *record)
-	r.volumesTotal++
-	r.volumesChecked++
+	// 修复阶段新建的索引卷不参与校验分母；它只在修复报告里体现。
 	return nil
 }
 

@@ -153,8 +153,7 @@ func (r *runner) writeDList(ctx context.Context, fv *volumeState, set index.File
 				r.warn("归档旧清单卷 %s 失败: %v", oldName, err)
 			}
 		}
-		r.volumesTotal++
-		r.volumesChecked++
+		// 修复阶段重建的清单卷不参与校验分母；它只在修复报告里体现。
 		return nil
 	}
 	return fmt.Errorf("清单卷名连续 %d 次与索引库记录冲突，无法重建", dlistRepairAttempts)

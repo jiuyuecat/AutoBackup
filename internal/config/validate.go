@@ -18,6 +18,17 @@ var keepTimePattern = regexp.MustCompile(`^([0-9]+)[mhd]$`)
 // 溢出，也避免异常配置删除所有历史版本。
 const MaxKeepTimeDays = 3650
 
+// 增量任务的块大小上下界。默认值是 1 MiB / 50 MiB；上界防止单块缓冲直接
+// 吃光内存，也避免单个数据卷过大导致封卷时长时间占用内存与磁盘。
+//
+// 数据卷必须至少容纳两个块：封卷阈值是 dblock_size - blocksize，若
+// dblock_size <= blocksize 则阈值 <= 0，ShouldSeal 恒真，退化为“每块封一个
+// 卷”，海量小文件会耗尽 inode/磁盘。
+const (
+	MaxIncrementalBlocksize  = 64 << 20 // 64 MiB
+	MaxIncrementalDblockSize = 1 << 30  // 1 GiB
+)
+
 // ParseKeepTime 把 Nm/Nh/Nd 解析为时间间隔；空值返回 useTime=false。
 // 非法格式、非正数与超出 MaxKeepTimeDays 都返回中文错误。
 func ParseKeepTime(value string) (time.Duration, bool, error) {
@@ -146,8 +157,22 @@ func ValidateTask(t Task) error {
 	if t.Blocksize <= 0 {
 		return newValidationError("blocksize", "块大小 %d 无效：必须大于 0", t.Blocksize)
 	}
+	if t.Blocksize > MaxIncrementalBlocksize {
+		return newValidationError("blocksize", "块大小 %d 字节无效：不能超过 %d 字节（64 MiB）",
+			t.Blocksize, MaxIncrementalBlocksize)
+	}
 	if t.DblockSize <= 0 {
 		return newValidationError("dblock_size", "数据卷大小 %d 无效：必须大于 0", t.DblockSize)
+	}
+	if t.DblockSize > MaxIncrementalDblockSize {
+		return newValidationError("dblock_size", "数据卷大小 %d 字节无效：不能超过 %d 字节（1 GiB）",
+			t.DblockSize, MaxIncrementalDblockSize)
+	}
+	// 仅增量任务使用块/卷大小：数据卷至少要容纳两个块，否则封卷阈值
+	// dblock_size-blocksize <= 0 恒真，每个块都会封成一个卷。
+	if t.Type == TaskTypeIncremental && t.DblockSize < 2*t.Blocksize {
+		return newValidationError("dblock_size",
+			"数据卷大小 %d 字节无效：必须至少是块大小 %d 字节的 2 倍", t.DblockSize, t.Blocksize)
 	}
 	if strings.TrimSpace(t.Schedule) == "" {
 		return newValidationError("schedule", "调度计划不能为空")

@@ -22,6 +22,9 @@ type repairJobBody struct {
 
 type repairRequestBody struct {
 	Mode string `json:"mode"`
+	// ReuseLastVerify 表示“校验后直接修复”：repair 会先尝试复用上次 verify
+	// 落盘的块级修复计划。字段缺省/为 false 时保持原有全量扫描行为，API 向后兼容。
+	ReuseLastVerify bool `json:"reuse_last_verify"`
 }
 
 func (s *Server) repairUnavailable(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +69,11 @@ func (s *Server) taskRepair(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 
-	job, err := s.repair.Submit(id, mode)
+	job, err := s.repair.SubmitRequest(repairjob.SubmitRequest{
+		TaskID:          id,
+		Mode:            mode,
+		ReuseVerifyPlan: body.ReuseLastVerify,
+	})
 	if err != nil {
 		writeRepairSubmitError(w, r, err)
 		return

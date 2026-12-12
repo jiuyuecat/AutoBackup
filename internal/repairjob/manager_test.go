@@ -431,7 +431,20 @@ func TestPublishOutcomeSimplifiesWarningText(t *testing.T) {
 	}
 	waitRepairjob(t, m, job.ID)
 
-	snap := h.bus.Snapshot()
+	// finish 先在锁内写终态、解锁后才 publishOutcome 写 Bus，waitRepairjob
+	// 看到终态时通知可能尚未写入；轮询等待三条通知（两条警告 + 一条摘要）到齐。
+	deadline := time.Now().Add(repairjobTestTimeout)
+	var snap state.Snapshot
+	for {
+		snap = h.bus.Snapshot()
+		if len(snap.Warnings) >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			break // 超时仍断言，让失败信息显示实际 warnings
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	want := []string{
 		"[修复] 跳过 session.lock：文件被其他程序占用",
 		"[修复] 仅校验模式：没有修改任何卷或索引库",
@@ -453,5 +466,51 @@ func TestPublishOutcomeSimplifiesWarningText(t *testing.T) {
 	done, _ := m.Get(job.ID)
 	if len(done.Warnings) != 2 || done.Warnings[0] != raw {
 		t.Errorf("作业历史警告应保留原文: %v", done.Warnings)
+	}
+}
+
+// TestReuseVerifyPlanForwarded 验证复用意图只由 SubmitRequest 显式开启时
+// 才传给 repair 引擎；不传字段时保持原有全量扫描行为（API 向后兼容）。
+func TestReuseVerifyPlanForwarded(t *testing.T) {
+	h := newRepairjobHarness(t)
+	h.task("inc-task", config.TaskTypeIncremental)
+	got := make(chan bool, 2)
+	m := h.manager(func(_ context.Context, opts repair.Options) (repair.Report, error) {
+		got <- opts.ReuseVerifyPlan
+		return repair.Report{}, nil
+	})
+	startRepairjobManager(t, m)
+
+	job1, err := m.Submit("inc-task", ModeRepair)
+	if err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	waitRepairjob(t, m, job1.ID)
+	if used := <-got; used {
+		t.Fatal("未声明复用时不应启用 ReuseVerifyPlan")
+	}
+
+	// 同一任务需等待前一个作业结束（done 后允许再次提交）。
+	job2, err := m.SubmitRequest(SubmitRequest{
+		TaskID: "inc-task", Mode: ModeRepair, ReuseVerifyPlan: true,
+	})
+	if err != nil {
+		t.Fatalf("提交复用作业失败: %v", err)
+	}
+	waitRepairjob(t, m, job2.ID)
+	if used := <-got; !used {
+		t.Fatal("SubmitRequest.ReuseVerifyPlan 未传给 repair 引擎")
+	}
+
+	// verify 模式即使带上意图也不生效。
+	job3, err := m.SubmitRequest(SubmitRequest{
+		TaskID: "inc-task", Mode: ModeVerify, ReuseVerifyPlan: true,
+	})
+	if err != nil {
+		t.Fatalf("提交 verify 失败: %v", err)
+	}
+	waitRepairjob(t, m, job3.ID)
+	if used := <-got; used {
+		t.Fatal("verify 模式不应启用 ReuseVerifyPlan")
 	}
 }

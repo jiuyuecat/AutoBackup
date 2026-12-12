@@ -29,6 +29,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'run', id: string): void
   (e: 'cancel', id: string): void
+  (e: 'pause', id: string, paused: boolean): void
   (e: 'edit', id: string): void
   (e: 'delete', row: TaskRow): void
   (e: 'restore', id: string): void
@@ -55,9 +56,21 @@ function canCancel(row: TaskRow): boolean {
   return isActiveStatus(row.status)
 }
 
+/** 任务是否处于暂停状态（来自 SSE 快照的 Active 条目；排队中也可能暂停）。 */
+function pausedOf(row: TaskRow): boolean {
+  return activeOf(row.id)?.paused === true
+}
+
+/** 暂停中的任务状态文案覆盖为“已暂停”，色调为 warn。 */
+function displayedStatus(row: TaskRow): { label: string; tone: string } {
+  if (pausedOf(row)) return { label: '已暂停', tone: 'warn' }
+  const info = statusInfo(row.status)
+  return { label: info.label, tone: info.tone }
+}
+
 function statusIcon(row: TaskRow): IconName {
   if (!row.enabled) return 'archive'
-  switch (statusInfo(row.status).tone) {
+  switch (displayedStatus(row).tone) {
     case 'ok':
       return 'check-circle'
     case 'err':
@@ -72,7 +85,7 @@ function statusIcon(row: TaskRow): IconName {
 }
 
 function statusTone(row: TaskRow): string {
-  return row.enabled ? `tone-${statusInfo(row.status).tone}` : 'tone-idle'
+  return row.enabled ? `tone-${displayedStatus(row).tone}` : 'tone-idle'
 }
 
 function activeOf(id: string): ActiveProgress | undefined {
@@ -101,6 +114,10 @@ const etaState = new Map<string, EtaState>()
 function etaOf(id: string): string {
   const item = activeOf(id)
   if (item === undefined) return '计算中'
+
+  // 暂停期间后端不再推进 bytes_done，elapsed 继续增长会把 ETA 误算成“即将完成”。
+  // 直接冻结文案，且不改动缓存状态，继续后沿用同一 started_at 正常重算。
+  if (item.paused) return '已暂停'
 
   // 当前时间由前端在 SSE 帧到达时取，不依赖后端持续推 now。
   const seconds = estimateETA(
@@ -255,8 +272,8 @@ function move(id: string, delta: number): void {
               <span class="task-title">{{ row.name }}</span>
               <span class="task-id-chip">{{ row.id }}</span>
               <span class="type-pill" :class="`type-${row.type}`">{{ typeLabel(row.type) }}</span>
-              <span class="status-pill" :class="`tone-${statusInfo(row.status).tone}`">
-                <span class="status-dot"></span>{{ statusInfo(row.status).label }}
+              <span class="status-pill" :class="`tone-${displayedStatus(row).tone}`">
+                <span class="status-dot"></span>{{ displayedStatus(row).label }}
               </span>
               <span v-if="!row.enabled" class="tag tag-muted task-disabled-tag">已禁用</span>
             </span>
@@ -283,9 +300,21 @@ function move(id: string, delta: number): void {
               type="button"
               class="task-action"
               :disabled="busy"
+              :aria-label="`${pausedOf(row) ? '继续' : '暂停'}任务 ${row.name}`"
+              :title="pausedOf(row) ? '继续' : '暂停'"
+              @click.stop="emit('pause', row.id, pausedOf(row))"
+            >
+              <AppIcon :name="pausedOf(row) ? 'play' : 'clock'" :size="13" />
+              <span>{{ pausedOf(row) ? '继续' : '暂停' }}</span>
+            </button>
+            <button
+              v-if="canCancel(row)"
+              type="button"
+              class="task-action"
+              :disabled="busy"
               :aria-label="`取消运行任务 ${row.name}`"
               title="取消运行"
-              @click="emit('cancel', row.id)"
+              @click.stop="emit('cancel', row.id)"
             >
               <AppIcon name="stop" :size="13" />
               <span>取消运行</span>
@@ -403,7 +432,7 @@ function move(id: string, delta: number): void {
           <div>
             <dt>状态</dt>
             <dd>
-              {{ statusInfo(row.status).label }}
+              {{ displayedStatus(row).label }}
               <span class="task-hint">· {{ row.enabled ? '已启用' : '已禁用' }}</span>
             </dd>
           </div>

@@ -108,9 +108,10 @@ func TestSettingsDefaultsAndOverrides(t *testing.T) {
 	s := newTestStore(t)
 
 	wantDefaults := map[string]string{
-		"web.host":  "0.0.0.0",
-		"web.port":  "8234",
-		"log.level": "info",
+		"web.host":        "0.0.0.0",
+		"web.port":        "8234",
+		"log.level":       "info",
+		"incr.seal_async": "true",
 	}
 	got, err := s.GetSettings(ctx)
 	if err != nil {

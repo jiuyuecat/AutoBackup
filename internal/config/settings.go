@@ -11,9 +11,10 @@ import (
 // 设置键的唯一来源。Web 写入白名单、需要重启的键、默认值与应用读取都从
 // SettingSpecs 派生，避免多处枚举不同步。取值见 DEVELOPMENT.md 第 5 节。
 const (
-	SettingWebHost  = "web.host"
-	SettingWebPort  = "web.port"
-	SettingLogLevel = "log.level"
+	SettingWebHost   = "web.host"
+	SettingWebPort   = "web.port"
+	SettingLogLevel  = "log.level"
+	SettingSealAsync = "incr.seal_async"
 )
 
 // SettingSpec 描述一个设置键的默认值与生效方式。
@@ -28,6 +29,9 @@ var SettingSpecs = []SettingSpec{
 	{Key: SettingWebHost, Default: "0.0.0.0", RestartRequired: true},
 	{Key: SettingWebPort, Default: "8234", RestartRequired: true},
 	{Key: SettingLogLevel, Default: "info", RestartRequired: true},
+	// 增量封卷双缓冲开关：重启标志为 false，保存后对下次启动的任务立即生效；
+	// 运行中的任务已在启动时快照该值，不受运行中修改影响。
+	{Key: SettingSealAsync, Default: "true", RestartRequired: false},
 }
 
 // IsSettingKey 判断 key 是否为有效设置键。

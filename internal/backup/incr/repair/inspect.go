@@ -13,6 +13,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	"autobackup/internal/backup/incr/core"
 	"autobackup/internal/backup/incr/index"
@@ -30,6 +31,73 @@ func keyOfBlock(block index.Block) blockKey {
 	return blockKey{hash: block.Hash, size: block.Size}
 }
 
+// inspectTask 是一个实际会被校验的 dblock，以及它的块与索引关联；
+// 这些信息在规划阶段一次性读好，校验阶段直接复用，保证分母与实际路径一致。
+type inspectTask struct {
+	vol    index.RemoteVolume
+	blocks []index.Block
+	links  []index.IndexBlockLink
+}
+
+// inspectPlan 是本轮真正会执行的校验工作集合。分母来自它，绝不在扫描过程中
+// 跟随计数一起递增，否则进度条会恒为 100%。
+type inspectPlan struct {
+	files      []index.RemoteVolume
+	blocks     []inspectTask
+	indexCount int
+}
+
+// buildInspectPlan 按 inspect 相同的过滤规则预先算出待校验卷集合：
+//   - 只校验被版本引用的 dlist；
+//   - 只校验含块记录的 dblock；
+//   - 只校验这些 dblock 关联、且索引库中有记录的 dindex，每个 ID 只算一次。
+//
+// 额外保留一个“收尾”名额（+1）：最后一个卷校验完后进度条不能满格，
+// 因为后面还有影响分析与修复阶段，直到 Run 上报“完成”才补齐。
+func (r *runner) buildInspectPlan(ctx context.Context, all []index.RemoteVolume) (*inspectPlan, error) {
+	plan := &inspectPlan{}
+	fileVolumeIDs := make(map[int64]bool)
+	for _, set := range r.fileSets {
+		fileVolumeIDs[set.VolumeID] = true
+	}
+	byType := make(map[string][]index.RemoteVolume)
+	for _, vol := range all {
+		byType[vol.Type] = append(byType[vol.Type], vol)
+	}
+
+	for _, vol := range byType["files"] {
+		if fileVolumeIDs[vol.ID] {
+			plan.files = append(plan.files, vol)
+		}
+	}
+
+	indexIDs := make(map[int64]bool)
+	for _, vol := range byType["blocks"] {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		blocks, err := r.db.ListBlocksByVolume(ctx, vol.ID)
+		if err != nil {
+			return nil, fmt.Errorf("读取数据卷 %s 的块失败: %w", vol.Name, err)
+		}
+		if len(blocks) == 0 {
+			continue
+		}
+		links, err := r.db.ListIndexBlockLinksByBlockVolume(ctx, vol.ID)
+		if err != nil {
+			return nil, fmt.Errorf("读取数据卷 %s 的索引关联失败: %w", vol.Name, err)
+		}
+		plan.blocks = append(plan.blocks, inspectTask{vol: vol, blocks: blocks, links: links})
+		for _, link := range links {
+			if _, ok := r.volumeByID[link.IndexVolumeID]; ok {
+				indexIDs[link.IndexVolumeID] = true
+			}
+		}
+	}
+	plan.indexCount = len(indexIDs)
+	return plan, nil
+}
+
 // inspect 检查所有被版本引用的卷，定位坏 dblock 与坏 dindex/dlist。
 func (r *runner) inspect(ctx context.Context) error {
 	all, err := r.db.ListVolumes(ctx, "")
@@ -43,66 +111,181 @@ func (r *runner) inspect(ctx context.Context) error {
 		r.volumeByID[vol.ID] = vol
 	}
 
-	fileVolumeIDs := make(map[int64]bool)
-	for _, set := range r.fileSets {
-		fileVolumeIDs[set.VolumeID] = true
+	plan, err := r.buildInspectPlan(ctx, all)
+	if err != nil {
+		return err
+	}
+	// 固定分母：实际卷数 + 收尾阶段。计数只在下面单向递增。
+	r.volumesTotal = len(plan.files) + len(plan.blocks) + plan.indexCount + 1
+	for _, task := range plan.blocks {
+		r.blocksTotal += len(task.blocks)
 	}
 
-	// 先收集 dblock，后续按 dblock 检查关联的 dindex。
-	byType := make(map[string][]index.RemoteVolume)
-	for _, vol := range all {
-		byType[vol.Type] = append(byType[vol.Type], vol)
-	}
-
-	for _, vol := range byType["files"] {
+	for _, vol := range plan.files {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if !fileVolumeIDs[vol.ID] {
-			continue
 		}
 		st, err := r.inspectSimpleVolume(ctx, vol)
 		if err != nil {
 			return err
 		}
 		r.fileVolumes = append(r.fileVolumes, st)
-		r.volumesTotal++
 		r.volumesChecked++
 	}
 
-	for _, vol := range byType["blocks"] {
+	// 同一 dindex 可能被多个 dblock 引用；整文件读取+哈希只做一次，
+	// 但关联仍逐条登记到每个 bv，修复阶段据此判断是否需要重建 dindex。
+	inspectedIndexes := make(map[int64]*volumeState, plan.indexCount)
+	countIndex := func(iv index.RemoteVolume) (*volumeState, error) {
+		if st := inspectedIndexes[iv.ID]; st != nil {
+			return st, nil
+		}
+		st, err := r.inspectSimpleVolume(ctx, iv)
+		if err != nil {
+			return nil, err
+		}
+		inspectedIndexes[iv.ID] = st
+		r.indexVolumes = append(r.indexVolumes, st)
+		r.volumesChecked++
+		return st, nil
+	}
+
+	if inspectParallel && len(plan.blocks) > 1 {
+		if err := r.inspectBlockVolumesParallel(ctx, plan.blocks, inspectedIndexes); err != nil {
+			return err
+		}
+	} else {
+		for _, task := range plan.blocks {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			vol := task.vol
+			bv := &blockVolumeState{
+				volumeState: r.inspectBlockFile(vol),
+				blocks:      task.blocks,
+				goodKeys:    make(map[blockKey]bool),
+				affected:    make(map[string]bool),
+				versions:    make(map[string]bool),
+			}
+			r.blockVolumes = append(r.blockVolumes, bv)
+			if err := r.readDBlock(ctx, bv); err != nil {
+				return err
+			}
+			r.volumesChecked++
+			r.blocksChecked += len(task.blocks)
+			r.progress("校验数据卷", vol.Name)
+
+			for _, link := range task.links {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				iv, ok := r.volumeByID[link.IndexVolumeID]
+				if !ok {
+					r.addError("数据卷 %s 关联的索引卷记录 %d 不存在", vol.Name, link.IndexVolumeID)
+					continue
+				}
+				if _, err := countIndex(iv); err != nil {
+					return err
+				}
+				bv.indexVolumes = append(bv.indexVolumes, iv)
+			}
+		}
+	}
+
+	r.finalizeInspectReport()
+	return nil
+}
+
+// inspectBlockVolumesParallel 并行校验多个 dblock 卷。DB 查询已在
+// buildInspectPlan 中由主 goroutine 串行完成，这里 worker 只做纯 CPU/IO 的
+// inspectBlockFile + readDBlock，不触碰 r 的任何共享可变字段。结果按任务
+// 顺序回主 goroutine 汇总：警告回放、进度计数、dindex 去重校验与关联登记
+// 均保持与串行实现逐条一致。
+func (r *runner) inspectBlockVolumesParallel(ctx context.Context, tasks []inspectTask, inspectedIndexes map[int64]*volumeState) error {
+	type blockResult struct {
+		bv       *blockVolumeState
+		warnings []inspectWarning
+		err      error
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan int)
+	results := make([]blockResult, len(tasks))
+	workerCount := inspectWorkerCount()
+	if workerCount > len(tasks) {
+		workerCount = len(tasks)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < workerCount; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if runCtx.Err() != nil {
+					return
+				}
+				task := tasks[idx]
+				bv := &blockVolumeState{
+					volumeState: r.inspectBlockFile(task.vol),
+					blocks:      task.blocks,
+					goodKeys:    make(map[blockKey]bool),
+					affected:    make(map[string]bool),
+					versions:    make(map[string]bool),
+				}
+				var warnings []inspectWarning
+				clone := r.inspectClone(&warnings)
+				err := clone.readDBlock(runCtx, bv)
+				results[idx] = blockResult{bv: bv, warnings: warnings, err: err}
+				if err != nil {
+					cancel()
+					return
+				}
+			}
+		}()
+	}
+
+	// 派发在独立 goroutine 中完成，主 goroutine 只负责按序收结果；取消时
+	// 关闭 jobs 后等待所有 worker 退出，不留泄漏 goroutine。
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(jobs)
+		for i := range tasks {
+			select {
+			case jobs <- i:
+			case <-runCtx.Done():
+				return
+			}
+		}
+	}()
+	wg.Wait()
+
+	// 按任务顺序汇总，保证与串行实现逐字段一致。
+	for i, res := range results {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		blocks, err := r.db.ListBlocksByVolume(ctx, vol.ID)
-		if err != nil {
-			return fmt.Errorf("读取数据卷 %s 的块失败: %w", vol.Name, err)
+		if res.err != nil {
+			return res.err
 		}
-		if len(blocks) == 0 {
-			continue
+		task := tasks[i]
+		vol := task.vol
+		bv := res.bv
+		if bv == nil {
+			return fmt.Errorf("校验数据卷 %s 未产生结果", vol.Name)
 		}
-		bv := &blockVolumeState{
-			volumeState: r.inspectBlockFile(vol),
-			blocks:      blocks,
-			goodKeys:    make(map[blockKey]bool),
-			affected:    make(map[string]bool),
-			versions:    make(map[string]bool),
+		for _, w := range res.warnings {
+			r.warn(w.format, w.args...)
 		}
-		r.blocksTotal += len(blocks)
-		r.volumesTotal++
 		r.blockVolumes = append(r.blockVolumes, bv)
-		if err := r.readDBlock(ctx, bv); err != nil {
-			return err
-		}
 		r.volumesChecked++
-		r.blocksChecked += len(blocks)
+		r.blocksChecked += len(task.blocks)
 		r.progress("校验数据卷", vol.Name)
 
-		links, err := r.db.ListIndexBlockLinksByBlockVolume(ctx, vol.ID)
-		if err != nil {
-			return fmt.Errorf("读取数据卷 %s 的索引关联失败: %w", vol.Name, err)
-		}
-		for _, link := range links {
+		for _, link := range task.links {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -111,17 +294,28 @@ func (r *runner) inspect(ctx context.Context) error {
 				r.addError("数据卷 %s 关联的索引卷记录 %d 不存在", vol.Name, link.IndexVolumeID)
 				continue
 			}
-			st, err := r.inspectSimpleVolume(ctx, iv)
-			if err != nil {
-				return err
+			// countIndex 在串行路径中是闭包，这里内联等价逻辑：同一个
+			// dindex 整文件哈希只做一次，关联仍逐条登记到每个 bv。
+			st := inspectedIndexes[iv.ID]
+			if st == nil {
+				var err error
+				st, err = r.inspectSimpleVolume(ctx, iv)
+				if err != nil {
+					return err
+				}
+				inspectedIndexes[iv.ID] = st
+				r.indexVolumes = append(r.indexVolumes, st)
+				r.volumesChecked++
 			}
-			r.indexVolumes = append(r.indexVolumes, st)
 			bv.indexVolumes = append(bv.indexVolumes, iv)
-			r.volumesTotal++
-			r.volumesChecked++
 		}
 	}
+	return nil
+}
 
+// finalizeInspectReport 把校验得到的坏卷汇总进报告。inspect 与复用计划的
+// 路径共用，保证两条路径产生相同的报告结构。
+func (r *runner) finalizeInspectReport() {
 	for _, fv := range r.fileVolumes {
 		if fv.bad {
 			r.addBadVolume(BadVolume{
@@ -157,7 +351,6 @@ func (r *runner) inspect(ctx context.Context) error {
 			Blocks:  len(bv.missing),
 		})
 	}
-	return nil
 }
 
 // addUnrepairableManifest 记录一个 manifest 不可修复的卷，并追加一条
@@ -300,20 +493,86 @@ func (r *runner) readDBlock(ctx context.Context, bv *blockVolumeState) error {
 	r.checkDBlockManifest(zr, bv)
 
 	valid := make(map[blockKey]bool, len(bv.blocks))
+	// 预先筛出需要解压+哈希的条目。zip.File.Open() 只读取共享的
+	// findBodyOffset/decompressor 元数据（只读），底层 *os.File 支持并发
+	// ReadAt；每个条目有独立的 deflate reader 与 CRC 校验状态，可安全并行。
+	// 结果按条目下标收集，主 goroutine 按序汇总，保证 valid/missing/goodKeys
+	// 与警告顺序和串行实现逐字段一致。
+	type entryJob struct {
+		file *zip.File
+		keys []blockKey
+	}
+	type entryResult struct {
+		matched []blockKey
+		readErr error
+	}
+	var jobs []entryJob
 	for _, file := range zr.File {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		keys, ok := byHash[file.Name]
 		if !ok || strings.HasSuffix(file.Name, "/") || file.Name == "manifest.json" {
 			continue
 		}
-		matched, _, readErr := matchDBlockEntry(file, keys)
-		if readErr != nil {
-			r.warn("数据卷 %s 的块 %s 读取失败: %v", bv.vol.Name, file.Name, readErr)
+		jobs = append(jobs, entryJob{file: file, keys: keys})
+	}
+	results := make([]entryResult, len(jobs))
+
+	if inspectParallel && len(jobs) > 1 {
+		workers := inspectWorkerCount()
+		if workers > len(jobs) {
+			workers = len(jobs)
+		}
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		jobCh := make(chan int)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range jobCh {
+					if runCtx.Err() != nil {
+						return
+					}
+					job := jobs[j]
+					matched, _, readErr := matchDBlockEntry(job.file, job.keys)
+					results[j] = entryResult{matched: matched, readErr: readErr}
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(jobCh)
+			for j := range jobs {
+				select {
+				case jobCh <- j:
+				case <-runCtx.Done():
+					return
+				}
+			}
+		}()
+		wg.Wait()
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
+	} else {
+		for j := range jobs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			job := jobs[j]
+			matched, _, readErr := matchDBlockEntry(job.file, job.keys)
+			results[j] = entryResult{matched: matched, readErr: readErr}
+		}
+	}
+
+	// 按 zip 条目顺序汇总，与串行循环完全一致。
+	for j, res := range results {
+		if res.readErr != nil {
+			r.warn("数据卷 %s 的块 %s 读取失败: %v", bv.vol.Name, jobs[j].file.Name, res.readErr)
 			continue
 		}
-		for _, key := range matched {
+		for _, key := range res.matched {
 			valid[key] = true
 		}
 	}

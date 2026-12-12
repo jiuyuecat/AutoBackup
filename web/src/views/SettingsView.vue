@@ -8,6 +8,7 @@ interface SettingsForm {
   host: string
   port: number
   logLevel: string
+  incrSealAsync: boolean
 }
 
 interface ViewBanner {
@@ -27,6 +28,7 @@ const form = reactive<SettingsForm>({
   host: '0.0.0.0',
   port: 8234,
   logLevel: 'info',
+  incrSealAsync: true,
 })
 
 const loading = ref(true)
@@ -47,11 +49,19 @@ function parseInteger(value: string | undefined, fallback: number): number {
   return Number.isInteger(parsed) ? parsed : fallback
 }
 
+function parseBool(value: string | undefined, fallback: boolean): boolean {
+  if (value === undefined) return fallback
+  if (value === 'true' || value === '1') return true
+  if (value === 'false' || value === '0') return false
+  return fallback
+}
+
 function formFromSettings(settings: Record<string, string>): SettingsForm {
   return {
     host: settings['web.host'] ?? '0.0.0.0',
     port: parseInteger(settings['web.port'], 8234),
     logLevel: settings['log.level'] ?? 'info',
+    incrSealAsync: parseBool(settings['incr.seal_async'], true),
   }
 }
 
@@ -61,6 +71,7 @@ function toPayload(value: SettingsForm): Record<string, string> {
     'web.host': value.host.trim(),
     'web.port': String(value.port),
     'log.level': value.logLevel,
+    'incr.seal_async': value.incrSealAsync ? 'true' : 'false',
   }
 }
 
@@ -122,7 +133,7 @@ async function save(): Promise<void> {
     banner.value = result.restartRequired
       ? {
           kind: 'success',
-          text: '设置已保存。Web 或日志设置需要重启 AutoBackup 后生效。',
+          text: '设置已保存。部分设置需重启 AutoBackup 后生效。',
         }
       : { kind: 'success', text: '设置已保存。' }
   } catch (err) {
@@ -311,6 +322,27 @@ onMounted(() => {
         </div>
       </section>
 
+      <section id="settings-incr" class="card settings-card settings-incr-card">
+        <h2>增量备份</h2>
+        <div class="form-grid">
+          <div class="field">
+            <label class="check-row" for="settings-incr-seal-async">
+              <input
+                id="settings-incr-seal-async"
+                v-model="form.incrSealAsync"
+                type="checkbox"
+                :disabled="loading || saving || loadError !== ''"
+              />
+              <span>增量封卷后台写入</span>
+            </label>
+            <div class="hint">
+              关闭后封卷会同步等待磁盘，适合机械盘；开启时后台持续写入，适合固态盘。
+              设置对新任务生效，运行中任务不变。
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section id="settings-yaml" class="card settings-card settings-yaml-card">
         <div class="card-h settings-yaml-head">
           <h2>任务配置导入 / 导出</h2>
@@ -430,6 +462,17 @@ onMounted(() => {
 }
 
 .settings-log-card .form-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.settings-incr-card h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settings-incr-card .form-grid {
   grid-template-columns: minmax(0, 1fr);
 }
 

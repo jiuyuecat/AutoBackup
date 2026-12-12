@@ -242,6 +242,13 @@ func normalizeSettingValue(key string, raw json.RawMessage) (string, error) {
 			return "", errors.New("日志级别必须是 trace、debug、info、warn 或 error")
 		}
 		return value, nil
+
+	case config.SettingSealAsync:
+		value, ok := rawBool(raw)
+		if !ok {
+			return "", errors.New("增量封卷后台写入必须是布尔值")
+		}
+		return strconv.FormatBool(value), nil
 	}
 	return "", fmt.Errorf("未知的设置项 %q", key)
 }
@@ -271,6 +278,27 @@ func rawInteger(raw json.RawMessage) (int64, bool) {
 	}
 	n, err := strconv.ParseInt(number.String(), 10, 64)
 	return n, err == nil
+}
+
+// rawBool 接受 JSON 布尔、字符串 "true"/"false"/"1"/"0"，归一为布尔值；
+// 其余类型（数字、null、空字符串等）视为非法。
+func rawBool(raw json.RawMessage) (bool, bool) {
+	if isJSONNull(raw) {
+		return false, false
+	}
+	var value bool
+	if err := json.Unmarshal(raw, &value); err == nil {
+		return value, true
+	}
+	if s, ok := rawJSONString(raw); ok {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "true", "1":
+			return true, true
+		case "false", "0":
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func isJSONNull(raw json.RawMessage) bool {

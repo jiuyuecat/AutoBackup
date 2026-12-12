@@ -5,12 +5,28 @@
 ## 当前状态
 
 - 阶段：**P0–P6 全部完成**
-- 当前版本：**`v1.2.1`（已发布）**；应用库与索引库均为单 v1 schema，不兼容旧版本数据，旧库需重建数据目录
-- 发布 tag：`v1.2.0`、`v1.2.1`；历史 tag `phase-0` ~ `phase-6` 与 `V1.0` ~ `V1.24`
-- 本轮变更：碎文件备份性能（块预加载零逐块查询、扫描/切块并行、写库批量化+批量查询、流式写卷、六项内存优化约省 700MB+）、ETA 累积平均+文件融合、磁盘速度读写双线图、通知实时推送与中文简化/一键清除、读取被占用文件跳过而非任务失败、前端 vitest 单测；以及单 v1 schema、多运行时间、任务拖动排序、删除旧版本兼容
+- 当前版本：**`v1.2.2`（待发布）**；应用库与索引库均为单 v1 schema，不兼容旧版本数据，旧库需重建数据目录
+- 发布 tag：`v1.2.0`、`v1.2.1`；历史 tag `phase-0` ~ `phase-6` 与 `V1.0` ~ `V1.24`（`v1.2.2` 本次发布）
+- 本轮变更（已实现、门禁全绿，未提交）：
+  - 增量封卷双缓冲：整段封卷（dblock fsync + dindex 写盘 + journal + 索引事务）移入后台单 worker，主流程移交后继续压缩下一卷，消除机械盘 fsync 锯齿停顿；journal add/remove 收敛到 worker，块 ID 回填留 flush 阶段
+  - 双缓冲开关 `incr.seal_async`（全局设置，默认 true，非重启键）：每次任务启动读一次快照进 run，运行期冻结——运行中改设置不生效，下个任务才生效
+  - 任务级暂停/继续：新增 `internal/taskpause` 门闸（ctx 注入，取消优先），调度器 PauseTask/ResumeTask + `POST /api/tasks/{id}/pause|resume`，Active 增加 paused 字段；全量与增量引擎在既有 ctx 检查点旁接入 Wait；前端任务卡片「取消运行」左边加暂停/继续按钮，暂停时 ETA 冻结
+  - ETA 改取 `max(字节ETA, 文件ETA)` 避免低估（min 在"小文件先处理完、剩大文件"时系统性低估，实测报 3 分钟实际 10 分钟）
+  - 系统状态页磁盘速度卡片对齐修复（sys-server-grid align-items: stretch）
+  - 校验/修复优化：进度条真实固定分母（预计算本轮待校验卷/块，done≤total）、末尾停在 99% 直到作业真正完成；关联 dindex 按 volume ID 去重（避免重复整文件哈希）；校验结果落盘计划表 `repair_verify_plan`（签名+TTL+逐卷 stat 防陈旧，"校验后修复"跳过整轮重扫，复用意图经 `reuse_last_verify` 透传，API 向后兼容）；校验并行化（块级 worker 池并行解压+哈希、卷级并行且 DB 查询留主 goroutine，结果按序汇总与串行逐字段对拍一致，测试钩子 inspectParallel/inspectBlockWorkers）
+  - 修复 flaky 测试 TestPublishOutcomeSimplifiesWarningText（finish 解锁后才 publishOutcome，测试轮询等通知到齐）
+  - 五维代码审查（架构质量 4/10 非屎山、性能并发、内存、前端、正确性）后的修复批次：
+    - 暂停与任务结束竞态：bus 状态更新移入 scheduler.mu 临界区，避免 active.paused 永久卡 true/无法恢复
+    - 幽灵 Active：新增 ClearActivePaused，取消/删除排队暂停任务时移除纯占位条目
+    - verify 计划防陈旧加固：created_at 解析失败即回退、新增 stat_ok 基线，存在卷必比对 size+mtime，字段缺失一律回退完整校验
+    - 块大小校验：增量 dblock_size>=2×blocksize，上界 block 64MiB / dblock 1GiB；封卷模式改 taskID 令牌消除并发任务串味
+    - compact 常规路径改批量 UpdateBlockVolumes/DeleteBlocksByIDs；全量压缩进度按 128 文件/100ms 节流，终态 force 上报
+    - 省内存：loadPrevious 用精简列查询不读 meta_json；批量回查 scan 阶段即解析 Meta 丢弃原 JSON 串（约省 300MB 重复驻留）
+    - 修复暂停/恢复前端端点 404（client.ts 改 /pause|/resume，mock 补路由与暂停冻结）
+- 上一轮已发布变更：碎文件备份性能（块预加载零逐块查询、扫描/切块并行、写库批量化+批量查询、流式写卷、六项内存优化约省 700MB+）、ETA 累积平均+文件融合、磁盘速度读写双线图、通知实时推送与中文简化/一键清除、读取被占用文件跳过而非任务失败、前端 vitest 单测；以及单 v1 schema、多运行时间、任务拖动排序、删除旧版本兼容
 - 已验收：Windows 服务真实安装/启动/停止/卸载（UAC 提权，临时服务已卸载）；systemd 用户级 transient 启停与 SIGTERM 优雅退出
 - 待复验：正式 Linux 发行版的 systemd 部署
-- 最近更新：2026-12-12（v1.2.1 正式发布：ETA 累积平均+文件融合、磁盘速度读写双线图、六项内存优化、全量门禁与浏览器验收通过）
+- 最近更新：2026-12-12（新增封卷双缓冲+开关、任务暂停/继续、ETA 改 max、磁盘卡片对齐、校验进度/去重/结果复用/并行化，以及审查后修复批次：暂停竞态/幽灵Active/verify计划加固/块大小校验/compact批量/全量节流/meta_json省内存；全项目 gofmt/vet/test(28包)、改动包 race、双平台交叉编译、前端 typecheck/build/23 测试全通过，浏览器验收通过；尚未提交推送）
 
 ## 阶段总览
 

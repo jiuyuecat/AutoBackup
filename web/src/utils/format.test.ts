@@ -83,7 +83,7 @@ describe('estimateETA', () => {
   const startedAt = '2026-12-12T10:00:00Z'
   const nowMs = Date.parse(startedAt) + 60_000
 
-  it('按表驱动规则融合字节/文件两个维度的累积平均 ETA', () => {
+  it('按表驱动规则融合字节/文件两个维度的累积平均 ETA（取 max 避免低估）', () => {
     const cases: Array<{
       name: string
       bytesDone: number
@@ -93,12 +93,12 @@ describe('estimateETA', () => {
       expected: number | null
     }> = [
       {
-        name: '字节慢但文件快：取文件 ETA（小文件多时避免高估）',
+        name: '字节慢但文件快：取字节 ETA（避免低估，宁可高估）',
         bytesDone: 100,
         bytesTotal: 1000,
         filesDone: 90,
         filesTotal: 100,
-        expected: (100 - 90) / (90 / 60), // 文件约 6.67s，字节约 540s → 取 6.67s
+        expected: (1000 - 100) / (100 / 60), // 文件约 6.67s，字节约 540s → 取 540s
       },
       {
         name: '两者一致：任一维度结果相同',
@@ -109,15 +109,15 @@ describe('estimateETA', () => {
         expected: 540, // (3000-300)/(300/60) = 540；(30-3)/(3/60) = 540
       },
       {
-        name: '字节 ETA 更小：取字节 ETA',
+        name: '字节快但文件慢：取文件 ETA（避免低估，宁可高估）',
         bytesDone: 900,
         bytesTotal: 1000,
         filesDone: 1,
         filesTotal: 100,
-        expected: (1000 - 900) / (900 / 60), // 字节约 6.67s，文件约 5940s → 取 6.67s
+        expected: (100 - 1) / (1 / 60), // 字节约 6.67s，文件约 5940s → 取 5940s
       },
       {
-        name: '字节已完成、文件未完成：已完成维度不拉低 min，取文件 ETA',
+        name: '字节已完成、文件未完成：已完成维度不参与，取文件 ETA',
         bytesDone: 500,
         bytesTotal: 500,
         filesDone: 50,

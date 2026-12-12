@@ -19,6 +19,7 @@ import (
 	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
 	"autobackup/internal/state"
+	"autobackup/internal/taskpause"
 )
 
 // maxOutputNameAttempts 限制同一秒内文件名冲突的回退次数，避免异常目录下死循环。
@@ -71,6 +72,9 @@ type Result struct {
 func (e *Engine) Run(ctx context.Context, task config.Task) (Result, error) {
 	var result Result
 	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if err := taskpause.Wait(ctx); err != nil {
 		return result, err
 	}
 

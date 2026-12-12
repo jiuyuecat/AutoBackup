@@ -244,6 +244,7 @@ CREATE TABLE run_history (
 | `web.host` | `0.0.0.0` | 监听地址（默认所有网卡） |
 | `web.port` | `8234` | 端口 |
 | `log.level` | `info` | trace/debug/info/warn/error |
+| `incr.seal_async` | `true` | 增量封卷双缓冲：`true` 后台写入（适合固态盘），`false` 同步封卷等待磁盘（适合机械盘）。`RestartRequired=false`：保存后对下次启动的任务立即生效，运行中的任务沿用启动时快照的模式。 |
 
 应用库固定为单 v1 schema（`schema_migrations` 只有 v1）；不读取、不升级旧版本数据库，旧库需重建数据目录。v1 不自动打开浏览器，启动日志输出 WebUI 访问地址。
 
@@ -345,6 +346,15 @@ CREATE TABLE indexblocklink (
   index_volume_id INTEGER NOT NULL REFERENCES remotevolume(id),
   block_volume_id INTEGER NOT NULL REFERENCES remotevolume(id),
   PRIMARY KEY (index_volume_id, block_volume_id)
+);
+
+-- 校验后修复的块级计划（单行，id 恒为 1）：verify 落盘，repair 复用。
+-- 每次打开索引库都会幂等建表，老 v1 库平滑获得该能力，不引入 schema 版本升级。
+CREATE TABLE IF NOT EXISTS repair_verify_plan (
+  id         INTEGER PRIMARY KEY CHECK (id = 1),
+  signature  TEXT NOT NULL,  -- 卷集合签名 name|size|hash 的 SHA256
+  created_at TEXT NOT NULL,  -- UTC RFC3339，超过 24h 视为陈旧
+  payload    TEXT NOT NULL   -- JSON：坏卷缺失块(hash/size/ID)、goodKeys、卷元信息、关联 dindex
 );
 ```
 
@@ -764,8 +774,9 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 主页任务详情里的“校验与修复”只对 incremental 任务开放。作业串行执行，开始前暂停调度器、等待运行中的备份并获取任务锁。
 任务正在备份或排队时拒绝开启校验修复（HTTP 409），前端对应按钮同时禁用；校验修复也不会与恢复作业并发执行同一任务。
 
-- `mode=verify`：只读校验，不改任何卷或索引库；索引库不存在时返回不可用错误，绝不新建空库。
-- `mode=repair`：先校验，再重建缺失/损坏的 dindex 与 dlist；校验 dblock 时同时检查 manifest 与整体大小/哈希，块可读但索引记录陈旧时重算并更新 `remotevolume`；对坏 dblock，汇总所有坏卷的缺失块后只扫一次源目录，按哈希补回并写入新卷。
+- `mode=verify`：只读校验，不改任何卷或索引库（除了写入块级修复计划表 `repair_verify_plan`）；索引库不存在时返回不可用错误，绝不新建空库。校验结束后把坏卷缺失块、goodKeys、卷元信息与卷集合签名落盘到该表，供后续“校验后修复”复用。
+- `mode=repair`：先校验，再重建缺失/损坏的 dindex 与 dlist；校验 dblock 时同时检查 manifest 与整体大小/哈希，块可读但索引记录陈旧时重算并更新 `remotevolume`；对坏 dblock，汇总所有坏卷的缺失块后只扫一次源目录，按哈希补回并写入新卷。请求体可选 `reuse_last_verify=true`（“校验后直接修复”按钮自动带上）：repair 先尝试复用上次 verify 落盘的计划，命中时跳过整轮卷校验与重复 dindex 哈希；签名不匹配、计划超过 24h TTL 或卷文件 stat 不一致时自动回退完整校验。修复成功后删除计划，不传该字段时保持原有全量扫描行为。
+- 进度分母固定为实际会校验的卷数（被版本引用的 dlist + 有块记录的 dblock + 去重后的 dindex + 1 个收尾名额），扫描过程中只递增 done，保证 done ≤ total；最后一个卷校验完成后停在收尾名额上，直到作业真正完成才到 100%。同一 dindex 被多个 dblock 引用时只整文件读取+哈希一次。
 - 报告列出坏卷、受影响文件/版本、已恢复块、未恢复块和不可恢复文件；无法从源目录找回的历史块不会被伪造为成功。manifest 缺失/损坏且无法自动修复的卷单列在 `unrepairable_volumes` 并写入 Errors，不再反复报坏。Warnings/Errors 最多保留 500 条并附截断计数。被替换下来的坏/陈旧卷文件移动到 `{target}/corrupt-YYYYMMDD_HHMMSS/` 保留，不再留在 dblock/dindex 布局中。
 - `internal/backup/incr/verifytest` 是仅测试使用的参考校验实现；生产校验统一走 repair 引擎。
 

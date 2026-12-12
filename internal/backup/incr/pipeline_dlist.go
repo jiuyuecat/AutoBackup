@@ -20,17 +20,18 @@ import (
 //     临时 map 只在本次调用内存活；
 //   - 变化条目读取失败被跳过的，不进入新版本。
 //
-// 未变化条目的完整 filelookup 由 ListFileLookupsByKeys 按 500 一批取回，替代旧的
-// r.previousLookups（全程常驻完整记录）。未变化条目引用的 blockset 先按 ID 去重，
-// 再一次性批量读取块信息，避免为每个文件单独查询。批量结果只在本次调用内使用。
+// 未变化条目的记录由 ListLookupRecordsByKeys 按 500 一批取回，meta_json 在
+// scan 时即解析成紧凑元数据、原始字符串随即丢弃，避免整列 JSON 常驻内存。
+// 未变化条目引用的 blockset 先按 ID 去重，再一次性批量读取块信息，避免为
+// 每个文件单独查询。批量结果只在本次调用内使用。
 func (r *run) buildFileList(ctx context.Context) ([]volume.FileListRecord, int64, int64, error) {
-	// 批量回查未变化文件的完整 filelookup（内部按 500 分批），建临时按 Path 索引
+	// 批量回查未变化文件的索引记录（内部按 500 分批），建临时按 Path 索引
 	// 的 map；生成清单结束即释放，不再全程常驻。
-	batch, err := r.db.ListFileLookupsByKeys(ctx, r.unchangedKeys)
+	batch, err := r.db.ListLookupRecordsByKeys(ctx, r.unchangedKeys)
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("批量读取未变化文件的索引记录失败: %w", err)
 	}
-	previousByPath := make(map[string]index.FileLookup, len(batch))
+	previousByPath := make(map[string]index.LookupRecord, len(batch))
 	for _, lookup := range batch {
 		if lookup != nil {
 			previousByPath[lookup.Path] = *lookup
@@ -100,7 +101,7 @@ func (r *run) buildFileList(ctx context.Context) ([]volume.FileListRecord, int64
 		if !ok {
 			return nil, 0, 0, fmt.Errorf("索引库缺少未变化文件 %s 的记录，无法生成新版本", entry.Path)
 		}
-		record, err := recordFromPrevious(lookup, blocksets)
+		record, err := recordFromLookupRecord(lookup, blocksets)
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -165,6 +166,9 @@ func (r *run) recordFromPending(pf *pendingFile) (volume.FileListRecord, error) 
 // recordFromPrevious 使用上一版本 filelookup 与批量预取的 blockset 内容重建
 // 未变化条目的清单记录。单块文件写 blockhash；多块文件按 blocklisthash 顺序
 // 写 blocklists。
+//
+// 这是保留完整 filelookup 的入口（供测试与逐条参考实现使用）；生产路径
+// buildFileList 走 recordFromLookupRecord，语义完全一致。
 func recordFromPrevious(lookup index.FileLookup, blocksets map[int64]*index.BlockSetContent) (volume.FileListRecord, error) {
 	var meta fsutil.Meta
 	if lookup.MetaJSON != "" {
@@ -172,43 +176,58 @@ func recordFromPrevious(lookup index.FileLookup, blocksets map[int64]*index.Bloc
 			return volume.FileListRecord{}, fmt.Errorf("解析文件 %s 的元数据失败: %w", lookup.Path, err)
 		}
 	}
+	return buildRecordFromLookup(lookup.Path, lookup.Type, lookup.Size, lookup.MtimeNS,
+		lookup.LinkTarget, lookup.BlocksetID, meta, blocksets)
+}
 
+// recordFromLookupRecord 是 recordFromPrevious 的紧凑元数据版本：meta_json
+// 已在 scan 时解析并丢弃原始字符串，这里只消费结构化的元数据。输出必须与
+// recordFromPrevious 逐字段一致。
+func recordFromLookupRecord(lookup index.LookupRecord, blocksets map[int64]*index.BlockSetContent) (volume.FileListRecord, error) {
+	return buildRecordFromLookup(lookup.Path, lookup.Type, lookup.Size, lookup.MtimeNS,
+		lookup.LinkTarget, lookup.BlocksetID, lookup.Meta, blocksets)
+}
+
+// buildRecordFromLookup 是两条读取路径共享的记录重建逻辑，保证输出一致。
+func buildRecordFromLookup(path, typ string, size, mtimeNS int64, linkTarget string,
+	blocksetID int64, meta fsutil.Meta, blocksets map[int64]*index.BlockSetContent,
+) (volume.FileListRecord, error) {
 	record := volume.FileListRecord{
-		Path:       lookup.Path,
-		Type:       lookup.Type,
-		Size:       lookup.Size,
-		MtimeNS:    lookup.MtimeNS,
+		Path:       path,
+		Type:       typ,
+		Size:       size,
+		MtimeNS:    mtimeNS,
 		Mode:       meta.Mode,
 		Attrs:      meta.Attrs,
 		UID:        meta.UID,
 		GID:        meta.GID,
-		LinkTarget: lookup.LinkTarget,
+		LinkTarget: linkTarget,
 	}
 	if record.LinkTarget == "" {
 		record.LinkTarget = meta.LinkTarget
 	}
-	if lookup.Type != "file" {
+	if typ != "file" {
 		record.Size = 0
 		return record, nil
 	}
-	if lookup.BlocksetID == 0 {
-		if lookup.Size > 0 {
+	if blocksetID == 0 {
+		if size > 0 {
 			return volume.FileListRecord{}, fmt.Errorf(
-				"索引库中非空文件 %s（%d 字节）缺少 blockset", lookup.Path, lookup.Size)
+				"索引库中非空文件 %s（%d 字节）缺少 blockset", path, size)
 		}
 		return record, nil
 	}
 
-	content, ok := blocksets[lookup.BlocksetID]
+	content, ok := blocksets[blocksetID]
 	if !ok {
 		// 与 GetBlockSet 的 ErrNotFound 错误链保持一致。
 		return volume.FileListRecord{}, fmt.Errorf("读取文件 %s 的块序列失败: 块序列 %d: %w",
-			lookup.Path, lookup.BlocksetID, index.ErrNotFound)
+			path, blocksetID, index.ErrNotFound)
 	}
 	blockSet := content.BlockSet
-	if blockSet.Length != lookup.Size {
+	if blockSet.Length != size {
 		return volume.FileListRecord{}, fmt.Errorf(
-			"索引库中文件 %s 的大小 %d 与块序列长度 %d 不一致", lookup.Path, lookup.Size, blockSet.Length)
+			"索引库中文件 %s 的大小 %d 与块序列长度 %d 不一致", path, size, blockSet.Length)
 	}
 	if blockSet.Length == 0 {
 		return record, nil
@@ -223,13 +242,13 @@ func recordFromPrevious(lookup index.FileLookup, blocksets map[int64]*index.Bloc
 	switch len(content.Entries) {
 	case 0:
 		return volume.FileListRecord{}, fmt.Errorf(
-			"索引库中文件 %s 的块序列长度为 %d 但没有块记录", lookup.Path, blockSet.Length)
+			"索引库中文件 %s 的块序列长度为 %d 但没有块记录", path, blockSet.Length)
 	case 1:
 		record.BlockHash = content.Entries[0].Block.Hash
 		return record, nil
 	default:
 		return volume.FileListRecord{}, fmt.Errorf(
-			"索引库中文件 %s 有 %d 个数据块但缺少 blocklist", lookup.Path, len(content.Entries))
+			"索引库中文件 %s 有 %d 个数据块但缺少 blocklist", path, len(content.Entries))
 	}
 }
 

@@ -56,6 +56,7 @@ const mockSettings: Record<string, string> = {
   'web.host': '0.0.0.0',
   'web.port': '8234',
   'log.level': 'info',
+  'incr.seal_async': 'true',
 }
 let message = '开发模式 mock API 已启动'
 let errorCount = 0
@@ -808,6 +809,7 @@ function beginRun(id: string): void {
     output_path: outputPath(task),
     // 用任务实际启动时刻，前端据此计算累积平均 ETA。
     started_at: new Date().toISOString(),
+    paused: false,
   })
   appendLog('INFO', `[扫描] 正在统计文件: ${task.source_path}`)
   const interval = setInterval(() => tickRun(id), 700)
@@ -818,6 +820,11 @@ function tickRun(id: string): void {
   const task = tasks.get(id)
   const item = activeTasks.get(id)
   if (task === undefined || item === undefined) return
+  // 暂停时冻结进度：不推进文件/字节，也不改速度；保留当前 active 供 UI 显示"已暂停"。
+  if (item.paused === true) {
+    broadcast()
+    return
+  }
 
   const filesStep = Math.max(1, Math.ceil(item.files_total / 14))
   item.files_done = Math.min(item.files_total, item.files_done + filesStep)
@@ -1804,7 +1811,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
-  const match = /^\/api\/tasks\/([^/]+)(?:\/(run|cancel|versions|files|restore|export))?$/.exec(path)
+  const match = /^\/api\/tasks\/([^/]+)(?:\/(run|cancel|pause|resume|versions|files|restore|export))?$/.exec(path)
   if (match === null) {
     sendError(res, 404, 'not found')
     return
@@ -1816,6 +1823,44 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
   const customAlias = id === CUSTOM_TASK_KEY
   const sourceTask = customAlias ? customMockTask : task
   const versionsKey = customAlias ? CUSTOM_TASK_ID : id
+
+  if (action === 'pause' || action === 'resume') {
+    if (method !== 'POST') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    if (task === undefined) {
+      sendError(res, 404, '任务不存在')
+      return
+    }
+    const item = activeTasks.get(id)
+    if (action === 'pause') {
+      // queued 或 running 都可暂停；没有 active 条目时先建占位，与后端 SetActivePaused 一致。
+      if (!isRunning(task.status)) {
+        sendError(res, 409, '任务不在运行或排队中，无法暂停')
+        return
+      }
+      if (item === undefined) {
+        activeTasks.set(id, {
+          task_id: id, phase: 'queued', files_total: 0, files_done: 0,
+          bytes_total: 0, bytes_done: 0, current_file: '', read_speed: 0,
+          write_speed: 0, output_path: outputPath(task),
+          started_at: new Date().toISOString(), paused: true,
+        })
+      } else {
+        item.paused = true
+      }
+    } else {
+      if (item === undefined || item.paused !== true) {
+        sendError(res, 409, '任务未暂停或不在调度器中')
+        return
+      }
+      item.paused = false
+    }
+    broadcast()
+    sendJSON(res, 200, { ok: true })
+    return
+  }
 
   if (action === 'versions') {
     if (method !== 'GET') {

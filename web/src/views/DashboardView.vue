@@ -8,7 +8,9 @@ import TaskList from '../components/TaskList.vue'
 import {
   cancelTask as apiCancelTask,
   deleteTask as apiDeleteTask,
+  pauseTask as apiPauseTask,
   reorderTasks as apiReorderTasks,
+  resumeTask as apiResumeTask,
   runTask as apiRunTask,
 } from '../api/client'
 import type { TaskRow } from '../api/types'
@@ -122,6 +124,24 @@ async function handleCancel(id: string): Promise<void> {
       setBanner('warning', `任务「${nameOf(id)}」已请求取消`)
     } catch (err) {
       setBanner('error', `取消任务失败：${messageOf(err)}`)
+    }
+    await Promise.allSettled([refreshState(), refreshTasks()])
+  })
+}
+
+async function handlePause(id: string, paused: boolean): Promise<void> {
+  const name = nameOf(id)
+  await withBusy(async () => {
+    try {
+      if (paused) {
+        await apiResumeTask(id)
+        setBanner('success', `任务「${name}」已继续`)
+      } else {
+        await apiPauseTask(id)
+        setBanner('warning', `任务「${name}」已暂停`)
+      }
+    } catch (err) {
+      setBanner('error', `${paused ? '继续' : '暂停'}任务失败：${messageOf(err)}`)
     }
     await Promise.allSettled([refreshState(), refreshTasks()])
   })
@@ -261,6 +281,7 @@ async function confirmDelete(): Promise<void> {
         :sortable="sortable"
         @run="handleRun"
         @cancel="handleCancel"
+        @pause="handlePause"
         @edit="openEdit"
         @delete="requestDelete"
         @restore="openRestore"

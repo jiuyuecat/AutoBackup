@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"autobackup/internal/fsutil"
+	"autobackup/internal/taskpause"
 )
 
 // 并行压缩的固定参数。包级变量只用于测试把预算/阈值调小以覆盖串行与分批
@@ -238,6 +239,10 @@ func (e *Engine) writeEntries(ctx context.Context, zw *zip.Writer, entries []fil
 			if runCtx.Err() != nil {
 				return
 			}
+			// 派发循环顶部尚未持有预算或 channel 槽位，阻塞在门闸上安全。
+			if err := taskpause.Wait(runCtx); err != nil {
+				return
+			}
 			if needsSerialCompression(&entries[i]) {
 				continue
 			}
@@ -270,6 +275,13 @@ func (e *Engine) writeEntries(ctx context.Context, zw *zip.Writer, entries []fil
 					if !ok {
 						return
 					}
+					// 已取出任务但尚未开始压缩；此时不持有任何下游需要的
+					// channel 槽位或输出资源，阻塞到 Resume 后接着压缩。
+					// 压缩读取循环里还会经 ctxReader 逐块检查门闸。
+					if err := taskpause.Wait(runCtx); err != nil {
+						budget.release(job.reserved)
+						return
+					}
 					res := compressEntry(runCtx, job.index, entries[job.index], level, readBuf)
 					res.reserved = job.reserved
 					select {
@@ -285,13 +297,20 @@ func (e *Engine) writeEntries(ctx context.Context, zw *zip.Writer, entries []fil
 	}
 
 	pending := make(map[int]compressResult)
-	lastLog := e.now()
+	progress := &compressProgress{lastLog: e.now()}
 	serialBuf := make([]byte, copyBufferSize)
 
 assemble:
 	for i := range entries {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			err = ctxErr
+			break
+		}
+		// assembler 主循环每条目写入前检查：暂停时原地冻结，不会写入半个
+		// 条目，也不会破坏“卷写完→记账→清理”的顺序。此处只持有本条目的
+		// 局部变量、不占用下游 channel 槽位，阻塞安全。
+		if waitErr := taskpause.Wait(ctx); waitErr != nil {
+			err = waitErr
 			break
 		}
 		entry := &entries[i]
@@ -310,7 +329,7 @@ assemble:
 			filesDone++
 			bytesDone += n
 			rs.bytesWritten += n
-			lastLog = e.reportCompressProgress(rs, filesDone, bytesDone, entry.relPath, lastLog)
+			e.reportCompressProgress(rs, filesDone, bytesDone, entry.relPath, progress, false)
 			continue
 		}
 
@@ -334,6 +353,13 @@ assemble:
 				err = runCtx.Err()
 				break assemble
 			}
+			// 收到结果后、进入下一轮接收（或写条目）前检查门闸。此时结果已
+			// 收进本地 pending，未占用 channel 槽位，阻塞不会让 worker 卡在
+			// 发送上；取消由 runCtx.Done() 分支优先处理。
+			if waitErr := taskpause.Wait(ctx); waitErr != nil {
+				err = waitErr
+				break assemble
+			}
 		}
 
 		if res.skip {
@@ -350,7 +376,7 @@ assemble:
 		filesDone++
 		bytesDone += res.size
 		rs.bytesWritten += int64(len(res.data))
-		lastLog = e.reportCompressProgress(rs, filesDone, bytesDone, entry.relPath, lastLog)
+		e.reportCompressProgress(rs, filesDone, bytesDone, entry.relPath, progress, false)
 	}
 
 	// 无论成功还是失败都先停掉 worker；pending 里的结果不会被写入，必须
@@ -368,24 +394,57 @@ assemble:
 		}
 		return filesDone, bytesDone, err
 	}
+	// 成功结束时强制上报终态，避免节流吞掉最后若干文件的进度，保证前端看到
+	// 的 compressing 进度与真实写入数一致。
+	e.reportCompressProgress(rs, filesDone, bytesDone, "", progress, true)
 	return filesDone, bytesDone, nil
 }
 
-// reportCompressProgress 更新 compressing 进度并按 3 秒节流输出 [压缩] 日志。
-// 返回新的节流基准时间。
-func (e *Engine) reportCompressProgress(rs *runState, filesDone, bytesDone int64, relPath string, lastLog time.Time) time.Time {
-	now := e.now()
-	rs.update("compressing", filesDone, bytesDone, relPath)
+// compressing 阶段的进度上报节流阈值，与增量 pipeline 的 processing 阶段
+// 保持一致（activeMinEntries/activeMinInterval）：每个文件都推送一次会让
+// state.Bus 更新并把整个状态快照重新序列化给所有 SSE 连接，文件多时开销
+// 远大于备份本身。文件数增量不足阈值且距上次上报不足间隔时跳过。
+const (
+	compressMinEntries  int64 = 128
+	compressMinInterval       = 100 * time.Millisecond
+)
 
-	if now.Sub(lastLog) >= 3*time.Second {
+// compressProgress 保存一次 writeEntries 的进度节流状态。由 assembler
+// goroutine 独占访问，无需加锁。
+type compressProgress struct {
+	// reportedFiles 是上次成功上报时的 filesDone，用于条目数阈值判断。
+	reportedFiles int64
+	// lastAt 是上次上报时刻；零值表示尚未上报过，首次必然上报。
+	lastAt time.Time
+	// lastLog 是上次输出 [压缩] 日志的时刻，日志仍按 3 秒独立节流。
+	lastLog time.Time
+	// lastPath 是最近处理成功的条目，终态上报用它填 CurrentFile。
+	lastPath string
+}
+
+// reportCompressProgress 按条目/时间双阈值节流更新 compressing 进度，并保持
+// [压缩] 日志的 3 秒节流。force 为 true 时忽略节流，用于阶段结束的终态上报。
+func (e *Engine) reportCompressProgress(rs *runState, filesDone, bytesDone int64, relPath string, p *compressProgress, force bool) {
+	if relPath != "" {
+		p.lastPath = relPath
+	}
+	now := e.now()
+
+	if force || filesDone-p.reportedFiles >= compressMinEntries ||
+		p.lastAt.IsZero() || now.Sub(p.lastAt) >= compressMinInterval {
+		rs.update("compressing", filesDone, bytesDone, p.lastPath)
+		p.reportedFiles = filesDone
+		p.lastAt = now
+	}
+
+	if now.Sub(p.lastLog) >= 3*time.Second {
 		pct := 0.0
 		if rs.bytesTotal > 0 {
 			pct = float64(bytesDone) / float64(rs.bytesTotal) * 100
 		}
-		e.info("[压缩] %d/%d 文件, %.1f%%, %s", filesDone, rs.filesTotal, pct, relPath)
-		return now
+		e.info("[压缩] %d/%d 文件, %.1f%%, %s", filesDone, rs.filesTotal, pct, p.lastPath)
+		p.lastLog = now
 	}
-	return lastLog
 }
 
 const (

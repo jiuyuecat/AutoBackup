@@ -12,6 +12,7 @@ import (
 
 	"autobackup/internal/config"
 	"autobackup/internal/fsutil"
+	"autobackup/internal/taskpause"
 )
 
 // copyBufferSize 是流式读取源文件的缓冲区大小；大文件按块读取，避免整文件入内存。
@@ -26,7 +27,10 @@ type openFileError struct {
 func (e *openFileError) Error() string { return e.err.Error() }
 func (e *openFileError) Unwrap() error { return e.err }
 
-// ctxReader 在每次读取前检查取消；取消后 io.Copy 会立刻返回 ctx.Err()。
+// ctxReader 在每次读取前检查取消与暂停门闸；取消后 io.Copy 会立刻返回
+// ctx.Err()，暂停时原地阻塞直到 Resume。取消优先于暂停。r 由单一写者顺序
+// 使用（串行 addFileToZip 在 assembler goroutine，并行 compressEntry 在各自
+// worker 读取自己的文件），在 Read 中阻塞不会持有他人所需的资源。
 type ctxReader struct {
 	ctx context.Context
 	r   io.Reader
@@ -34,6 +38,9 @@ type ctxReader struct {
 
 func (r *ctxReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := taskpause.Wait(r.ctx); err != nil {
 		return 0, err
 	}
 	return r.r.Read(p)
@@ -92,6 +99,12 @@ func (e *Engine) writeZip(ctx context.Context, task config.Task, filters *filter
 	if err := ctx.Err(); err != nil {
 		return filesDone, bytesDone, err
 	}
+	// 原子改名是“卷写完→记账”的提交点；提交前最后检查一次暂停门闸，
+	// 保证暂停期间不会把半成品 .tmp 改名为正式备份。此时 zip 已关闭、
+	// 所有 worker 已退出，阻塞在这里不占用任何他人需要的资源。
+	if err := taskpause.Wait(ctx); err != nil {
+		return filesDone, bytesDone, err
+	}
 	if err := fsutil.AtomicRename(tmpPath, outputPath); err != nil {
 		return filesDone, bytesDone, fmt.Errorf("保存备份文件失败: %w", err)
 	}
@@ -130,6 +143,9 @@ func addFileToZip(zw *zip.Writer, absPath, relPath string, info fs.FileInfo, buf
 		return 0, fmt.Errorf("写入 zip 条目 %s 失败: %w", relPath, err)
 	}
 	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := taskpause.Wait(ctx); err != nil {
 		return 0, err
 	}
 

@@ -84,6 +84,8 @@ export interface ActiveProgress {
   output_path: string
   /** 本次任务开始运行的时刻（UTC RFC3339）；缺失时 ETA 显示“计算中”。 */
   started_at: string
+  /** 任务是否被临时暂停；暂停期间进度冻结，前端 ETA 显示“已暂停”。 */
+  paused: boolean
 }
 
 export interface LogEntry {

@@ -207,3 +207,67 @@ func TestTaskRepairAPI(t *testing.T) {
 		t.Errorf("多个 JSON 对象 = %d，期望 400", rec.Code)
 	}
 }
+
+// TestRepairReuseLastVerifyField 验证 reuse_last_verify 字段被接受并向下传递，
+// 不传字段的请求保持原有行为（向后兼容）。
+func TestRepairReuseLastVerifyField(t *testing.T) {
+	store := newRepairWebStore(t)
+	createRepairWebTask(t, store, "inc", config.TaskTypeIncremental)
+	got := make(chan bool, 2)
+	mgr := repairjob.New(repairjob.Options{
+		DataDir: t.TempDir(),
+		Store:   store,
+		Run: func(_ context.Context, opts repair.Options) (repair.Report, error) {
+			got <- opts.ReuseVerifyPlan
+			return repair.Report{}, nil
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := mgr.Start(ctx); err != nil {
+		cancel()
+		t.Fatalf("启动管理器失败: %v", err)
+	}
+	t.Cleanup(func() { cancel(); mgr.Wait() })
+	s := New(Options{Bus: state.New(10), Store: store, Repair: mgr})
+
+	wait := func(id string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			job, ok := mgr.Get(id)
+			if !ok {
+				t.Fatalf("作业 %s 不存在", id)
+			}
+			if job.Status == repairjob.StatusDone || job.Status == repairjob.StatusError ||
+				job.Status == repairjob.StatusCancelled {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("等待作业 %s 超时：%s", id, job.Status)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	// 省略字段：默认 repair，不启用复用。
+	rec := repairRequest(s, http.MethodPost, "/api/tasks/inc/repair", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("默认修复提交 = %d %s", rec.Code, rec.Body.String())
+	}
+	job := decodeRepairJob(t, rec)
+	wait(job.ID)
+	if used := <-got; used {
+		t.Fatal("省略 reuse_last_verify 时不应启用复用")
+	}
+
+	rec = repairRequest(s, http.MethodPost, "/api/tasks/inc/repair",
+		`{"mode":"repair","reuse_last_verify":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("复用提交 = %d %s，期望 200", rec.Code, rec.Body.String())
+	}
+	job = decodeRepairJob(t, rec)
+	wait(job.ID)
+	if used := <-got; !used {
+		t.Fatal("reuse_last_verify=true 未传给 repair 引擎")
+	}
+}

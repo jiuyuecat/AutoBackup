@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"autobackup/internal/fsutil"
+	"autobackup/internal/taskpause"
 )
 
 type scanStats struct {
@@ -79,6 +80,9 @@ func (e *Engine) walkDir(ctx context.Context, absDir, relDir string, depth, maxD
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := taskpause.Wait(ctx); err != nil {
+		return err
+	}
 	// 参考实现先输出 [遍历] 日志再执行慢操作 ReadDir。
 	if hooks.onDir != nil {
 		if err := hooks.onDir(absDir); err != nil {
@@ -97,6 +101,9 @@ func (e *Engine) walkDir(ctx context.Context, absDir, relDir string, depth, maxD
 
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
 			return err
 		}
 

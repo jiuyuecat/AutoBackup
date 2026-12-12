@@ -646,6 +646,10 @@ func (r *runner) commitReplacement(ctx context.Context, stat *volumeStat, oldInd
 		blockIDs[blockKey{hash: block.Hash, size: block.Size}] = block.ID
 	}
 
+	// 与合并路径一致：先在循环里收集块→新卷映射，循环结束后一次性批量迁移。
+	// 批量 DAO 与逐条 UpdateBlockVolume 语义相同（块不存在同样返回 ErrNotFound），
+	// 整个事务仍保证原子性。
+	updates := make([]index.BlockVolumeUpdate, 0, len(stat.live))
 	for _, nv := range newVols {
 		blockVol := &index.RemoteVolume{
 			Name:      nv.blockVol.Name,
@@ -676,20 +680,26 @@ func (r *runner) commitReplacement(ctx context.Context, stat *volumeStat, oldInd
 				return fmt.Errorf("[%s] 内部错误：新数据卷中的块 %s 没有对应的索引记录",
 					r.task.ID, ref.Hash)
 			}
-			if err := tx.UpdateBlockVolume(ctx, id, blockVol.ID); err != nil {
-				return err
-			}
+			updates = append(updates, index.BlockVolumeUpdate{BlockID: id, VolumeID: blockVol.ID})
 		}
 		if err := tx.InsertIndexBlockLink(ctx, indexVol.ID, blockVol.ID); err != nil {
 			return err
 		}
 	}
+	if err := tx.UpdateBlockVolumes(ctx, updates); err != nil {
+		return fmt.Errorf("[%s] 批量迁移块归属失败: %w", r.task.ID, err)
+	}
 
-	// 死亡块随旧卷一起消失，不需要写入 deletedblock。
-	for _, block := range stat.dead {
-		if err := tx.DeleteBlock(ctx, block.ID); err != nil && !errors.Is(err, index.ErrNotFound) {
-			return fmt.Errorf("[%s] 删除数据卷 %s 的死亡块 %s 失败: %w",
-				r.task.ID, stat.vol.Name, block.Hash, err)
+	// 死亡块随旧卷一起消失，不需要写入 deletedblock。批量删除会忽略不存在的
+	// ID，等价于逐条 DeleteBlock 时容忍 ErrNotFound；仍被引用的块整批失败回滚。
+	if len(stat.dead) > 0 {
+		ids := make([]int64, 0, len(stat.dead))
+		for _, block := range stat.dead {
+			ids = append(ids, block.ID)
+		}
+		if _, err := tx.DeleteBlocksByIDs(ctx, ids); err != nil {
+			return fmt.Errorf("[%s] 删除数据卷 %s 的死亡块失败: %w",
+				r.task.ID, stat.vol.Name, err)
 		}
 	}
 

@@ -246,7 +246,7 @@ func (r *run) loadPrevious(ctx context.Context) error {
 	}
 	r.previousFileSet = fileset
 
-	lookups, err := r.db.ListFileLookupsByFileSet(ctx, fileset.ID)
+	lookups, err := r.db.ListLookupFingerprintsByFileSet(ctx, fileset.ID)
 	if err != nil {
 		return fmt.Errorf("读取版本 %d 的文件列表失败: %w", fileset.ID, err)
 	}

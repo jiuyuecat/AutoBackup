@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -235,5 +236,47 @@ func TestSettingsMethodAndStoreUnavailable(t *testing.T) {
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Errorf("%s 无 Store 状态码 = %d，期望 503", method, rec.Code)
 		}
+	}
+}
+
+func TestSettingsSealAsyncNormalization(t *testing.T) {
+	srv, store := newStoreEnv(t)
+	cases := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"bool true", true, "true"},
+		{"bool false", false, "false"},
+		{"string true", "true", "true"},
+		{"string false", "false", "false"},
+		{"string one", "1", "true"},
+		{"string zero", "0", "false"},
+		{"string uppercase", "TRUE", "true"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doJSONRequest(t, srv, http.MethodPut, "/api/settings", map[string]any{
+				config.SettingSealAsync: tc.value,
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
+			}
+			settings, err := store.GetSettings(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := settings[config.SettingSealAsync]; got != tc.want {
+				t.Fatalf("incr.seal_async = %q，期望 %q", got, tc.want)
+			}
+		})
+	}
+
+	// 非法值返回 400 且不落库。
+	rec := doJSONRequest(t, srv, http.MethodPut, "/api/settings", map[string]any{
+		config.SettingSealAsync: "maybe",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法值状态码 = %d，期望 400", rec.Code)
 	}
 }

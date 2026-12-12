@@ -146,6 +146,7 @@ function normalizeActive(raw: unknown): ActiveProgress {
     write_speed: numberField(record, 'write_speed'),
     output_path: textField(record, 'output_path'),
     started_at: textField(record, 'started_at'),
+    paused: record.paused === true,
   }
 }
 
@@ -242,6 +243,16 @@ export async function runTask(id: string): Promise<void> {
 
 export async function cancelTask(id: string): Promise<void> {
   await request<{ ok: true }>(`/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST' })
+}
+
+/** 临时暂停正在运行（或排队中）的备份任务。 */
+export async function pauseTask(id: string): Promise<void> {
+  await request<{ ok: true }>(`/tasks/${encodeURIComponent(id)}/pause`, { method: 'POST' })
+}
+
+/** 继续已暂停的备份任务。 */
+export async function resumeTask(id: string): Promise<void> {
+  await request<{ ok: true }>(`/tasks/${encodeURIComponent(id)}/resume`, { method: 'POST' })
 }
 
 function normalizeLogEntry(raw: unknown): LogEntry | null {
@@ -635,10 +646,13 @@ export async function cancelRestore(jobId: string): Promise<void> {
 export async function startRepair(
   taskId: string,
   mode: RepairMode = 'repair',
+  reuseLastVerify = false,
 ): Promise<RepairJob> {
+  const body: Record<string, unknown> = { mode }
+  if (reuseLastVerify) body.reuse_last_verify = true
   const data = await request<{ ok: true; job?: unknown }>(
     `/tasks/${encodeURIComponent(taskId)}/repair`,
-    { method: 'POST', body: { mode } },
+    { method: 'POST', body },
   )
   if (data.job === undefined || data.job === null) {
     throw new ApiError('服务没有返回校验任务。', 0)

@@ -35,6 +35,10 @@ type Active struct {
 	// 与“下次运行”无关，任务重启后由引擎重新填入当前开始时刻。
 	StartedAt string `json:"started_at"`
 
+	// Paused 标记任务级暂停；由调度器通过 SetActivePaused 独占维护。
+	// UpdateActive 会保留已有值，避免引擎高频进度更新把暂停态冲掉。
+	Paused bool `json:"paused"`
+
 	// BytesWritten 是已写入目标（压缩后的卷/zip）的字节数，仅用于在
 	// UpdateActive 内计算 WriteSpeed，不进入 JSON。
 	BytesWritten int64 `json:"-"`
@@ -206,6 +210,9 @@ func (b *Bus) UpdateActive(active Active) {
 
 	for i := range b.active {
 		if b.active[i].TaskID == active.TaskID {
+			// Paused 由调度器独占维护，引擎每次上报进度都会构造全新的 Active；
+			// 这里沿用已有值，避免高频进度更新把暂停态冲掉。
+			active.Paused = b.active[i].Paused
 			b.active[i] = active
 			b.notifyLocked()
 			return
@@ -213,6 +220,60 @@ func (b *Bus) UpdateActive(active Active) {
 	}
 	b.active = append(b.active, active)
 	b.notifyLocked()
+}
+
+// SetActivePaused 在 Bus 的锁内更新指定任务的暂停标记，其余字段保持不变。
+// 供调度器在任务级 Pause/Resume 时调用，使 /api/state 的 active 条目带上
+// paused 字段。任务尚无 active 条目时：置 true 会追加一个仅含 TaskID 的条目
+// （等待引擎后续进度填充），置 false 为 no-op，避免留下空记录。
+func (b *Bus) SetActivePaused(taskID string, paused bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := range b.active {
+		if b.active[i].TaskID == taskID {
+			if b.active[i].Paused != paused {
+				b.active[i].Paused = paused
+				b.notifyLocked()
+			}
+			return
+		}
+	}
+	if paused {
+		b.active = append(b.active, Active{TaskID: taskID, Paused: true})
+		b.notifyLocked()
+	}
+}
+
+// ClearActivePaused 清除任务的暂停标记，供调度器在任务结束、取消或从队列
+// 移除时调用。若命中的条目只是 SetActivePaused(true) 追加的占位记录
+// （无 StartedAt、无 Phase，从未有过真实进度），则直接移除，避免排队任务
+// 被暂停后取消/删除时残留一条永不清除的空 Active。
+//
+// 注意不能只用 StartedAt 判空：增量扫描阶段首次上报进度时写入 Phase 但不写
+// StartedAt，那种条目是真实进度，必须保留并只清 Paused。
+func (b *Bus) ClearActivePaused(taskID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := range b.active {
+		if b.active[i].TaskID != taskID {
+			continue
+		}
+		if isPlaceholderActive(b.active[i]) {
+			b.removeActiveLocked(taskID)
+			return
+		}
+		if b.active[i].Paused {
+			b.active[i].Paused = false
+			b.notifyLocked()
+		}
+		return
+	}
+}
+
+// isPlaceholderActive 判断条目是否只是 SetActivePaused(true) 追加的占位记录：
+// 没有 StartedAt 也没有 Phase。真实进度至少会写入其中一个字段。
+func isPlaceholderActive(a Active) bool {
+	return a.StartedAt == "" && a.Phase == ""
 }
 
 // smoothSpeed 对新旧速率做指数平滑；首次有值时直接采用新值。
@@ -244,7 +305,12 @@ func (b *Bus) ActiveByTask(taskID string) (Active, bool) {
 func (b *Bus) RemoveActive(taskID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.removeActiveLocked(taskID)
+}
 
+// removeActiveLocked 删除指定任务的 active 条目与速率采样；调用方必须持有
+// b.mu。与 RemoveActive 的区别是不再重复加锁，可在其他持锁方法内复用。
+func (b *Bus) removeActiveLocked(taskID string) {
 	delete(b.speedSamples, taskID)
 	for i := range b.active {
 		if b.active[i].TaskID != taskID {

@@ -17,6 +17,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -95,12 +96,50 @@ type Options struct {
 	Log        *logfile.Logger // 可为 nil
 	Now        func() time.Time
 	VerifyOnly bool
+	// ReuseVerifyPlan 表示这是一个“校验后立即修复”的作业：先尝试复用上次
+	// verify 落盘的块级修复计划（签名/TTL 校验通过则跳过整轮 inspect）。
+	// 不传（false）时保持原有全量扫描行为，API 向后兼容。
+	ReuseVerifyPlan bool
+	// PlanHook 仅供本包测试观察是否命中计划复用；生产入口恒为 nil。
+	PlanHook func(used bool)
 	// Progress 由作业管理器设置；回调可能被高频调用，实现方应快速返回。
 	Progress func(Progress)
 }
 
 // ErrIndexUnavailable 表示索引库不可用，无法进行影响分析或修复。
 var ErrIndexUnavailable = errors.New("增量索引库不可用")
+
+// 校验并行化的包级测试钩子。生产入口恒为默认状态：
+//   - inspectParallel=false 走串行参考路径，供对拍测试逐字段比对；
+//   - inspectBlockWorkers=0 表示按 CPU 核数决定 worker 数。
+//
+// 这两个变量只在测试中被修改，生产代码不写入。
+var (
+	inspectParallel     = true
+	inspectBlockWorkers = 0
+)
+
+// maxInspectBlockWorkers 是块级解压+哈希的并发上限。同时在内存的块数约为
+// worker 数 × 单块大小（默认块 1MiB），32 上限对应约 32MiB，可控。
+const maxInspectBlockWorkers = 32
+
+// inspectWorkerCount 返回块级 worker 数。读不到 CPU 核数时退化为 4。
+func inspectWorkerCount() int {
+	n := inspectBlockWorkers
+	if n == 0 {
+		n = runtime.NumCPU()
+		if n <= 0 {
+			n = 4
+		}
+	}
+	if n < 1 {
+		n = 1
+	}
+	if n > maxInspectBlockWorkers {
+		n = maxInspectBlockWorkers
+	}
+	return n
+}
 
 // Run 执行一次校验/修复。err 只表示整体失败（参数、索引库、目标目录不可用等）；
 // 单个卷或文件的问题写入 Report。
@@ -191,13 +230,27 @@ func runWith(ctx context.Context, opts Options, sourceScanHook func()) (report R
 	if err := r.init(ctx); err != nil {
 		return Report{}, err
 	}
-	if err := r.inspect(ctx); err != nil {
-		return *r.report, err
+	// repair 作业且调用方声明复用时，先尝试应用上次 verify 落盘的计划；
+	// 任何签名/TTL/磁盘一致性不满足都会回退到完整 inspect。
+	planApplied := false
+	if opts.ReuseVerifyPlan && !opts.VerifyOnly {
+		planApplied = r.applyVerifyPlan(ctx)
+	}
+	if !planApplied {
+		if err := r.inspect(ctx); err != nil {
+			return *r.report, err
+		}
+	}
+	if opts.PlanHook != nil {
+		opts.PlanHook(planApplied)
 	}
 	if err := r.analyzeImpact(ctx); err != nil {
 		return *r.report, err
 	}
-	if !opts.VerifyOnly {
+	if opts.VerifyOnly {
+		// verify 结束时把块级明细落盘，供后续“校验后修复”复用。
+		r.saveVerifyPlan(ctx)
+	} else {
 		if err := r.repairVolumeRecords(ctx); err != nil {
 			return *r.report, err
 		}
@@ -210,10 +263,17 @@ func runWith(ctx context.Context, opts Options, sourceScanHook func()) (report R
 		if err := r.repairBlocks(ctx); err != nil {
 			return *r.report, err
 		}
+		// 修复成功：清除计划，避免后续手动修复误用陈旧结果。
+		if planApplied || r.verifyPlanSaved {
+			r.clearVerifyPlan(ctx)
+		}
 	}
 	r.reportUnrepairableManifests()
-	r.progress("完成", "")
+	// 报告里的卷数只统计真正校验过的卷；分母里预留的收尾名额不计入报告。
 	r.report.VolumesChecked = r.volumesChecked
+	// 收尾阶段完成：补上分母里预留的最后一个名额，进度条到 100%。
+	r.volumesChecked = r.volumesTotal
+	r.progress("完成", "")
 	if opts.VerifyOnly {
 		r.reportWarnings = append(r.reportWarnings, "仅校验模式：没有修改任何卷或索引库")
 	}
@@ -248,6 +308,38 @@ type runner struct {
 
 	// sourceScanHook 由本包测试注入，生产入口 Run 恒为 nil，不常驻包级状态。
 	sourceScanHook func()
+
+	// verifyPlanSaved/Used 记录块级修复计划的落盘与复用状态，用于控制
+	// 清理时机（只在修复成功后删除计划）。
+	verifyPlanSaved bool
+	verifyPlanUsed  bool
+
+	// warningSink 非 nil 时，warn 只把警告记录到该切片，不写入报告/日志。
+	// 卷级并行校验时每个 worker 持有独立的 sink，主 goroutine 按任务顺序
+	// 回放，保证警告文案与顺序和串行实现逐条一致。生产入口恒为 nil。
+	warningSink *[]inspectWarning
+}
+
+// inspectWarning 是并行校验 worker 记录的一条待回放警告。
+type inspectWarning struct {
+	format string
+	args   []any
+}
+
+// inspectClone 返回一个共享只读状态、但拥有独立警告收集的 runner 副本，
+// 供卷级并行校验的 worker 使用。互斥写入的状态（报告、进度、切片）一律
+// 不共享给 worker；worker 只产生 bv 与警告，由主 goroutine 统一汇总。
+func (r *runner) inspectClone(sink *[]inspectWarning) *runner {
+	return &runner{
+		ctx:         r.ctx,
+		opts:        r.opts,
+		task:        r.task,
+		now:         r.now,
+		db:          r.db,
+		report:      r.report,
+		volumeByID:  r.volumeByID,
+		warningSink: sink,
+	}
 }
 
 type volumeState struct {
@@ -360,6 +452,10 @@ func (r *runner) progress(phase, current string) {
 // 改写为“跳过 <文件名>：<中文短因>”，业务类警告保持原文。这样 RepairDialog
 // 读取报告时不会显示重复路径，前端显示层无需再解析英文原文。
 func (r *runner) warn(format string, args ...any) {
+	if r.warningSink != nil {
+		*r.warningSink = append(*r.warningSink, inspectWarning{format: format, args: args})
+		return
+	}
 	msg := fmt.Sprintf(format, args...)
 	if r.opts.Log != nil {
 		r.opts.Log.Warn("%s", msg)
