@@ -202,6 +202,67 @@ func TestExportZipWholeVersion(t *testing.T) {
 	}
 }
 
+// TestExportZipProgressCallback 验证 OnProgress 回调：至少一个条目时被调用、
+// 总数与终态 result 口径一致、done 值单调不减、最后一个回调等于终态。
+func TestExportZipProgressCallback(t *testing.T) {
+	std := restoreBuildStandard(t)
+	f := std.restoreFixture
+
+	var calls []struct{ filesDone, filesTotal, bytesDone, bytesTotal int64 }
+	result, err := ExportZip(context.Background(), ExportOptions{
+		IndexDir:  f.indexDir,
+		TaskID:    f.task.ID,
+		TargetDir: f.volumeDir,
+		VersionID: f.filesetID,
+		OnProgress: func(fd, ft, bd, bt int64) {
+			calls = append(calls, struct{ filesDone, filesTotal, bytesDone, bytesTotal int64 }{fd, ft, bd, bt})
+		},
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("导出失败: %v", err)
+	}
+	if len(calls) == 0 {
+		t.Fatal("期望 OnProgress 至少被调用一次，实际 0 次")
+	}
+	// 每个回调的总数必须固定，且与终态 result 口径一致。
+	wantBytesTotal := int64(len(std.big) + len(std.small) + len(std.nested))
+	wantFilesTotal := int64(4)
+	for i, c := range calls {
+		if c.filesTotal != wantFilesTotal || c.bytesTotal != wantBytesTotal {
+			t.Errorf("第 %d 次回调总数 = %d/%d，期望 %d/%d", i, c.filesTotal, c.bytesTotal, wantFilesTotal, wantBytesTotal)
+		}
+		if i > 0 {
+			prev := calls[i-1]
+			if c.filesDone < prev.filesDone || c.bytesDone < prev.bytesDone {
+				t.Errorf("第 %d 次回调进度倒退: %+v -> %+v", i, prev, c)
+			}
+		}
+	}
+	last := calls[len(calls)-1]
+	if last.filesDone != result.Files || last.bytesDone != result.Bytes {
+		t.Errorf("最后回调 = %d/%d，终态 result = %d/%d", last.filesDone, last.bytesDone, result.Files, result.Bytes)
+	}
+}
+
+// TestExportZipNoProgressCallback 不传 OnProgress 时行为与原来一致（无回调，
+// 导出仍成功）。现有测试均不传回调，这里显式验证不会因 nil 回调出错。
+func TestExportZipNoProgressCallback(t *testing.T) {
+	std := restoreBuildStandard(t)
+	f := std.restoreFixture
+	result, err := ExportZip(context.Background(), ExportOptions{
+		IndexDir:  f.indexDir,
+		TaskID:    f.task.ID,
+		TargetDir: f.volumeDir,
+		VersionID: f.filesetID,
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("不传回调时导出失败: %v", err)
+	}
+	if result.Files != 4 {
+		t.Errorf("Files = %d，期望 4", result.Files)
+	}
+}
+
 // exportNames 返回条目名列表，便于失败时定位。
 func exportNames(entries map[string]*zip.File) []string {
 	names := make([]string, 0, len(entries))

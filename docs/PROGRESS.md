@@ -5,9 +5,12 @@
 ## 当前状态
 
 - 阶段：**P0–P6 全部完成**
-- 当前版本：**`v1.2.5`（待发布）**；应用库与索引库均为单 v1 schema，不兼容旧版本数据，旧库需重建数据目录
-- 发布 tag：`v1.2.0`~`v1.2.4`；历史 tag `phase-0` ~ `phase-6` 与 `V1.0` ~ `V1.24`（`v1.2.5` 本次发布）
+- 当前版本：**`v1.2.6`（待发布）**；应用库与索引库均为单 v1 schema，不兼容旧版本数据，旧库需重建数据目录
+- 发布 tag：`v1.2.0`~`v1.2.5`；历史 tag `phase-0` ~ `phase-6` 与 `V1.0` ~ `V1.24`（`v1.2.6` 本次发布）
 - 本轮变更（已实现、门禁全绿，未提交）：
+  - 增量导出进度回调：ExportOptions 加可选 OnProgress，预检时算好 filesTotal/bytesTotal（与普通文件口径一致），引擎每写一条按 100ms/32 文件节流回调，manager 首帧强制上报真实总数（解决"进度一直 0/0 突然拉满"）；浏览器下载路径不传回调不受影响
+  - 通知面板加绿色「通知 X」徽章（info 级、未 dismiss 的数量），位于清除与错误之间，与红色错误/橙色警告并列
+  - v1.2.5 已推送：系统状态页合并显示恢复/导出作业+按钮、空闲内存回收、备份内存用完置nil、全量两遍扫描合一
   - 系统状态页「运行中的任务」合并显示恢复/导出作业：Active 增加 kind/job_id 字段，恢复进度带类型上报、导出作业补 active 上报与进度；卡片按类型显示名称（恢复·/导出·），备份卡片有暂停/继续+结束任务按钮，恢复/导出仅结束任务按钮（复用现有 API）；恢复作业暂停因风险高不做
   - 空闲内存回收：各 manager/scheduler 加 Busy()+SetIdleNotify，app 层 idleMonitor 在"最后一个作业结束、转全闲"后延迟 300ms 检查并调用一次 debug.FreeOSMemory（独立 goroutine，不阻塞作业完成；不做定时轮询）
   - 备份内存「用完即释放」：buildFileList 返回后清 r.current/changes/unchangedKeys，commitFileSet 回填后清 r.processed/fileIDs/cache 各 map，commit 成功后清 r.blocks（99 万全变化场景约省 900MB-1GB 引用）；全量 compressEntry 改 64KiB 小初值按需增长

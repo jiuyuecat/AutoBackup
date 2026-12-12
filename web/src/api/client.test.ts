@@ -169,6 +169,22 @@ describe('normalizeSnapshot', () => {
     ])
   })
 
+  it('显式 info 级别原样保留，供顶部“通知”计数使用', () => {
+    const snapshot = normalizeSnapshot({
+      notices: [
+        { text: '[导出] 作业 a 完成', level: 'info' },
+        { text: '磁盘接近满', level: 'warn' },
+      ],
+    })
+    expect(snapshot.notices).toEqual([
+      { text: '[导出] 作业 a 完成', level: 'info' },
+      { text: '磁盘接近满', level: 'warn' },
+    ])
+    // 计数口径与组件一致：info 与 warn/error 互斥。
+    expect(snapshot.notices.filter((n) => n.level === 'info')).toHaveLength(1)
+    expect(snapshot.notices.filter((n) => n.level !== 'info')).toHaveLength(1)
+  })
+
   it('非对象输入返回空快照', () => {
     expect(normalizeSnapshot(null).tasks).toEqual([])
     expect(normalizeSnapshot(undefined).active).toEqual([])

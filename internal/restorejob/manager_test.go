@@ -616,6 +616,39 @@ func TestExportProgressCallback(t *testing.T) {
 	}
 }
 
+// TestExportProgressReporter 验证引擎回调经 exportProgressReporter 写入
+// state.Active：第一次强制上报（真实总数立刻可见），后续按 200ms 节流，
+// 且 files_done/bytes_done 单调不减。通过直接驱动回调避免依赖快速导出的
+// 订阅时序，确定性覆盖增量导出接线的字段口径。
+func TestExportProgressReporter(t *testing.T) {
+	h := restorejobNewHarness(t)
+	m := h.manager(Options{})
+	entry := &jobEntry{job: Job{ID: "job-incr", TaskID: "task", ExportZip: true, TargetDir: h.root}}
+
+	report := m.exportProgressReporter(entry)
+	// 第一次回调强制上报，含真实总数。
+	report(0, 3, 0, 23)
+	active, ok := h.bus.ActiveByTask("task")
+	if !ok || active.Kind != "export" || active.FilesTotal != 3 || active.BytesTotal != 23 {
+		t.Fatalf("首次回调未上报真实总数: %+v ok=%v", active, ok)
+	}
+
+	// 后续回调被 200ms 节流：立刻再调一次不应改变进度。
+	report(1, 3, 8, 23)
+	active, _ = h.bus.ActiveByTask("task")
+	if active.FilesDone != 0 || active.BytesDone != 0 {
+		t.Fatalf("节流窗口内的回调不应上报: %+v", active)
+	}
+
+	// 等待超过节流窗口后再次回调，应上报新的进度且总数不变。
+	time.Sleep(exportActiveInterval + 20*time.Millisecond)
+	report(3, 3, 23, 23)
+	active, _ = h.bus.ActiveByTask("task")
+	if active.FilesDone != 3 || active.BytesDone != 23 || active.FilesTotal != 3 || active.BytesTotal != 23 {
+		t.Fatalf("节流窗口后的回调进度错误: %+v", active)
+	}
+}
+
 // TestCancelQueuedRestore 验证取消排队作业。
 func TestCancelQueuedRestore(t *testing.T) {
 	h := restorejobNewHarness(t)

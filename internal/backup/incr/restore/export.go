@@ -42,6 +42,12 @@ type ExportOptions struct {
 	VersionID int64  // 0=最新
 	Log       *logfile.Logger
 
+	// OnProgress 可选：每写出一个条目后回调 (已写文件数, 文件总数, 已写字节数, 字节总数)。
+	// 总数在预检阶段按版本全部“file”条目统计（files 只数普通文件，bytes 累加
+	// entry.Size），与 ExportResult 的 Files/Bytes 终态口径一致。done 值直接取
+	// ExportResult，保证单调不减。nil 时不回调，保持旧调用方行为不变。
+	OnProgress func(filesDone, filesTotal, bytesDone, bytesTotal int64)
+
 	// queryHook 由本包测试注入块查询计数，生产路径恒为 nil。
 	queryHook func(kind string)
 }
@@ -97,6 +103,14 @@ func ExportZip(ctx context.Context, opts ExportOptions, w io.Writer) (ExportResu
 // 块数据，批结束时释放，避免大版本导出把整个备份读进内存。
 const exportPrefetchBytes = 128 * 1024 * 1024
 
+// 进度回调节流：一批写完后按时间/文件数决定是否上报，避免几万次回调 ×
+// SSE 上报风暴。第一个条目与最后一个条目强制上报，保证进度条从 0 起步并在
+// 结束前收敛到终态。
+const (
+	exportProgressMinInterval = 100 * time.Millisecond
+	exportProgressMinFiles    = 32
+)
+
 // exportPrefetchBudget 是实际使用的批预算。生产恒为 exportPrefetchBytes；
 // 本包测试可改小以覆盖多批场景。
 var exportPrefetchBudget int64 = exportPrefetchBytes
@@ -117,6 +131,17 @@ type exportRun struct {
 	// cache 缓存本次导出读取的块序列与块记录，生命周期与 run 相同。
 	cache  *blockQueryCache
 	result ExportResult
+
+	// 进度上报：onProgress 为 nil 时全程不回调；filesTotal/bytesTotal 在预检
+	// 阶段按版本全部 file 条目统计，与 ExportResult 的 Files/Bytes 终态口径
+	// 一致。progressAt/progressFiles 记录上次回调的时点与文件数，用于按时间/
+	// 条目数节流；emitted 保证最后一个条目必调一次终态。
+	onProgress    func(filesDone, filesTotal, bytesDone, bytesTotal int64)
+	filesTotal    int64
+	bytesTotal    int64
+	progressAt    time.Time
+	progressFiles int64
+	emitted       bool
 
 	suppressedWarnings int
 }
@@ -166,15 +191,31 @@ func newExportRun(ctx context.Context, opts ExportOptions) (*exportRun, error) {
 		return nil, err
 	}
 
+	// filesTotal 只数普通文件，bytesTotal 累加其 Size，与 ExportResult 的
+	// Files/Bytes 终态口径一致，保证进度条不会越界或倒退。
+	var filesTotal, bytesTotal int64
+	for _, entry := range entries {
+		if entry.Type != "file" {
+			continue
+		}
+		filesTotal++
+		if entry.Size > 0 {
+			bytesTotal += entry.Size
+		}
+	}
+
 	return &exportRun{
-		db:      db,
-		taskID:  opts.TaskID,
-		fileSet: fileSet,
-		log:     opts.Log,
-		entries: entries,
-		blocks:  newBlockStore(volumeDir),
-		cache:   newBlockQueryCache(opts.queryHook),
-		result:  ExportResult{Warnings: []string{}},
+		db:         db,
+		taskID:     opts.TaskID,
+		fileSet:    fileSet,
+		log:        opts.Log,
+		entries:    entries,
+		blocks:     newBlockStore(volumeDir),
+		cache:      newBlockQueryCache(opts.queryHook),
+		result:     ExportResult{Warnings: []string{}},
+		onProgress: opts.OnProgress,
+		filesTotal: filesTotal,
+		bytesTotal: bytesTotal,
 	}, nil
 }
 
@@ -223,6 +264,9 @@ func (r *exportRun) close() {
 func (r *exportRun) write(ctx context.Context, zw *zip.Writer) error {
 	started := time.Now()
 	r.info("[导出] 版本 %d（%s），共 %d 个条目", r.fileSet.ID, r.fileSet.Timestamp, len(r.entries))
+	// 入口先上报一次带真实总数的 0/0，让状态页立刻从“未知总量”切到可见
+	// 进度条；此后 done 取 r.result，单调不减。
+	r.reportProgress(true)
 
 	if exportPrefetchDisabled {
 		for _, entry := range r.entries {
@@ -232,7 +276,10 @@ func (r *exportRun) write(ctx context.Context, zw *zip.Writer) error {
 			if err := r.writeEntry(ctx, zw, entry); err != nil {
 				return err
 			}
+			r.reportProgress(false)
 		}
+		// 最后一个条目写完强制上报终态。
+		r.reportProgress(true)
 		return r.finishWrite(started)
 	}
 
@@ -245,6 +292,7 @@ func (r *exportRun) write(ctx context.Context, zw *zip.Writer) error {
 		if len(batch) == 0 {
 			return nil
 		}
+		// writeFileBatch 内部按条目上报进度；这里不再重复上报。
 		if err := r.writeFileBatch(ctx, zw, batch); err != nil {
 			return err
 		}
@@ -264,6 +312,9 @@ func (r *exportRun) write(ctx context.Context, zw *zip.Writer) error {
 			if err := r.writeEntry(ctx, zw, entry); err != nil {
 				return err
 			}
+			// 非文件条目不增加 files/bytes，但仍按时间节流上报一次，让仅含
+			// 目录/符号链接的版本也有可见进度。
+			r.reportProgress(false)
 			continue
 		}
 
@@ -284,8 +335,29 @@ func (r *exportRun) write(ctx context.Context, zw *zip.Writer) error {
 	if err := flush(); err != nil {
 		return err
 	}
+	// 最后一个条目写完强制上报终态（空版本也已由入口的 0/0 覆盖）。
+	r.reportProgress(true)
 
 	return r.finishWrite(started)
+}
+
+// reportProgress 在写完一个条目后按需回调进度。force=true 用于第一个条目与
+// 最后一个条目；其余按 exportProgressMinFiles 文件或 exportProgressMinInterval
+// 时间节流。done 值取 r.result，天然单调不减。
+func (r *exportRun) reportProgress(force bool) {
+	if r.onProgress == nil {
+		return
+	}
+	now := time.Now()
+	if !force && r.emitted &&
+		r.result.Files-r.progressFiles < exportProgressMinFiles &&
+		now.Sub(r.progressAt) < exportProgressMinInterval {
+		return
+	}
+	r.progressAt = now
+	r.progressFiles = r.result.Files
+	r.emitted = true
+	r.onProgress(r.result.Files, r.filesTotal, r.result.Bytes, r.bytesTotal)
 }
 
 // finishWrite 收尾：写完成日志。
@@ -377,6 +449,9 @@ func (r *exportRun) writeFileBatch(ctx context.Context, zw *zip.Writer, batch []
 		if err := r.commitFile(ctx, zw, plan, prefetched); err != nil {
 			return err
 		}
+		// 每个文件写出后按节流上报，避免单批包含全部文件时进度条一直 0、
+		// 结束时才突然拉满。
+		r.reportProgress(false)
 	}
 
 	// 批结束即释放暂存数据，不跨批持有。

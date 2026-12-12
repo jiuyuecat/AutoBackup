@@ -67,12 +67,16 @@ func (m *Manager) exportVersion(ctx context.Context, entry *jobEntry) (restoreRe
 			}
 		}()
 
+		// 增量导出的总条目数只有引擎预检后才知道；通过回调把逐批进度上报到
+		// state.Active，避免状态页一直停在入口的 0/0、结束时突然拉满。
+		onProgress := m.exportProgressReporter(entry)
 		result, exportErr := incrrestore.ExportZip(ctx, incrrestore.ExportOptions{
-			IndexDir:  entry.indexDirOr(m.dataDir),
-			TaskID:    entry.task.ID,
-			TargetDir: entry.task.TargetPath,
-			VersionID: entry.versionID,
-			Log:       m.log,
+			IndexDir:   entry.indexDirOr(m.dataDir),
+			TaskID:     entry.task.ID,
+			TargetDir:  entry.task.TargetPath,
+			VersionID:  entry.versionID,
+			Log:        m.log,
+			OnProgress: onProgress,
 		}, tmp)
 		syncErr := tmp.Sync()
 		closeErr := tmp.Close()
@@ -105,6 +109,22 @@ func (m *Manager) exportVersion(ctx context.Context, entry *jobEntry) (restoreRe
 		}, nil
 	default:
 		return restoreResult{}, fmt.Errorf("任务 %s 的类型 %q 不受支持", entry.task.ID, entry.task.Type)
+	}
+}
+
+// exportProgressReporter 返回一个把引擎进度回调转为 state.Active 上报的闭包。
+// 第一次回调强制上报，让真实总数立刻替换入口的 0/0；之后交给
+// reportExportActive 内部按 exportActiveInterval 节流，不重复限流。
+func (m *Manager) exportProgressReporter(entry *jobEntry) func(filesDone, filesTotal, bytesDone, bytesTotal int64) {
+	first := true
+	return func(filesDone, filesTotal, bytesDone, bytesTotal int64) {
+		m.reportExportActive(entry, exportProgress{
+			FilesTotal: filesTotal,
+			FilesDone:  filesDone,
+			BytesTotal: bytesTotal,
+			BytesDone:  bytesDone,
+		}, first)
+		first = false
 	}
 }
 

@@ -38,9 +38,13 @@ const visibleNotices = computed(() => {
 const unread = computed(() => Math.max(0, visibleNotices.value.length - readCount.value))
 // 错误数沿用服务端 error_count（本次作业的错误数），逐条关闭不影响它。
 const errorCount = computed(() => store.snapshot.error_count)
-// 顶部“警告”只统计 warn/error，且随逐条关闭同步减少；info 摘要不计数。
+// 顶部“警告”只统计 warn/error，且随逐条关闭同步减少。
 const warnCount = computed(
   () => visibleNotices.value.filter((item) => item.level !== 'info').length,
+)
+// 顶部“通知”统计 info 级摘要，同样基于可见列表，随逐条关闭同步减少。
+const infoCount = computed(
+  () => visibleNotices.value.filter((item) => item.level === 'info').length,
 )
 const badgeText = computed(() => (unread.value > 99 ? '99+' : String(unread.value)))
 const clearing = ref(false)
@@ -185,6 +189,7 @@ onBeforeUnmount(() => {
             :disabled="clearing || visibleNotices.length === 0"
             @click="clearAll"
           >清除</button>
+          <span class="notification-count count-info">通知 {{ infoCount }}</span>
           <span class="notification-count count-error">错误 {{ errorCount }}</span>
           <span class="notification-count count-warning">警告 {{ warnCount }}</span>
         </div>
@@ -371,6 +376,10 @@ onBeforeUnmount(() => {
   border-radius: 3px;
   font-size: 10.5px;
   white-space: nowrap;
+}
+
+.count-info {
+  color: var(--ok);
 }
 
 .count-error {
