@@ -10,7 +10,7 @@ AutoBackup 可以注册为 Windows 服务，由服务控制管理器（SCM）开
 | 启动类型 | 自动 |
 | 运行账户 | `LocalSystem`（`NT AUTHORITY\SYSTEM`） |
 | 数据目录 | 安装时通过 `--data-dir` 指定，推荐 `C:\ProgramData\AutoBackup` |
-| 可执行文件 | `autobackup_win_x64.exe` |
+| 可执行文件 | `autobackup-v1.2.7_win_x64.exe`（格式 `autobackup-v{版本}_{平台}.exe`） |
 
 安装、卸载和启动/停止服务都需要管理员权限。程序本身不会自动提权。
 
@@ -19,12 +19,12 @@ AutoBackup 可以注册为 Windows 服务，由服务控制管理器（SCM）开
 以管理员身份打开 PowerShell：
 
 ```powershell
-$exe  = "C:\Program Files\AutoBackup\autobackup_win_x64.exe"
+$exe  = "C:\Program Files\AutoBackup\autobackup-v1.2.7_win_x64.exe"
 $data = "C:\ProgramData\AutoBackup"
 
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $exe) | Out-Null
 New-Item -ItemType Directory -Force -Path $data | Out-Null
-Copy-Item .\autobackup_win_x64.exe $exe -Force
+Copy-Item .\autobackup-v1.2.7_win_x64.exe $exe -Force
 ```
 
 `--data-dir` 必须写入服务命令行，否则服务会使用“可执行文件同级目录”作为
@@ -63,7 +63,7 @@ Start-Service -Name "AutoBackup"
 必须在**管理员 cmd.exe**（不是 PowerShell）中执行，`\"` 用于保留内层引号：
 
 ```bat
-sc.exe create AutoBackup binPath= "\"C:\Program Files\AutoBackup\autobackup_win_x64.exe\" --data-dir=\"C:\ProgramData\AutoBackup\"" start= auto DisplayName= "AutoBackup"
+sc.exe create AutoBackup binPath= "\"C:\Program Files\AutoBackup\autobackup-v1.2.7_win_x64.exe\" --data-dir=\"C:\ProgramData\AutoBackup\"" start= auto DisplayName= "AutoBackup"
 sc.exe description AutoBackup "AutoBackup 自动备份服务"
 sc.exe start AutoBackup
 ```
@@ -82,7 +82,7 @@ sc.exe queryex AutoBackup
 `sc.exe qc` 的 `BINARY_PATH_NAME` 应类似：
 
 ```text
-"C:\Program Files\AutoBackup\autobackup_win_x64.exe" --data-dir="C:\ProgramData\AutoBackup"
+"C:\Program Files\AutoBackup\autobackup-v1.2.7_win_x64.exe" --data-dir="C:\ProgramData\AutoBackup"
 ```
 
 启动后打开 WebUI（默认监听所有网卡，端口 8234）：
@@ -155,7 +155,7 @@ Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Service Control 
 cmd.exe：
 
 ```bat
-sc.exe config AutoBackup binPath= "\"C:\Program Files\AutoBackup\autobackup_win_x64.exe\" --data-dir=\"D:\AutoBackupData\""
+sc.exe config AutoBackup binPath= "\"C:\Program Files\AutoBackup\autobackup-v1.2.7_win_x64.exe\" --data-dir=\"D:\AutoBackupData\""
 ```
 
 再在 PowerShell 中重启：

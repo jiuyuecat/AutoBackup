@@ -1014,7 +1014,7 @@ powershell -File scripts/build.ps1 -All -SkipWeb
 
 - 所有目标统一带 `-trimpath -ldflags`；`internal/version` 的 `Version`、`Commit`、`BuildDate` 由脚本通过 ldflags 注入，避免命令副本漏传参数导致产物显示 `dev/none/unknown`。
 - `web/dist` 提交到仓库，保证 `go build` 不依赖 npm。
-- 发布产物：`bin/` 下上述七个平台单文件（如 `autobackup_win_x64.exe`、`autobackup_linux_arm32v7`），附 `deploy/` 下的 systemd unit 与 Windows 服务安装说明。
+- 发布产物：`bin/` 下上述七个平台单文件，命名格式为 `autobackup-v{版本}_{平台}`（版本取 git tag/commit，如 `autobackup-v1.2.7_win_x64.exe`、`autobackup-v1.2.7_linux_arm32v7`），附 `deploy/` 下的 systemd unit 与 Windows 服务安装说明。
 - 需要新架构时，在构建脚本的目标表中增加一项即可，不改业务代码。
 
 ## 19. 编码约定

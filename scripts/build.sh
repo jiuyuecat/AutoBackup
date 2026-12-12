@@ -7,14 +7,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # 目标表: 名称|GOOS|GOARCH|GOARM|产物文件名（GOARM 仅 arm 需要，其余留空）
+# {VER} 在构建时替换为纯版本号（如 v1.2.7），便于区分不同版本产物。
 TARGETS=(
-  "win_x64|windows|amd64||autobackup_win_x64.exe"
-  "win_arm64|windows|arm64||autobackup_win_arm64.exe"
-  "win_x86|windows|386||autobackup_win_x86.exe"
-  "linux_x64|linux|amd64||autobackup_linux_x64"
-  "linux_arm64|linux|arm64||autobackup_linux_arm64"
-  "linux_x86|linux|386||autobackup_linux_x86"
-  "linux_arm32v7|linux|arm|7|autobackup_linux_arm32v7"
+  "win_x64|windows|amd64||autobackup-{VER}_win_x64.exe"
+  "win_arm64|windows|arm64||autobackup-{VER}_win_arm64.exe"
+  "win_x86|windows|386||autobackup-{VER}_win_x86.exe"
+  "linux_x64|linux|amd64||autobackup-{VER}_linux_x64"
+  "linux_arm64|linux|arm64||autobackup-{VER}_linux_arm64"
+  "linux_x86|linux|386||autobackup-{VER}_linux_x86"
+  "linux_arm32v7|linux|arm|7|autobackup-{VER}_linux_arm32v7"
 )
 DEFAULT_TARGETS=(win_x64 linux_x64)
 
@@ -91,6 +92,14 @@ if [ "$skip_web" -eq 0 ] && [ -f web/package.json ]; then
 fi
 
 version="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+# 产物文件名用的纯版本号：取 git describe 的 tag 部分，去掉 -dirty 与 -N-gSHA 后缀。
+ver_tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+if [ -n "$ver_tag" ]; then
+  file_ver="$ver_tag"
+else
+  # 无 tag 时退化为 describe 结果，去掉 -dirty 与 -N-gSHA，保证文件名无空格/怪字符。
+  file_ver="$(printf '%s' "$version" | sed -E 's/-dirty$//; s/-[0-9]+-g[0-9a-f]+$//')"
+fi
 commit="$(git rev-parse --short HEAD 2>/dev/null || echo none)"
 build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ldflags="-s -w \
@@ -103,7 +112,8 @@ mkdir -p bin
 # 构建一个目标: 名称|GOOS|GOARCH|GOARM|产物
 build_target() {
   local name="$1" goos="$2" goarch="$3" goarm="$4" out="$5"
-  echo "==> ${name} (${goos}/${goarch}${goarm:+, GOARM=${goarm}})"
+  out="${out//\{VER\}/$file_ver}"
+  echo "==> ${name} (${goos}/${goarch}${goarm:+, GOARM=${goarm}}) -> ${out}"
   if [ -n "$goarm" ]; then
     CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" \
       go build -trimpath -ldflags "$ldflags" -o "bin/$out" ./cmd/autobackup
@@ -117,7 +127,7 @@ built=()
 for spec in "${selected_specs[@]}"; do
   IFS='|' read -r name goos goarch goarm out <<< "$spec"
   build_target "$name" "$goos" "$goarch" "$goarm" "$out"
-  built+=("bin/$out")
+  built+=("bin/${out//\{VER\}/$file_ver}")
 done
 
 echo "==> 完成:"

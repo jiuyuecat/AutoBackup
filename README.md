@@ -40,8 +40,8 @@ scripts/build.sh --target=linux_arm64   # Windows: ... -Target linux_arm64
 启动后终端会打印 WebUI 地址，程序不会自动打开浏览器：
 
 ```bash
-./bin/autobackup_linux_x64 --data-dir=/var/lib/autobackup
-# Windows: bin\autobackup_win_x64.exe --data-dir="C:\ProgramData\AutoBackup"
+./bin/autobackup-v1.2.7_linux_x64 --data-dir=/var/lib/autobackup
+# Windows: bin\autobackup-v1.2.7_win_x64.exe --data-dir="C:\ProgramData\AutoBackup"
 ```
 
 打开 `http://127.0.0.1:8234/`，在向导中创建第一个任务。其他参数见 `--help`，安装与服务见 [部署文档](docs/DEPLOYMENT.md)。
