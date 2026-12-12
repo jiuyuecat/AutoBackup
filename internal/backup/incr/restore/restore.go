@@ -186,19 +186,31 @@ type Options struct {
 	JobID string
 	Log   *logfile.Logger
 	Bus   *state.Bus
+
+	// OnProgress 可选：每恢复/跳过一个条目后回调 (成功文件数, 跳过数, 成功字节数)。
+	// 按字节/时间节流，终态强制上报；done 值直接取报告，保证单调不减。
+	// nil 时不回调，保持旧调用方行为不变。
+	OnProgress func(restored, skipped, bytes int64)
+
+	// OnWarning 可选：每产生一条告警后回调其原文（含 flushSuppressed 在末尾
+	// 追加的截断汇总行），与 Report.Warnings 一一对应、顺序一致。终态以
+	// Report.Warnings 为准。nil 时不回调。
+	OnWarning func(msg string)
 }
 
 // Engine 是增量恢复引擎。只持有配置，不保存单次恢复状态，可被多个任务
 // 复用；Restore 可并发调用（每次调用使用独立的 run 状态）。
 type Engine struct {
-	indexDir  string
-	taskID    string
-	kind      string
-	jobID     string
-	targetDir string
-	conflict  string
-	log       *logfile.Logger
-	bus       *state.Bus
+	indexDir   string
+	taskID     string
+	kind       string
+	jobID      string
+	targetDir  string
+	conflict   string
+	log        *logfile.Logger
+	bus        *state.Bus
+	onProgress func(restored, skipped, bytes int64)
+	onWarning  func(msg string)
 
 	// blockQueryHook/blockReadHook 由本包测试通过同包字段注入，生产路径恒为
 	// nil；不作为包级状态常驻。
@@ -214,14 +226,16 @@ func New(opts Options) *Engine {
 		conflict = ConflictOverwrite
 	}
 	return &Engine{
-		indexDir:  opts.IndexDir,
-		taskID:    opts.TaskID,
-		kind:      opts.Kind,
-		jobID:     opts.JobID,
-		targetDir: opts.TargetDir,
-		conflict:  conflict,
-		log:       opts.Log,
-		bus:       opts.Bus,
+		indexDir:   opts.IndexDir,
+		taskID:     opts.TaskID,
+		kind:       opts.Kind,
+		jobID:      opts.JobID,
+		targetDir:  opts.TargetDir,
+		conflict:   conflict,
+		log:        opts.Log,
+		bus:        opts.Bus,
+		onProgress: opts.OnProgress,
+		onWarning:  opts.OnWarning,
 	}
 }
 
@@ -325,6 +339,9 @@ func (e *Engine) prepare(ctx context.Context, req Request, task config.Task) (*r
 		caseInsensitive: fsutil.CaseInsensitiveFS(root),
 		log:             e.log,
 		bus:             e.bus,
+		onProgress:      e.onProgress,
+		onWarning:       e.onWarning,
+		started:         time.Now(),
 		entries:         selected,
 		report:          Report{Warnings: warnings, Errors: []string{}},
 		seenFold:        make(map[string]string),
@@ -343,8 +360,13 @@ func (e *Engine) prepare(ctx context.Context, req Request, task config.Task) (*r
 			r.bytesTotal += f.Size
 		}
 	}
-	if e.log != nil {
-		for _, w := range warnings {
+	// 选范围阶段的告警已写入 Report.Warnings，这里补一次回调让流式列表与
+	// 终态一一对应（finish 以 Report.Warnings 整体替换，内容不变）。
+	for _, w := range warnings {
+		if e.onWarning != nil {
+			e.onWarning(w)
+		}
+		if e.log != nil {
 			e.log.Warn("%s", w)
 		}
 	}
@@ -518,6 +540,10 @@ type restoreRun struct {
 
 	report Report
 
+	started    time.Time
+	onProgress func(restored, skipped, bytes int64)
+	onWarning  func(msg string)
+
 	filesTotal int64
 	bytesTotal int64
 	filesDone  int64
@@ -545,6 +571,12 @@ type restoreRun struct {
 	activeAt    time.Time
 	activeBytes int64
 
+	// progressAt/progressBytes 记录上次回调的时点与字节数，用于回调节流；
+	// progressSent 保证终态强制上报一次。
+	progressAt    time.Time
+	progressBytes int64
+	progressSent  bool
+
 	suppressedWarnings int
 	suppressedErrors   int
 }
@@ -559,11 +591,14 @@ type dirMeta struct {
 // run 执行恢复：按 path 顺序处理条目（父目录先于子项），最后统一恢复目录
 // 元数据。
 func (r *restoreRun) run(ctx context.Context) (Report, error) {
-	started := time.Now()
+	// started 在 prepare 中赋值，进度上报用它写 Active.StartedAt 供前端计算 ETA。
+	started := r.started
 	r.info("[恢复] 版本 %d（%s），选中 %d 个文件，目标 %s",
 		r.fileSet.ID, r.fileSet.Timestamp, r.filesTotal, r.root)
 	r.updateActive("", true)
 	defer r.clearActive()
+	// 终态强制上报一次，保证被节流的计数收敛到最终报告（含成功/取消/出错路径）。
+	defer r.emitProgress(true)
 
 	for _, entry := range r.entries {
 		if err := ctx.Err(); err != nil {
@@ -616,6 +651,9 @@ func (r *restoreRun) warnf(format string, args ...any) {
 	}
 	msg := fmt.Sprintf(format, args...)
 	r.report.Warnings = append(r.report.Warnings, msg)
+	if r.onWarning != nil {
+		r.onWarning(msg)
+	}
 	if r.log != nil {
 		r.log.Warn("%s", msg)
 	}
@@ -637,9 +675,13 @@ func (r *restoreRun) errorf(format string, args ...any) {
 // flushSuppressed 把被截断的警告/错误以一条提示追加到报告，并写汇总日志。
 func (r *restoreRun) flushSuppressed() {
 	if r.suppressedWarnings > 0 {
-		r.report.Warnings = append(r.report.Warnings,
-			fmt.Sprintf("另有 %d 条警告未显示（仅保留前 %d 条，详见日志）",
-				r.suppressedWarnings, maxReportItems))
+		msg := fmt.Sprintf("另有 %d 条警告未显示（仅保留前 %d 条，详见日志）",
+			r.suppressedWarnings, maxReportItems)
+		r.report.Warnings = append(r.report.Warnings, msg)
+		// 截断汇总行也是终态 Warnings 的一条，必须回调保证流式列表一致。
+		if r.onWarning != nil {
+			r.onWarning(msg)
+		}
 		if r.log != nil {
 			r.log.Warn("恢复警告过多：%d 条未进入报告（仅保留前 %d 条）",
 				r.suppressedWarnings, maxReportItems)
@@ -659,12 +701,15 @@ func (r *restoreRun) flushSuppressed() {
 // skipWarn 计入跳过并记录警告（非法路径、大小写冲突等）。
 func (r *restoreRun) skipWarn(format string, args ...any) {
 	r.report.Skipped++
+	r.emitProgress(false)
 	r.warnf(format, args...)
 }
 
 // skipQuiet 计入跳过但只写 INFO 日志（用户选择的冲突策略，不是异常）。
+// 静默跳过仍要递增 Skipped 并回调，保证“已跳过”卡片实时更新。
 func (r *restoreRun) skipQuiet(format string, args ...any) {
 	r.report.Skipped++
+	r.emitProgress(false)
 	if r.log != nil {
 		r.log.Info(format, args...)
 	}

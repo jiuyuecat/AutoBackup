@@ -1068,16 +1068,71 @@ func TestFinishExportWarningsNotDuplicated(t *testing.T) {
 		t.Errorf("finish 后 Exported = %d，期望 3", done.Exported)
 	}
 
-	// 非导出作业仍为 append 语义：已有警告 + 新警告合并。
+	// 恢复作业同样以 result.warnings 为准替换：流式列表是终态的前缀，
+	// finish 不应再次 append 造成翻倍。
+	normalStreamed := []string{"警告 A", "警告 B"}
 	normal := &jobEntry{
-		job:  Job{ID: "job-restore", TaskID: "task", Status: StatusRunning, Warnings: []string{"旧警告"}},
+		job:  Job{ID: "job-restore", TaskID: "task", Status: StatusRunning, Warnings: append([]string(nil), normalStreamed...)},
 		task: config.Task{ID: "task", Type: config.TaskTypeIncremental},
 		done: make(chan struct{}),
 	}
 	m.jobs[normal.job.ID] = normal
-	m.finish(ctx, normal, restoreResult{warnings: []string{"新警告"}}, nil)
+	m.finish(ctx, normal, restoreResult{warnings: normalStreamed}, nil)
 	got, _ := m.Get(normal.job.ID)
-	if len(got.Warnings) != 2 || got.Warnings[0] != "旧警告" || got.Warnings[1] != "新警告" {
-		t.Fatalf("恢复作业 Warnings = %v，期望 [旧警告 新警告]", got.Warnings)
+	if len(got.Warnings) != len(normalStreamed) {
+		t.Fatalf("恢复作业 Warnings = %v（%d 条），期望 %d 条（不可翻倍）", got.Warnings, len(got.Warnings), len(normalStreamed))
+	}
+	for i := range normalStreamed {
+		if got.Warnings[i] != normalStreamed[i] {
+			t.Errorf("恢复作业第 %d 条警告 = %q，期望 %q", i, got.Warnings[i], normalStreamed[i])
+		}
+	}
+}
+
+// TestRestoreProgressReporterWritesJob 验证恢复进度回调把 Restored/Skipped 实时
+// 写入作业，且经 Get() 可见（与读锁互斥）；终态以引擎报告覆盖。
+func TestRestoreProgressReporterWritesJob(t *testing.T) {
+	h := restorejobNewHarness(t)
+	m := h.manager(Options{})
+	entry := &jobEntry{job: Job{ID: "job-restore", TaskID: "task", Status: StatusRunning}}
+	m.jobs[entry.job.ID] = entry
+
+	report := m.restoreProgressReporter(entry)
+	report(1, 0, 10)
+	if entry.job.Restored != 1 || entry.job.Skipped != 0 {
+		t.Fatalf("回调后 Restored=%d Skipped=%d，期望 1/0", entry.job.Restored, entry.job.Skipped)
+	}
+	snap, ok := m.Get(entry.job.ID)
+	if !ok || snap.Restored != 1 || snap.Skipped != 0 {
+		t.Fatalf("Get() 快照 Restored=%d Skipped=%d ok=%v，期望 1/0", snap.Restored, snap.Skipped, ok)
+	}
+	report(5, 2, 40)
+	snap, _ = m.Get(entry.job.ID)
+	if snap.Restored != 5 || snap.Skipped != 2 {
+		t.Fatalf("终态 Get() Restored=%d Skipped=%d，期望 5/2", snap.Restored, snap.Skipped)
+	}
+}
+
+// TestRestoreWarningReporterWritesJob 验证恢复告警回调逐条追加到作业，经
+// Get() 可见，且顺序与回调顺序一致。
+func TestRestoreWarningReporterWritesJob(t *testing.T) {
+	h := restorejobNewHarness(t)
+	m := h.manager(Options{})
+	entry := &jobEntry{job: Job{ID: "job-restore", TaskID: "task", Status: StatusRunning}}
+	m.jobs[entry.job.ID] = entry
+
+	warn := m.restoreWarningReporter(entry)
+	want := []string{"警告 A", "警告 B"}
+	for _, w := range want {
+		warn(w)
+	}
+	snap, ok := m.Get(entry.job.ID)
+	if !ok || len(snap.Warnings) != len(want) {
+		t.Fatalf("Get() Warnings=%v ok=%v，期望 %v", snap.Warnings, ok, want)
+	}
+	for i := range want {
+		if snap.Warnings[i] != want[i] {
+			t.Errorf("第 %d 条警告 = %q，期望 %q", i, snap.Warnings[i], want[i])
+		}
 	}
 }

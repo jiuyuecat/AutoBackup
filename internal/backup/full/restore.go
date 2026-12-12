@@ -35,6 +35,15 @@ type RestoreOptions struct {
 	JobID string
 	Log   *logfile.Logger
 	Bus   *state.Bus
+
+	// OnProgress 可选：每恢复/跳过一个条目后回调 (成功文件数, 跳过数, 成功字节数)。
+	// 按字节/时间节流，终态强制上报；done 值直接取报告，保证单调不减。
+	// nil 时不回调，保持旧调用方行为不变。
+	OnProgress func(restored, skipped, bytes int64)
+
+	// OnWarning 可选：每产生一条告警后回调其原文，与 RestoreReport.Warnings
+	// 一一对应、顺序一致。nil 时不回调。
+	OnWarning func(msg string)
 }
 
 // RestoreReport 是一次全量恢复的结果。
@@ -51,6 +60,11 @@ type RestoreReport struct {
 const (
 	// restoreLogInterval 是 [恢复] 逐文件日志的节流间隔；告警不受节流限制。
 	restoreLogInterval = time.Second
+
+	// 进度回调节流：几万文件的恢复若每文件都写 job 锁会让 Get()/copyProgress
+	// 长时间等待。按文件数/时间节流，终态强制上报。
+	restoreProgressMinInterval = 100 * time.Millisecond
+	restoreProgressMinBytes    = 1 << 20
 )
 
 // restoreKind 是 zip 条目的类别。
@@ -104,18 +118,22 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreReport, error) {
 	defer func() { _ = reader.Close() }()
 
 	run := &restoreRun{
-		log:     opts.Log,
-		bus:     opts.Bus,
-		taskID:  opts.TaskID,
-		kind:    opts.Kind,
-		jobID:   opts.JobID,
-		target:  target,
-		report:  &report,
-		started: time.Now(),
+		log:        opts.Log,
+		bus:        opts.Bus,
+		taskID:     opts.TaskID,
+		kind:       opts.Kind,
+		jobID:      opts.JobID,
+		target:     target,
+		report:     &report,
+		started:    time.Now(),
+		onProgress: opts.OnProgress,
+		onWarning:  opts.OnWarning,
 
 		verifiedDirs: make(map[string]struct{}),
 	}
 	defer run.clearActive()
+	// 终态强制上报一次，保证被节流的计数收敛到最终报告（含成功/取消/出错路径）。
+	defer run.emitProgress(true)
 
 	// 先分类并统计总量，进度条在真正写入前就能显示文件数/总字节。
 	items := make([]restoreItem, len(reader.File))
@@ -152,7 +170,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreReport, error) {
 
 		rel, isDir, pathErr := restoreRelPath(target, file)
 		if pathErr != nil {
-			report.Skipped++
+			run.skip()
 			run.addWarning(pathErr.Error())
 			if item.kind == restoreKindFile {
 				run.fileDone(0, file.Name)
@@ -162,7 +180,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreReport, error) {
 
 		if item.kind == restoreKindDir || isDir {
 			if err := run.mkdirAll(rel); err != nil {
-				report.Skipped++
+				run.skip()
 				run.addWarning(fmt.Sprintf("创建目录 %s 失败: %v", rel, err))
 				continue
 			}
@@ -179,7 +197,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreReport, error) {
 		if caseInsensitive {
 			key := strings.ToLower(rel)
 			if first, ok := seenCase[key]; ok {
-				report.Skipped++
+				run.skip()
 				run.addWarning(fmt.Sprintf("跳过大小写冲突条目 %s: 已恢复 %s", rel, first))
 				run.fileDone(0, rel)
 				continue
@@ -200,7 +218,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreReport, error) {
 			report.Bytes += n
 			doneBytes = n
 		case restoreSkipped:
-			report.Skipped++
+			run.skip()
 		}
 		run.fileDone(doneBytes, rel)
 	}
@@ -252,6 +270,14 @@ type restoreRun struct {
 	bytesDone  int64
 	lastLog    time.Time
 
+	onProgress func(restored, skipped, bytes int64)
+	onWarning  func(msg string)
+	// progressAt/progressBytes 记录上次回调的时点与字节数，用于节流；
+	// progressSent 保证终态强制上报一次。
+	progressAt    time.Time
+	progressBytes int64
+	progressSent  bool
+
 	// verifiedDirs 缓存本次恢复已校验/创建的相对目录 (/ 分隔)。恢复任务单
 	// 写者执行；缓存避免每个文件都从 target 开始逐段 Lstat。
 	verifiedDirs map[string]struct{}
@@ -278,6 +304,7 @@ func (r *restoreRun) progress(current string) {
 		BytesDone:   r.bytesDone,
 		CurrentFile: current,
 		OutputPath:  r.target,
+		StartedAt:   r.started.UTC().Format(time.RFC3339),
 		// 恢复时读取备份与写入目标大致同量，写速率直接用已恢复字节数。
 		BytesWritten: r.bytesDone,
 	})
@@ -288,6 +315,25 @@ func (r *restoreRun) fileDone(n int64, current string) {
 	r.filesDone++
 	r.bytesDone += n
 	r.progress(current)
+	r.emitProgress(false)
+}
+
+// emitProgress 按需把当前报告计数回调给作业层。按字节/时间节流，避免几万
+// 文件每文件写一次 job 锁；force=true 用于终态，保证收敛到最终值。
+func (r *restoreRun) emitProgress(force bool) {
+	if r.onProgress == nil {
+		return
+	}
+	now := time.Now()
+	if !force && r.progressSent &&
+		r.bytesDone-r.progressBytes < restoreProgressMinBytes &&
+		now.Sub(r.progressAt) < restoreProgressMinInterval {
+		return
+	}
+	r.progressAt = now
+	r.progressBytes = r.bytesDone
+	r.progressSent = true
+	r.onProgress(r.report.Files, r.report.Skipped, r.report.Bytes)
 }
 
 // clearActive 移除本任务的 active 条目；成功、失败、取消都会执行。
@@ -317,9 +363,17 @@ func (r *restoreRun) info(format string, args ...any) {
 	}
 }
 
+// skip 递增跳过计数。计数直接来自 report，回调在 fileDone 中统一节流上报。
+func (r *restoreRun) skip() {
+	r.report.Skipped++
+}
+
 // addWarning 记录告警并写日志；Warnings 保留全部条目，便于恢复报告汇总。
 func (r *restoreRun) addWarning(msg string) {
 	r.report.Warnings = append(r.report.Warnings, msg)
+	if r.onWarning != nil {
+		r.onWarning(msg)
+	}
 	if r.log != nil {
 		r.log.Warn("%s", msg)
 	}

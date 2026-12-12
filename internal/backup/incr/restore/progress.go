@@ -12,6 +12,11 @@ import (
 const (
 	activeMinBytes    int64 = 1 << 20
 	activeMinInterval       = 100 * time.Millisecond
+
+	// 进度回调节流：与 Active 上报独立，避免几万文件的恢复每次都写 job 锁。
+	// 终态强制上报，保证收敛到最终报告。
+	progressMinInterval = activeMinInterval
+	progressMinBytes    = activeMinBytes
 )
 
 // updateActive 更新本任务的 restoring 进度；state.Bus 在单锁内按 TaskID
@@ -42,9 +47,30 @@ func (r *restoreRun) updateActive(current string, force bool) {
 		BytesDone:   done,
 		CurrentFile: current,
 		OutputPath:  r.root,
+		StartedAt:   r.started.UTC().Format(time.RFC3339),
 		// 恢复时读取备份与写入目标大致同量，写速率直接用已恢复字节数。
 		BytesWritten: done,
 	})
+}
+
+// emitProgress 按需把当前报告计数回调给作业层。按字节/时间节流，避免几万
+// 文件每文件写一次 job 锁；force=true 用于终态，保证收敛到最终值。
+// done 值直接取 report，天然单调不减。
+func (r *restoreRun) emitProgress(force bool) {
+	if r.onProgress == nil {
+		return
+	}
+	done := r.report.Bytes + r.curBytes
+	now := time.Now()
+	if !force && r.progressSent &&
+		done-r.progressBytes < progressMinBytes &&
+		now.Sub(r.progressAt) < progressMinInterval {
+		return
+	}
+	r.progressAt = now
+	r.progressBytes = done
+	r.progressSent = true
+	r.onProgress(r.report.Restored, r.report.Skipped, r.report.Bytes)
 }
 
 // clearActive 只移除本任务的 active 条目。

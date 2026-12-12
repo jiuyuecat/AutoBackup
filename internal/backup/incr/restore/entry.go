@@ -123,6 +123,7 @@ func (r *restoreRun) restoreFile(ctx context.Context, rel, dest string, entry in
 	r.curBytes = 0
 	r.applyFileMeta(dest, entry)
 	r.updateActive("", true)
+	r.emitProgress(false)
 	return nil
 }
 

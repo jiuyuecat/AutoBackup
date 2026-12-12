@@ -574,23 +574,52 @@ func (m *Manager) reportExportActive(entry *jobEntry, progress exportProgress, f
 	})
 }
 
+// restoreProgressReporter 返回一个把恢复引擎进度回调写入作业的闭包。
+// 回调值直接取引擎报告计数，单调不减；对 entry.job 的写都在 m.mu 内，与
+// Get()/copyProgress 的读取互斥。finish 最终以引擎报告覆盖，天然幂等。
+func (m *Manager) restoreProgressReporter(entry *jobEntry) func(restored, skipped, bytes int64) {
+	return func(restored, skipped, bytes int64) {
+		m.mu.Lock()
+		entry.job.Restored = restored
+		entry.job.Skipped = skipped
+		m.mu.Unlock()
+	}
+}
+
+// restoreWarningReporter 返回一个把恢复引擎告警实时追加到作业的闭包。
+// 追加在 m.mu 内完成；finish 以引擎报告整体替换 job.Warnings，避免重复追加。
+func (m *Manager) restoreWarningReporter(entry *jobEntry) func(msg string) {
+	return func(msg string) {
+		m.mu.Lock()
+		entry.job.Warnings = append(entry.job.Warnings, msg)
+		m.mu.Unlock()
+	}
+}
+
 // execute 调用全量或增量恢复引擎。
 func (m *Manager) execute(ctx context.Context, entry *jobEntry) (restoreResult, error) {
 	task := entry.task
 	if entry.job.ExportZip {
 		return m.exportVersion(ctx, entry)
 	}
+	// 恢复引擎的进度/告警回调把结果实时写入作业，供 UI 的“已恢复/已跳过/
+	// 警告”卡片在长任务中持续更新；终态仍由 finish 以引擎报告覆盖。
+	onProgress := m.restoreProgressReporter(entry)
+	onWarning := m.restoreWarningReporter(entry)
+
 	switch task.Type {
 	case config.TaskTypeFull:
 		report, err := full.Restore(ctx, full.RestoreOptions{
-			ZipPath:   filepath.Join(task.TargetPath, entry.job.Version),
-			TargetDir: entry.job.TargetDir,
-			Conflict:  entry.job.Conflict,
-			TaskID:    task.ID,
-			Kind:      "restore",
-			JobID:     entry.job.ID,
-			Log:       m.log,
-			Bus:       m.bus,
+			ZipPath:    filepath.Join(task.TargetPath, entry.job.Version),
+			TargetDir:  entry.job.TargetDir,
+			Conflict:   entry.job.Conflict,
+			TaskID:     task.ID,
+			Kind:       "restore",
+			JobID:      entry.job.ID,
+			Log:        m.log,
+			Bus:        m.bus,
+			OnProgress: onProgress,
+			OnWarning:  onWarning,
 		})
 		return restoreResult{
 			restored: report.Files,
@@ -600,14 +629,16 @@ func (m *Manager) execute(ctx context.Context, entry *jobEntry) (restoreResult, 
 		}, err
 	case config.TaskTypeIncremental:
 		engine := incrrestore.New(incrrestore.Options{
-			IndexDir:  entry.indexDirOr(m.dataDir),
-			TaskID:    task.ID,
-			TargetDir: entry.job.TargetDir,
-			Conflict:  entry.job.Conflict,
-			Kind:      "restore",
-			JobID:     entry.job.ID,
-			Log:       m.log,
-			Bus:       m.bus,
+			IndexDir:   entry.indexDirOr(m.dataDir),
+			TaskID:     task.ID,
+			TargetDir:  entry.job.TargetDir,
+			Conflict:   entry.job.Conflict,
+			Kind:       "restore",
+			JobID:      entry.job.ID,
+			Log:        m.log,
+			Bus:        m.bus,
+			OnProgress: onProgress,
+			OnWarning:  onWarning,
 		})
 		report, err := engine.Restore(ctx, incrrestore.Request{
 			VersionID: entry.versionID,
@@ -683,15 +714,13 @@ func (m *Manager) finish(ctx context.Context, entry *jobEntry, result restoreRes
 		job.BytesTotal = job.BytesDone
 	}
 	if len(result.warnings) > 0 {
-		if job.ExportZip {
-			// 增量导出的每条警告已由 OnWarning 实时流式写入 job.Warnings，
-			// 且 result.warnings 就是引擎按同一顺序收集的终态列表（含末尾的
-			// 截断汇总行）。导出作业没有其他警告来源，因此以终态为准整体
-			// 替换，避免再次 append 造成翻倍；内容与条数与改动前完全一致。
-			job.Warnings = append([]string(nil), result.warnings...)
-		} else {
-			job.Warnings = append(job.Warnings, result.warnings...)
-		}
+		// 恢复与导出作业的每条警告都已由 OnWarning 实时流式写入 job.Warnings，
+		// 且 result.warnings 就是引擎按同一顺序收集的终态列表（含末尾的截断
+		// 汇总行）。这两类作业没有其他警告来源，因此以终态为准整体替换，
+		// 避免再次 append 造成翻倍；内容与条数与改动前完全一致。
+		// 未走流式回调的路径（result.warnings 非空但 job.Warnings 为空）仍由
+		// 这里的替换写入，终态与逐条累积一致。
+		job.Warnings = append([]string(nil), result.warnings...)
 	}
 	job.Status = status
 	job.Phase = string(status)
