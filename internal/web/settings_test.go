@@ -51,7 +51,7 @@ func TestSettingsGetDefaults(t *testing.T) {
 		t.Fatal("ok 应为 true")
 	}
 	want := map[string]string{
-		"web.host":  "0.0.0.0",
+		"web.host":  "::",
 		"web.port":  "8234",
 		"log.level": "info",
 	}

@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"autobackup/internal/fsutil"
+	"autobackup/internal/taskpause"
 )
 
 // 冲突策略取值。空值按 overwrite 处理，由 NormalizeConflict 归一化。
@@ -177,9 +178,12 @@ func NewContextReader(ctx context.Context, r io.Reader) *ContextReader {
 	return &ContextReader{ctx: ctx, r: r}
 }
 
-// Read 在读取前检查 ctx。
+// Read 在读取前检查 ctx，并在暂停门闸处阻塞（取消优先）。
 func (r *ContextReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := taskpause.Wait(r.ctx); err != nil {
 		return 0, err
 	}
 	return r.r.Read(p)

@@ -16,7 +16,8 @@ function readInitialTheme(): Theme {
   }
   if (saved === 'light' || saved === 'dark') return saved
 
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+  // 默认深色面板（与备份工具的深色视觉一致）；仅当用户此前手动切到浅色并保存时才用浅色。
+  return 'dark'
 }
 
 function applyTheme(value: Theme, persist: boolean): void {

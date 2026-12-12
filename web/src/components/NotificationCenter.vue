@@ -12,10 +12,6 @@ const root = ref<HTMLElement | null>(null)
 const open = ref(false)
 // 已读水位线：记录最近一次展开时看到的通知数量，角标只显示之后新增的部分。
 const readCount = ref(0)
-// 任务结束摘要：收到新 message 后短暂展示，几秒后自动收起。
-const summary = ref('')
-const SUMMARY_MS = 8000
-let summaryTimer: number | undefined
 
 // 通知列表按级别展示：info 是正常完成摘要，warn 是警告，error 是失败。
 const notices = computed(() => store.snapshot.notices)
@@ -61,11 +57,6 @@ async function clearAll(): Promise<void> {
     if (!res.ok) return
     dismissed.value.clear()
     readCount.value = 0
-    summary.value = ''
-    if (summaryTimer !== undefined) {
-      window.clearTimeout(summaryTimer)
-      summaryTimer = undefined
-    }
     // 服务端清空后下一次状态推送会带来空列表；这里立即本地清空避免等待一帧。
     store.snapshot.notices = []
     store.snapshot.warnings = []
@@ -133,24 +124,6 @@ watch(() => route.fullPath, () => {
   open.value = false
 })
 
-watch(
-  () => store.snapshot.message,
-  (value) => {
-    if (summaryTimer !== undefined) {
-      window.clearTimeout(summaryTimer)
-      summaryTimer = undefined
-    }
-    summary.value = value
-    if (value !== '') {
-      summaryTimer = window.setTimeout(() => {
-        summary.value = ''
-        summaryTimer = undefined
-      }, SUMMARY_MS)
-    }
-  },
-  { immediate: true },
-)
-
 onMounted(() => {
   document.addEventListener('pointerdown', onOutsidePointerDown)
   if (notices.value.length > 0) {
@@ -161,7 +134,6 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onOutsidePointerDown)
-  if (summaryTimer !== undefined) window.clearTimeout(summaryTimer)
 })
 </script>
 
@@ -217,12 +189,6 @@ onBeforeUnmount(() => {
         <li v-if="visibleNotices.length === 0" class="notification-empty">没有更多的通知</li>
       </ul>
       </section>
-    </Transition>
-
-    <Transition name="notification-toast">
-      <p v-if="summary" class="notification-summary" role="status" aria-live="polite">
-        {{ summary }}
-      </p>
     </Transition>
 
     <div class="notification-buttons">
@@ -505,37 +471,6 @@ onBeforeUnmount(() => {
   text-align: center;
 }
 
-.notification-summary {
-  position: fixed;
-  right: 40px;
-  bottom: 96px;
-  z-index: 91;
-  max-width: min(360px, calc(100vw - 80px));
-  margin: 0;
-  padding: 8px 12px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--panel);
-  color: var(--text);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
-  font-size: 11.5px;
-  line-height: 1.5;
-  pointer-events: none;
-}
-
-.notification-toast-enter-active,
-.notification-toast-leave-active {
-  transition:
-    opacity 0.18s ease,
-    transform 0.18s ease;
-}
-
-.notification-toast-enter-from,
-.notification-toast-leave-to {
-  opacity: 0;
-  transform: translateY(6px);
-}
-
 :global(html[data-theme='light']) .notification-button {
   border-color: var(--border);
   background: #ffffff;
@@ -579,12 +514,6 @@ onBeforeUnmount(() => {
   }
 
   .notification-panel {
-    max-width: calc(100vw - 28px);
-  }
-
-  .notification-summary {
-    right: 14px;
-    bottom: 70px;
     max-width: calc(100vw - 28px);
   }
 }

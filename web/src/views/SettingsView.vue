@@ -25,7 +25,7 @@ const LOG_LEVELS = [
 ]
 
 const form = reactive<SettingsForm>({
-  host: '0.0.0.0',
+  host: '::',
   port: 8234,
   logLevel: 'info',
   incrSealAsync: true,
@@ -58,7 +58,7 @@ function parseBool(value: string | undefined, fallback: boolean): boolean {
 
 function formFromSettings(settings: Record<string, string>): SettingsForm {
   return {
-    host: settings['web.host'] ?? '0.0.0.0',
+    host: settings['web.host'] ?? '::',
     port: parseInteger(settings['web.port'], 8234),
     logLevel: settings['log.level'] ?? 'info',
     incrSealAsync: parseBool(settings['incr.seal_async'], true),
@@ -284,10 +284,12 @@ onMounted(() => {
               v-model="form.host"
               type="text"
               class="text-input"
-              placeholder="0.0.0.0"
+              placeholder="::"
               :disabled="loading || saving || loadError !== ''"
             />
-            <div class="hint">0.0.0.0 监听所有 IPv4 地址；:: 监听所有 IPv6。</div>
+            <div class="hint">
+              :: 同时监听 IPv4 和 IPv6（推荐）；0.0.0.0 仅监听 IPv4。修改后需重启服务生效。
+            </div>
           </div>
           <div class="field">
             <label class="field-label" for="settings-port">端口</label>
@@ -333,11 +335,11 @@ onMounted(() => {
                 type="checkbox"
                 :disabled="loading || saving || loadError !== ''"
               />
-              <span>增量封卷后台写入</span>
+              <span>增量封卷后台写入（仅对新任务有效）</span>
             </label>
             <div class="hint">
-              关闭后封卷会同步等待磁盘，适合机械盘；开启时后台持续写入，适合固态盘。
-              设置对新任务生效，运行中任务不变。
+              关闭后封卷会同步等待磁盘，适合机械盘。<br />
+              开启时后台持续写入，适合固态盘。设置对新任务生效，运行中任务不变。
             </div>
           </div>
         </div>
@@ -432,7 +434,7 @@ onMounted(() => {
 
 .settings-sections {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 14px;
   align-items: stretch;
   width: 100%;
@@ -441,6 +443,22 @@ onMounted(() => {
 
 .settings-sections > section {
   scroll-margin-top: calc(var(--header-h) + 14px);
+}
+
+/* 左列纵向堆叠：Web/端口 → 日志级别 → 增量备份 */
+#settings-web {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+#settings-logs {
+  grid-column: 1;
+  grid-row: 2;
+}
+
+#settings-incr {
+  grid-column: 1;
+  grid-row: 3;
 }
 
 .settings-card {
@@ -477,7 +495,8 @@ onMounted(() => {
 }
 
 .settings-yaml-card {
-  grid-column: 1 / -1;
+  grid-column: 2;
+  grid-row: 1 / span 3;
 }
 
 .settings-yaml-head {
@@ -495,6 +514,7 @@ onMounted(() => {
 }
 
 .yaml-text {
+  flex: 1;
   min-height: 160px;
   resize: vertical;
   font-family: var(--mono);
@@ -532,9 +552,19 @@ onMounted(() => {
   color: var(--err);
 }
 
-@media (max-width: 900px) {
+/* 左列三张卡片纵向堆叠后每列可用宽度变小，窄于 1100px 时回到单列更易读 */
+@media (max-width: 1100px) {
   .settings-sections {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* 单列时恢复自然流：左列三张按顺序堆叠，yaml 卡片排最后 */
+  #settings-web,
+  #settings-logs,
+  #settings-incr,
+  .settings-yaml-card {
+    grid-column: 1;
+    grid-row: auto;
   }
 }
 

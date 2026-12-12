@@ -302,6 +302,19 @@ export async function resumeTask(id: string): Promise<void> {
   await request<{ ok: true }>(`/tasks/${encodeURIComponent(id)}/resume`, { method: 'POST' })
 }
 
+/**
+ * 暂停正在运行的恢复/导出作业。按 job_id 定位，与备份任务的 pauseTask 分开；
+ * 作业不存在或状态不符时服务端返回 409。
+ */
+export async function pauseRestore(jobId: string): Promise<void> {
+  await request<{ ok: true }>(`/restore/${encodeURIComponent(jobId)}/pause`, { method: 'POST' })
+}
+
+/** 继续已暂停的恢复/导出作业。 */
+export async function resumeRestore(jobId: string): Promise<void> {
+  await request<{ ok: true }>(`/restore/${encodeURIComponent(jobId)}/resume`, { method: 'POST' })
+}
+
 export function normalizeLogEntry(raw: unknown): LogEntry | null {
   const record = asRecord(raw)
   const time = textField(record, 'time')

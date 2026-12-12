@@ -26,6 +26,7 @@ import (
 	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
 	"autobackup/internal/state"
+	"autobackup/internal/taskpause"
 )
 
 // 冲突策略取值，与 DEVELOPMENT 15.1/15.2 一致；具体行为与上限由
@@ -566,6 +567,9 @@ func (r *restoreRun) run(ctx context.Context) (Report, error) {
 
 	for _, entry := range r.entries {
 		if err := ctx.Err(); err != nil {
+			return r.report, err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
 			return r.report, err
 		}
 		if err := r.restoreEntry(ctx, entry); err != nil {

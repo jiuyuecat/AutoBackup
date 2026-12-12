@@ -12,6 +12,7 @@ import (
 
 	incrrestore "autobackup/internal/backup/incr/restore"
 	"autobackup/internal/config"
+	"autobackup/internal/taskpause"
 )
 
 // exportVersion 把选中的版本导出为单个 zip，写入恢复目标目录，不展开文件。
@@ -228,6 +229,9 @@ func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader, total in
 	var written int64
 	for {
 		if err := ctx.Err(); err != nil {
+			return written, err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
 			return written, err
 		}
 		n, readErr := src.Read(buf)

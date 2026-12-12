@@ -17,6 +17,7 @@ import (
 	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
 	"autobackup/internal/state"
+	"autobackup/internal/taskpause"
 )
 
 // RestoreOptions 是全量恢复的配置。
@@ -135,6 +136,9 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreReport, error) {
 	buf := make([]byte, copyBufferSize)
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
 			return report, err
 		}
 
@@ -327,6 +331,9 @@ func (r *restoreRun) restoreFile(ctx context.Context, file *zip.File, rel, confl
 	if err := ctx.Err(); err != nil {
 		return 0, restoreFailed, err
 	}
+	if err := taskpause.Wait(ctx); err != nil {
+		return 0, restoreFailed, err
+	}
 
 	dest := filepath.Join(r.target, filepath.FromSlash(rel))
 	resolved, skip, info, err := restorecommon.ResolveTarget(dest, conflict)
@@ -396,6 +403,9 @@ func (r *restoreRun) restoreFile(ctx context.Context, file *zip.File, rel, confl
 	if err := ctx.Err(); err != nil {
 		return n, restoreFailed, err
 	}
+	if err := taskpause.Wait(ctx); err != nil {
+		return n, restoreFailed, err
+	}
 	if err := restorecommon.RenameInto(tmpPath, dest, conflict == restorecommon.ConflictOverwrite); err != nil {
 		r.addWarning(fmt.Sprintf("保存恢复文件失败 %s: %v", rel, err))
 		return n, restoreFailed, nil
@@ -431,6 +441,9 @@ func (r *restoreRun) applyDirMeta(ctx context.Context, dirs map[string]fsutil.Me
 
 	for _, item := range list {
 		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
 			return err
 		}
 		dest := filepath.Join(r.target, filepath.FromSlash(item.rel))

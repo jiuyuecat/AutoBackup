@@ -929,7 +929,7 @@ func (s *Server) taskRestore(w http.ResponseWriter, r *http.Request, id string) 
 	writeJSON(w, r, http.StatusAccepted, restoreSubmitBody{OK: true, JobID: job.ID})
 }
 
-// handleRestorePath 处理 /api/restore/{jobid} 与 /api/restore/{jobid}/cancel。
+// handleRestorePath 处理 /api/restore/{jobid} 及 /api/restore/{jobid}/{action}。
 func (s *Server) handleRestorePath(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/restore/")
 	if rest == "" || strings.HasSuffix(rest, "/") {
@@ -941,11 +941,16 @@ func (s *Server) handleRestorePath(w http.ResponseWriter, r *http.Request) {
 	case 1:
 		s.restoreJob(w, r, parts[0])
 	case 2:
-		if parts[1] != "cancel" {
+		switch parts[1] {
+		case "cancel":
+			s.restoreCancel(w, r, parts[0])
+		case "pause":
+			s.restorePause(w, r, parts[0])
+		case "resume":
+			s.restoreResume(w, r, parts[0])
+		default:
 			writeError(w, r, http.StatusNotFound, "接口不存在")
-			return
 		}
-		s.restoreCancel(w, r, parts[0])
 	default:
 		writeError(w, r, http.StatusNotFound, "接口不存在")
 	}
@@ -981,6 +986,40 @@ func (s *Server) restoreCancel(w http.ResponseWriter, r *http.Request, jobID str
 	}
 	if !s.restore.Cancel(jobID) {
 		writeError(w, r, http.StatusNotFound, fmt.Sprintf("恢复作业 %q 不存在", jobID))
+		return
+	}
+	writeJSON(w, r, http.StatusOK, okBody{OK: true})
+}
+
+// restorePause 处理 POST /api/restore/{jobid}/pause，按作业 ID 定位并按状态返回 409。
+func (s *Server) restorePause(w http.ResponseWriter, r *http.Request, jobID string) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST")
+		return
+	}
+	if s.restore == nil {
+		s.restoreUnavailable(w, r)
+		return
+	}
+	if !s.restore.PauseTask(jobID) {
+		writeError(w, r, http.StatusConflict, "恢复作业不在运行或排队中，无法暂停")
+		return
+	}
+	writeJSON(w, r, http.StatusOK, okBody{OK: true})
+}
+
+// restoreResume 处理 POST /api/restore/{jobid}/resume，按作业 ID 定位并按状态返回 409。
+func (s *Server) restoreResume(w http.ResponseWriter, r *http.Request, jobID string) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, r, "POST")
+		return
+	}
+	if s.restore == nil {
+		s.restoreUnavailable(w, r)
+		return
+	}
+	if !s.restore.ResumeTask(jobID) {
+		writeError(w, r, http.StatusConflict, "恢复作业未暂停或不存在")
 		return
 	}
 	writeJSON(w, r, http.StatusOK, okBody{OK: true})

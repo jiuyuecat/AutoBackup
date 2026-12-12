@@ -88,4 +88,68 @@ describe('useETA 缓存', () => {
     const cache = createEtaCache(() => START_MS + 10_000)
     expect(cache.etaOf(active({ bytes_total: 100, bytes_done: 100 }))).toBe('即将完成')
   })
+
+  it('同一 task_id 的备份与导出各自独立缓存，不串味', () => {
+    const cache = createEtaCache(() => START_MS + 10_000)
+    // 备份：10 秒完成 50/100 字节，ETA 10 秒。
+    expect(
+      cache.etaOf(active({ kind: 'backup', job_id: '', bytes_total: 100, bytes_done: 50 })),
+    ).toBe('大约 10 秒')
+    // 同 task_id 的导出作业：样本不足时是“计算中”，不应读到备份的缓存值。
+    expect(
+      cache.etaOf(active({ kind: 'export', job_id: 'job-1', bytes_total: 0, bytes_done: 0 })),
+    ).toBe('计算中')
+    // 导出自身有效后独立计算：10 秒完成 20/40 字节，ETA 10 秒；随后瞬时样本
+    // 缺失时沿用导出自己的值，而不是备份的。
+    expect(
+      cache.etaOf(active({ kind: 'export', job_id: 'job-1', bytes_total: 40, bytes_done: 20 })),
+    ).toBe('大约 10 秒')
+    expect(
+      cache.etaOf(active({ kind: 'export', job_id: 'job-1', bytes_total: 0, bytes_done: 0 })),
+    ).toBe('大约 10 秒')
+    // 备份缓存仍独立存在，未被导出作业覆盖。
+    expect(
+      cache.etaOf(active({ kind: 'backup', job_id: '', bytes_total: 0, bytes_done: 0 })),
+    ).toBe('大约 10 秒')
+  })
+
+  it('同一 task_id 的多个恢复/导出作业按 job_id 区分', () => {
+    const cache = createEtaCache(() => START_MS + 10_000)
+    expect(
+      cache.etaOf(active({ kind: 'restore', job_id: 'job-a', bytes_total: 100, bytes_done: 50 })),
+    ).toBe('大约 10 秒')
+    expect(
+      cache.etaOf(active({ kind: 'restore', job_id: 'job-b', bytes_total: 0, bytes_done: 0 })),
+    ).toBe('计算中')
+  })
+
+  it('prune 按 task_id 清理该任务下所有复合键条目', () => {
+    const cache = createEtaCache(() => START_MS + 10_000)
+    expect(
+      cache.etaOf(active({ kind: 'backup', job_id: '', bytes_total: 100, bytes_done: 50 })),
+    ).toBe('大约 10 秒')
+    expect(
+      cache.etaOf(active({ kind: 'export', job_id: 'job-1', bytes_total: 100, bytes_done: 50 })),
+    ).toBe('大约 10 秒')
+    // 另一任务的条目应保留。
+    expect(
+      cache.etaOf(
+        active({ task_id: 'docs', kind: 'backup', job_id: '', bytes_total: 100, bytes_done: 50 }),
+      ),
+    ).toBe('大约 10 秒')
+
+    // photos 结束：备份与导出两条复合键都被清掉，docs 不受影响。
+    cache.prune(['docs'])
+    expect(
+      cache.etaOf(active({ kind: 'backup', job_id: '', bytes_total: 0, bytes_done: 0 })),
+    ).toBe('计算中')
+    expect(
+      cache.etaOf(active({ kind: 'export', job_id: 'job-1', bytes_total: 0, bytes_done: 0 })),
+    ).toBe('计算中')
+    expect(
+      cache.etaOf(
+        active({ task_id: 'docs', kind: 'backup', job_id: '', bytes_total: 0, bytes_done: 0 }),
+      ),
+    ).toBe('大约 10 秒')
+  })
 })

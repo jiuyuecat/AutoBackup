@@ -17,6 +17,7 @@ import (
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/backup/restorecommon"
 	"autobackup/internal/fsutil"
+	"autobackup/internal/taskpause"
 )
 
 // restoreEntry 分派一个版本条目。返回非 nil 错误只表示 ctx 取消；条目级
@@ -175,6 +176,9 @@ func (r *restoreRun) writeFileContent(ctx context.Context, entry index.FileLooku
 	var written int64
 	for _, blockSetEntry := range entries {
 		if err := ctx.Err(); err != nil {
+			return written, err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
 			return written, err
 		}
 		if r.blockHook != nil {

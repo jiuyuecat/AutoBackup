@@ -29,7 +29,7 @@ func TestListenAddress(t *testing.T) {
 		{
 			name:     "空设置使用默认值",
 			settings: map[string]string{},
-			want:     "0.0.0.0:8234",
+			want:     "[::]:8234",
 		},
 		{
 			name:     "端口非法",

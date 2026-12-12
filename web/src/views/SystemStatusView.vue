@@ -10,7 +10,9 @@ import {
   cancelRestore,
   cancelTask,
   fetchSystemStatus,
+  pauseRestore,
   pauseTask,
+  resumeRestore,
   resumeTask,
 } from '../api/client'
 import type { ActiveProgress, SystemHistoryPoint, SystemStatus } from '../api/types'
@@ -287,19 +289,17 @@ function etaOf(item: ActiveProgress): string {
 }
 
 /**
- * 恢复/导出作业与备份共用 task_id，但进度字段与 ETA 缓存语义不同，
- * 直接复用会污染备份的 ETA；非备份作业只显示占位符。
+ * ETA 文案：备份/恢复/导出统一展示。缓存按 kind+job_id+task_id 复合键区分，
+ * 同一任务的多类作业互不覆盖，因此不再需要对非备份作业显示占位符。
  */
 function etaText(item: ActiveProgress): string {
-  if (!isBackup(item)) return '—'
   return item.paused ? '已暂停' : `剩余 ${etaOf(item)}`
 }
 
 // 任务结束后清掉共享缓存中的旧值，下次启动从零开始。
-// 只统计备份条目：恢复/导出与备份共用 task_id，把它们的 id 传进 prune 会
-// 让备份结束后仍保留旧 ETA 缓存。
+// 复合键内部记录原始 task_id，prune 按 task_id 清理，传入全部运行中条目即可。
 watch(
-  () => activeTasks.value.filter(isBackup).map((item) => item.task_id),
+  () => activeTasks.value.map((item) => item.task_id),
   (ids) => etaCache.prune(ids),
   { immediate: true },
 )
@@ -321,21 +321,37 @@ function isBackup(item: ActiveProgress): boolean {
   return activeKindOf(item) === 'backup'
 }
 
-/** 备份任务暂停/继续；与主页共用同一组接口，暂停状态以快照为准。 */
+/**
+ * 暂停/继续运行中的作业：备份走任务接口（task_id），恢复/导出走作业接口
+ * （job_id）。暂停状态以快照 item.paused 为准，操作后刷新快照与系统状态。
+ */
 async function togglePause(item: ActiveProgress): Promise<void> {
   if (busy.value) return
+  const kind = activeKindOf(item)
+  if (kind !== 'backup' && item.job_id === '') {
+    setBanner('error', '该作业缺少编号，无法暂停或继续，请刷新后重试。')
+    return
+  }
   busy.value = true
-  const name = nameOf(item.task_id)
+  const label = titleOf(item)
   try {
-    if (item.paused) {
-      await resumeTask(item.task_id)
-      setBanner('success', `任务「${name}」已继续`)
+    if (kind === 'backup') {
+      if (item.paused) {
+        await resumeTask(item.task_id)
+      } else {
+        await pauseTask(item.task_id)
+      }
+    } else if (item.paused) {
+      await resumeRestore(item.job_id ?? '')
     } else {
-      await pauseTask(item.task_id)
-      setBanner('warning', `任务「${name}」已暂停`)
+      await pauseRestore(item.job_id ?? '')
     }
+    setBanner(
+      item.paused ? 'success' : 'warning',
+      `「${label}」已${item.paused ? '继续' : '暂停'}`,
+    )
   } catch (err) {
-    setBanner('error', `${item.paused ? '继续' : '暂停'}任务失败：${messageOf(err)}`)
+    setBanner('error', `${item.paused ? '继续' : '暂停'}失败：${messageOf(err)}`)
   } finally {
     busy.value = false
   }
@@ -562,30 +578,29 @@ onBeforeUnmount(() => {
             </div>
             <div class="sys-active-file">当前文件：{{ item.current_file || '—' }}</div>
             <div class="sys-active-actions" role="group" :aria-label="`${titleOf(item)} 操作`">
-              <template v-if="isBackup(item)">
-                <button
-                  type="button"
-                  class="task-action"
-                  :disabled="busy"
-                  :aria-label="`${item.paused ? '继续' : '暂停'}任务 ${nameOf(item.task_id)}`"
-                  :title="item.paused ? '继续' : '暂停'"
-                  @click.stop="togglePause(item)"
-                >
-                  <AppIcon :name="item.paused ? 'play' : 'clock'" :size="13" />
-                  <span>{{ item.paused ? '继续' : '暂停' }}</span>
-                </button>
-                <button
-                  type="button"
-                  class="task-action"
-                  :disabled="busy"
-                  :aria-label="`结束任务 ${nameOf(item.task_id)}`"
-                  title="结束任务"
-                  @click.stop="cancelActive(item)"
-                >
-                  <AppIcon name="stop" :size="13" />
-                  <span>结束任务</span>
-                </button>
-              </template>
+              <button
+                type="button"
+                class="task-action"
+                :disabled="busy || (!isBackup(item) && item.job_id === '')"
+                :aria-label="`${item.paused ? '继续' : '暂停'} ${titleOf(item)}`"
+                :title="item.paused ? '继续' : '暂停'"
+                @click.stop="togglePause(item)"
+              >
+                <AppIcon :name="item.paused ? 'play' : 'clock'" :size="13" />
+                <span>{{ item.paused ? '继续' : '暂停' }}</span>
+              </button>
+              <button
+                v-if="isBackup(item)"
+                type="button"
+                class="task-action"
+                :disabled="busy"
+                :aria-label="`结束任务 ${nameOf(item.task_id)}`"
+                title="结束任务"
+                @click.stop="cancelActive(item)"
+              >
+                <AppIcon name="stop" :size="13" />
+                <span>结束任务</span>
+              </button>
               <button
                 v-else
                 type="button"

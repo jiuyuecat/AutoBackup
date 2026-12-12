@@ -10,10 +10,24 @@ import { estimateETA, formatCoarseETA } from '../utils/format'
  * 2. 任务重启（started_at 变化）时丢弃旧值。
  */
 interface EtaState {
+  /**
+   * 复合缓存键对应的原始 task_id。prune 只拿到 task_id 列表，需要靠它把
+   * 同一任务下的备份/恢复/导出条目一并清理。
+   */
+  taskID: string
   /** 上一次的任务开始时刻；变化时视为任务重启。 */
   startedAt: string
   /** 该任务最近一次算出的有效剩余秒数，供瞬时速度缺失时沿用。 */
   seconds: number | null
+}
+
+/**
+ * 缓存键：备份、恢复、导出共用同一 task_id，单用 task_id 会互相覆盖 ETA。
+ * 复合键把作业类型与作业编号纳入 key，使同一任务的多种作业各自独立。
+ * 备份没有 job_id，回落空串，键形如 `backup||photos`。
+ */
+function cacheKeyOf(item: ActiveProgress): string {
+  return `${item.kind || 'backup'}|${item.job_id || ''}|${item.task_id}`
 }
 
 export interface EtaCache {
@@ -45,10 +59,11 @@ export function createEtaCache(now: () => number = Date.now): EtaCache {
       item.files_total,
       nowMs ?? now(),
     )
-    let state = states.get(item.task_id)
+    const key = cacheKeyOf(item)
+    let state = states.get(key)
     if (state === undefined || state.startedAt !== item.started_at) {
-      state = { startedAt: item.started_at, seconds: null }
-      states.set(item.task_id, state)
+      state = { taskID: item.task_id, startedAt: item.started_at, seconds: null }
+      states.set(key, state)
     }
     if (seconds !== null) state.seconds = seconds
     // started_at 缺失（旧后端/mock）或 elapsed 太短时返回“计算中”，不报错。
@@ -56,10 +71,15 @@ export function createEtaCache(now: () => number = Date.now): EtaCache {
     return formatCoarseETA(state.seconds)
   }
 
+  /**
+   * 按 task_id 清理。缓存键是复合键，无法直接按 task_id 比对，因此遍历时
+   * 读取 EtaState.taskID 过滤：只要该条目的任务已不在运行，整条删除。
+   * 接口保持接收 task_id 列表，主页任务列表无需改动。
+   */
   function prune(activeTaskIDs: readonly string[]): void {
     const running = new Set(activeTaskIDs)
-    for (const id of [...states.keys()]) {
-      if (!running.has(id)) states.delete(id)
+    for (const [key, state] of [...states.entries()]) {
+      if (!running.has(state.taskID)) states.delete(key)
     }
   }
 

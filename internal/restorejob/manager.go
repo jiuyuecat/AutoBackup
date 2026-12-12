@@ -18,6 +18,7 @@ import (
 	"autobackup/internal/logfile"
 	"autobackup/internal/scheduler"
 	"autobackup/internal/state"
+	"autobackup/internal/taskpause"
 	"autobackup/internal/util"
 )
 
@@ -82,6 +83,9 @@ type jobEntry struct {
 	paths            []string
 	cancel           context.CancelFunc
 	done             chan struct{}
+	// gate 是任务级暂停门闸，首次暂停时懒创建，终态时由 clearTaskGateLocked 清理。
+	// 与调度器一致，恢复/导出与备份共用 task_id，门闸经 take 注入作业上下文。
+	gate *taskpause.Gate
 	// coordHeld 表示该作业已在共享协调器中登记，终态时需要 End；由
 	// Manager.mu 保护，避免重复释放。
 	coordHeld bool
@@ -339,6 +343,7 @@ func (m *Manager) Cancel(jobID string) bool {
 		entry.job.Error = ""
 		entry.job.FinishedAt = formatTime(m.now())
 		close(entry.done)
+		m.clearTaskGateLocked(entry)
 		m.releaseCoordLocked(entry)
 		m.resumeIfIdleLocked()
 		m.mu.Unlock()
@@ -359,6 +364,83 @@ func (m *Manager) Cancel(jobID string) bool {
 	default:
 		m.mu.Unlock()
 		return true
+	}
+}
+
+// PauseTask 暂停指定恢复/导出作业：作业必须存在且处于 running 或 queued 状态。
+// 门闸在首次暂停时懒创建；queued 作业暂停后，一旦被 take 派发注入门闸即冻结。
+// 同时把 bus 中该任务的 Active.Paused 置为 true。返回是否成功暂停。
+func (m *Manager) PauseTask(jobID string) bool {
+	m.mu.Lock()
+	entry := m.jobs[jobID]
+	if entry == nil || (entry.job.Status != StatusRunning && entry.job.Status != StatusQueued) {
+		m.mu.Unlock()
+		return false
+	}
+	if entry.gate == nil {
+		entry.gate = taskpause.New()
+	}
+	entry.gate.Pause()
+	// 必须在持有 m.mu 时更新 bus：finish 结束时会持同一把锁清门闸并写
+	// paused=false，若这里解锁后再写 true，会把已结束作业的暂停态永久写回，
+	// 而门闸已为 nil，ResumeTask 再也无法清除。
+	if m.bus != nil {
+		m.bus.SetActivePaused(entry.job.TaskID, true)
+	}
+	m.mu.Unlock()
+
+	m.logInfo("[恢复] 作业 %s 已暂停", jobID)
+	return true
+}
+
+// ResumeTask 恢复指定恢复/导出作业：取消其门闸的暂停状态，并清除 Active.Paused。
+// 作业不存在或没有暂停门闸时返回 false。
+func (m *Manager) ResumeTask(jobID string) bool {
+	m.mu.Lock()
+	entry := m.jobs[jobID]
+	if entry == nil || entry.gate == nil || !entry.gate.IsPaused() {
+		m.mu.Unlock()
+		return false
+	}
+	entry.gate.Resume()
+	// 与 PauseTask 相同，bus 更新必须在 m.mu 内完成，保持与门闸状态的顺序一致。
+	if m.bus != nil {
+		m.bus.SetActivePaused(entry.job.TaskID, false)
+	}
+	m.mu.Unlock()
+
+	m.logInfo("[恢复] 作业 %s 已继续", jobID)
+	return true
+}
+
+// IsPaused 返回指定恢复/导出作业当前是否处于任务级暂停状态。
+func (m *Manager) IsPaused(jobID string) bool {
+	m.mu.Lock()
+	entry := m.jobs[jobID]
+	var gate *taskpause.Gate
+	if entry != nil {
+		gate = entry.gate
+	}
+	m.mu.Unlock()
+	return gate != nil && gate.IsPaused()
+}
+
+// clearTaskGateLocked 清除作业的暂停门闸并同步 Active.Paused；调用方必须持有 m.mu。
+// 在作业结束、取消或从队列移除时调用，保证下次运行拿到全新门闸，不继承暂停态。
+// bus 更新同样必须在锁内完成，避免与 PauseTask 的写回顺序错乱。
+// ClearActivePaused 会移除从未有过真实进度的占位 active 条目：排队作业暂停后
+// 取消时引擎从未启动，只有这里能清理，否则会残留空记录。
+//
+// 注意：Active 暂停标志按 TaskID 键控，恢复/导出与备份共用 task_id；但恢复
+// 期间调度器全局暂停，不会有备份活跃条目，因此这里按作业 TaskID 清理即可。
+func (m *Manager) clearTaskGateLocked(entry *jobEntry) {
+	if entry.gate == nil {
+		return
+	}
+	entry.gate.Resume() // 唤醒可能阻塞在 Wait 的 goroutine，避免泄漏
+	entry.gate = nil
+	if m.bus != nil {
+		m.bus.ClearActivePaused(entry.job.TaskID)
 	}
 }
 
@@ -391,6 +473,13 @@ func (m *Manager) take(ctx context.Context) (*jobEntry, context.Context, bool) {
 				continue
 			}
 			jobCtx, cancel := context.WithCancel(ctx)
+			// 每次运行都创建新门闸（结束后清空），因此运行中 PauseTask 总能找到
+			// 已注入 context 的门闸；queued 期间若已被暂停则沿用那个门闸，
+			// 一旦派发即冻结，直到 ResumeTask 或 ctx 取消（取消优先）。
+			if entry.gate == nil {
+				entry.gate = taskpause.New()
+			}
+			jobCtx = taskpause.WithGate(jobCtx, entry.gate)
 			entry.cancel = cancel
 			entry.job.Status = StatusRunning
 			entry.job.Phase = "waiting"
@@ -611,6 +700,7 @@ func (m *Manager) finish(ctx context.Context, entry *jobEntry, result restoreRes
 	snapshot := cloneJob(*job)
 	close(entry.done)
 	entry.cancel = nil
+	m.clearTaskGateLocked(entry)
 	m.releaseCoordLocked(entry)
 	m.resumeIfIdleLocked()
 	m.trimLocked()
@@ -908,6 +998,7 @@ func (m *Manager) shutdown() {
 		entry.job.Error = "恢复管理器已停止"
 		entry.job.FinishedAt = formatTime(m.now())
 		close(entry.done)
+		m.clearTaskGateLocked(entry)
 		m.releaseCoordLocked(entry)
 	}
 	m.queue = nil

@@ -56,7 +56,7 @@ const warningBuffer: string[] = []
 // 完整通知列表：与真实后端一致，含 info（正常摘要）/warn/error 三级。
 const noticeBuffer: Notice[] = []
 const mockSettings: Record<string, string> = {
-  'web.host': '0.0.0.0',
+  'web.host': '::',
   'web.port': '8234',
   'log.level': 'info',
   'incr.seal_async': 'true',

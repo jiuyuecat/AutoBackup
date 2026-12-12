@@ -29,6 +29,7 @@ import (
 	"autobackup/internal/backup/incr/index"
 	"autobackup/internal/fsutil"
 	"autobackup/internal/logfile"
+	"autobackup/internal/taskpause"
 )
 
 // ExportOptions 是增量版本导出的配置。
@@ -285,6 +286,9 @@ func (r *exportRun) write(ctx context.Context, zw *zip.Writer) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			if err := taskpause.Wait(ctx); err != nil {
+				return err
+			}
 			if err := r.writeEntry(ctx, zw, entry); err != nil {
 				return err
 			}
@@ -315,6 +319,9 @@ func (r *exportRun) write(ctx context.Context, zw *zip.Writer) error {
 
 	for _, entry := range r.entries {
 		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
 			return err
 		}
 		if entry.Type != "file" {
@@ -449,6 +456,9 @@ func (r *exportRun) writeFileBatch(ctx context.Context, zw *zip.Writer, batch []
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := taskpause.Wait(ctx); err != nil {
+			return err
+		}
 		plan, err := r.planFile(ctx, entry)
 		if err != nil {
 			return err
@@ -496,6 +506,9 @@ func (r *exportRun) writeFileBatch(ctx context.Context, zw *zip.Writer, batch []
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := taskpause.Wait(ctx); err != nil {
+			return err
+		}
 		// 物理偏移只用于排序，获取失败不影响读取；缺卷/缺块的错误仍由
 		// 后面的 readBlock 按原语义报出。
 		if physicalSort {
@@ -520,6 +533,9 @@ func (r *exportRun) writeFileBatch(ctx context.Context, zw *zip.Writer, batch []
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := taskpause.Wait(ctx); err != nil {
+			return err
+		}
 		data, err := r.blocks.readBlock(ctx, r.db, task.block)
 		if err != nil {
 			return fmt.Errorf("导出文件 %s 失败: %w", task.path, err)
@@ -529,6 +545,9 @@ func (r *exportRun) writeFileBatch(ctx context.Context, zw *zip.Writer, batch []
 
 	for _, plan := range plans {
 		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
 			return err
 		}
 		if err := r.commitFile(ctx, zw, plan, prefetched); err != nil {
@@ -621,6 +640,9 @@ func (r *exportRun) commitFile(ctx context.Context, zw *zip.Writer, plan *planne
 	var written int64
 	for _, blockSetEntry := range plan.blocks {
 		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
 			return err
 		}
 		data, ok := prefetched[blockSetEntry.BlockID]
@@ -765,6 +787,9 @@ func (r *exportRun) writeFile(ctx context.Context, zw *zip.Writer, rel string, e
 	var written int64
 	for _, blockSetEntry := range entries {
 		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
 			return err
 		}
 		block, err := r.cache.block(ctx, r.db, blockSetEntry.BlockID)

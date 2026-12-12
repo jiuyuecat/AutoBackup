@@ -26,7 +26,8 @@ type SettingSpec struct {
 
 // SettingSpecs 是所有有效设置键的完整列表，顺序保持稳定便于错误定位。
 var SettingSpecs = []SettingSpec{
-	{Key: SettingWebHost, Default: "0.0.0.0", RestartRequired: true},
+	// 默认 "::"：双栈系统上同时监听 IPv4 与 IPv6；需要纯 IPv4 时可手动改回 0.0.0.0。
+	{Key: SettingWebHost, Default: "::", RestartRequired: true},
 	{Key: SettingWebPort, Default: "8234", RestartRequired: true},
 	{Key: SettingLogLevel, Default: "info", RestartRequired: true},
 	// 增量封卷双缓冲开关：重启标志为 false，保存后对下次启动的任务立即生效；
