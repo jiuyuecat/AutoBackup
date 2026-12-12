@@ -125,6 +125,10 @@ var exportPrefetchBudget int64 = exportPrefetchBytes
 // 新旧实现的导出字节是否完全一致；生产恒为 false。
 var exportPrefetchDisabled = false
 
+// exportPhysicalSortDisabled 仅供本包测试关闭“按卷内物理偏移排序读取”，
+// 用于对拍物理序与 Hash 序两种读法的导出字节是否完全一致；生产恒为 false。
+var exportPhysicalSortDisabled = false
+
 // exportRun 汇总一次导出的可变状态；单 goroutine 使用。
 type exportRun struct {
 	db      *index.DB
@@ -388,11 +392,48 @@ type plannedFile struct {
 	blocks   []index.BlockSetEntry
 }
 
-// exportPrefetchBlock 是批内一个唯一块的预取任务。按 (VolumeID, Hash) 排序
-// 后依次读取，使同一卷的块连续命中 blockStore 的卷句柄 LRU。
+// exportPrefetchBlock 是批内一个唯一块的预取任务。按 (VolumeID, 物理偏移)
+// 排序后依次读取，使同一卷的块按卷内物理顺序命中 blockStore 的卷句柄 LRU；
+// 拿不到物理偏移时回退到 Hash 排序。
 type exportPrefetchBlock struct {
-	block *index.Block
-	path  string // 首个引用它的文件路径，用于保持错误文案与旧实现一致
+	block  *index.Block
+	path   string // 首个引用它的文件路径，用于保持错误文案与旧实现一致
+	offset int64  // 块在 dblock zip 内的物理数据偏移，仅排序用
+}
+
+// blockDataOffset 返回块在 dblock zip 内的物理数据偏移，用于按卷内物理顺序
+// 读取。导出包与 blockstore 同属 restore 包，这里直接复用它的卷记录缓存与
+// openVolumeLocked，不修改 blockstore.go：卷打开后从 entries 取 *zip.File 的
+// DataOffset（archive/zip 会在 File 上缓存结果，重复取很便宜）。
+//
+// 卷打不开、条目缺失或 DataOffset 报错时返回 (0, false)，调用方据此整体回退
+// 到 Hash 排序；缺卷/缺块的真实错误仍由后续 readBlock 按原语义报出，不改变
+// 错误文案与触发条件。
+func (r *exportRun) blockDataOffset(ctx context.Context, block *index.Block) (int64, bool) {
+	if block == nil || block.VolumeID <= 0 {
+		return 0, false
+	}
+	s := r.blocks
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	volume, err := s.volumeRecordLocked(ctx, r.db, block.VolumeID)
+	if err != nil {
+		return 0, false
+	}
+	opened, err := s.openVolumeLocked(volume.Name)
+	if err != nil {
+		return 0, false
+	}
+	entry, ok := opened.entries[block.Hash]
+	if !ok {
+		return 0, false
+	}
+	offset, err := entry.DataOffset()
+	if err != nil {
+		return 0, false
+	}
+	return offset, true
 }
 
 // writeFileBatch 用两阶段处理一批连续的文件条目：先计划并收集唯一块，按卷
@@ -400,7 +441,10 @@ type exportPrefetchBlock struct {
 func (r *exportRun) writeFileBatch(ctx context.Context, zw *zip.Writer, batch []index.FileLookup) error {
 	plans := make([]*plannedFile, 0, len(batch))
 	// 按 block ID 去重；同一块可能被多个文件引用（相同内容）。
+	// blockIDs 收集本批所有唯一 block ID，规划完成后一次批量查询，
+	// 避免逐块 GetBlock（128MB/1MiB 约 128 次点查）。
 	unique := make(map[int64]*exportPrefetchBlock)
+	blockIDs := make([]int64, 0, len(batch)*2)
 	for _, entry := range batch {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -417,23 +461,56 @@ func (r *exportRun) writeFileBatch(ctx context.Context, zw *zip.Writer, batch []
 			if _, exists := unique[ref.BlockID]; exists {
 				continue
 			}
-			block, err := r.cache.block(ctx, r.db, ref.BlockID)
-			if err != nil {
-				return fmt.Errorf("读取文件 %s 的块记录 %d 失败: %w", entry.Path, ref.BlockID, err)
-			}
-			unique[ref.BlockID] = &exportPrefetchBlock{block: block, path: entry.Path}
+			// 占位：block 记录稍后由 primeBlocks 批量填入。
+			unique[ref.BlockID] = &exportPrefetchBlock{path: entry.Path}
+			blockIDs = append(blockIDs, ref.BlockID)
 		}
 	}
 
-	// 按 (VolumeID, Hash) 排序，让同卷块连续读取。Hash 只作为同卷内的稳定
-	// 次序，卷内实际读取顺序不影响 zip 输出（写回仍按文件原始块顺序）。
+	// 批量载入块记录；缺失的 ID 不进缓存，后续 block() 仍按原 ErrNotFound
+	// 语义报错（见下方读取循环）。
+	if len(blockIDs) > 0 {
+		if err := r.cache.primeBlocks(ctx, r.db, blockIDs); err != nil {
+			return err
+		}
+		// 逐块取记录（命中缓存，不再访问 DB），保持与逐条 GetBlock 相同的
+		// 错误文案与触发条件。
+		for id, task := range unique {
+			block, err := r.cache.block(ctx, r.db, id)
+			if err != nil {
+				return fmt.Errorf("读取文件 %s 的块记录 %d 失败: %w", task.path, id, err)
+			}
+			task.block = block
+		}
+	}
+
+	// 按 (VolumeID, 物理偏移) 排序，让同卷块按卷内物理顺序连续读取，
+	// 减少机械盘在同一卷内来回 seek。物理偏移取不到时该块按 0 处理，
+	// 最终排序仍按 (VolumeID, Hash) 稳定退化（见 fallback 判断）。
+	//
+	// 写回仍按文件原始块顺序（见下面的 commitFile），卷内读取顺序不影响
+	// zip 输出字节。
 	tasks := make([]*exportPrefetchBlock, 0, len(unique))
+	physicalSort := !exportPhysicalSortDisabled
 	for _, task := range unique {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// 物理偏移只用于排序，获取失败不影响读取；缺卷/缺块的错误仍由
+		// 后面的 readBlock 按原语义报出。
+		if physicalSort {
+			task.offset, _ = r.blockDataOffset(ctx, task.block)
+		} else {
+			task.offset = 0
+		}
 		tasks = append(tasks, task)
 	}
 	sort.Slice(tasks, func(i, j int) bool {
 		if tasks[i].block.VolumeID != tasks[j].block.VolumeID {
 			return tasks[i].block.VolumeID < tasks[j].block.VolumeID
+		}
+		if tasks[i].offset != tasks[j].offset {
+			return tasks[i].offset < tasks[j].offset
 		}
 		return tasks[i].block.Hash < tasks[j].block.Hash
 	})

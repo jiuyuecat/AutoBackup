@@ -124,6 +124,52 @@ func (c *blockQueryCache) block(ctx context.Context, db *index.DB, id int64) (*i
 	return block, nil
 }
 
+// primeBlocks 用一次（或按 500 分批的几次）IN 查询批量载入块记录并写缓存，
+// 之后 block() 对这些 ID 直接命中，不再逐条 GetBlock。
+//
+// 未命中的 ID 不写入缓存，后续 block() 仍按 GetBlock 的 ErrNotFound 语义返回；
+// hook 按“本次载入的块记录条数”逐条调用，与逐条查询时的计数口径一致，方便
+// 测试对拍。ids 为空或全部已缓存时直接返回 nil。
+func (c *blockQueryCache) primeBlocks(ctx context.Context, db *index.DB, ids []int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// 只查询缓存中还没有的 ID；重复 ID 由 uniquePositiveIDs 去重。
+	missing := make([]int64, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		if _, ok := c.blocks[id]; ok {
+			continue
+		}
+		missing = append(missing, id)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+
+	fetched, err := db.ListBlocksByIDs(ctx, missing)
+	if err != nil {
+		return err
+	}
+	// 按 missing 的顺序写缓存并触发 hook，保持与逐条查询一致的可观测顺序。
+	for _, id := range missing {
+		if block, ok := fetched[id]; ok {
+			c.blocks[id] = block
+			if c.hook != nil {
+				c.hook("block")
+			}
+		}
+	}
+	return nil
+}
+
 // Options 是恢复引擎的配置。
 //
 // IndexDir 是 {data-dir}/index，备份卷目录取 Restore 参数中的

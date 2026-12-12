@@ -395,6 +395,48 @@ func (q *Queries) GetBlock(ctx context.Context, id int64) (*Block, error) {
 	return b, nil
 }
 
+// ListBlocksByIDs 一次 IN 查询批量取回指定 ID 的块记录，返回以块 ID 为键的
+// map。与 GetBlock 的 (hash,size) 唯一键语义不同，这里直接按主键查。
+//
+// 每批最多 batchQueryLimit 个 ID；重复 ID 与非正数 ID 会被去重；ids 为空时
+// 返回空 map。未命中的 ID 不会出现在结果中，调用方按 GetBlock 的 ErrNotFound
+// 语义处理。结果指针只在本批查询生命周期内有效。
+func (q *Queries) ListBlocksByIDs(ctx context.Context, ids []int64) (map[int64]*Block, error) {
+	out := make(map[int64]*Block, len(ids))
+	unique := uniquePositiveIDs(ids)
+	for start := 0; start < len(unique); start += batchQueryLimit {
+		end := start + batchQueryLimit
+		if end > len(unique) {
+			end = len(unique)
+		}
+		if err := q.loadBlocksByIDs(ctx, unique[start:end], out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (q *Queries) loadBlocksByIDs(ctx context.Context, ids []int64, out map[int64]*Block) error {
+	placeholders, args := inPlaceholders(ids)
+	rows, err := q.q.QueryContext(ctx,
+		`SELECT `+blockColumns+` FROM block WHERE id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return fmt.Errorf("批量查询块记录失败: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		b, err := scanBlock(rows)
+		if err != nil {
+			return fmt.Errorf("读取批量块记录失败: %w", err)
+		}
+		out[b.ID] = b
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("读取批量块记录失败: %w", err)
+	}
+	return nil
+}
+
 // ListBlocksByVolume 返回卷内的全部块，按 id 升序。
 func (q *Queries) ListBlocksByVolume(ctx context.Context, volumeID int64) ([]Block, error) {
 	rows, err := q.q.QueryContext(ctx, `SELECT `+blockColumns+` FROM block
