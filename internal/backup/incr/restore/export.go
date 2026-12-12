@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -91,6 +92,18 @@ func ExportZip(ctx context.Context, opts ExportOptions, w io.Writer) (ExportResu
 	}
 	return run.result, nil
 }
+
+// exportPrefetchBytes 是按卷分组预取的字节预算：一批内最多暂存这么多字节的
+// 块数据，批结束时释放，避免大版本导出把整个备份读进内存。
+const exportPrefetchBytes = 128 * 1024 * 1024
+
+// exportPrefetchBudget 是实际使用的批预算。生产恒为 exportPrefetchBytes；
+// 本包测试可改小以覆盖多批场景。
+var exportPrefetchBudget int64 = exportPrefetchBytes
+
+// exportPrefetchDisabled 仅供本包测试走旧的逐文件 readBlock 路径，用于对拍
+// 新旧实现的导出字节是否完全一致；生产恒为 false。
+var exportPrefetchDisabled = false
 
 // exportRun 汇总一次导出的可变状态；单 goroutine 使用。
 type exportRun struct {
@@ -201,24 +214,283 @@ func (r *exportRun) close() {
 }
 
 // write 按 path 顺序把全部条目写入 zip。
+//
+// 普通文件采用“按卷分组预取”：以整文件为边界分批，每批先把所有唯一块按
+// dblock 卷分组、按卷顺序读进内存，再按原文件顺序写出。这样卷句柄 LRU 不再
+// 随文件顺序反复抖动（机械盘上从几万次随机定位变成按卷顺序扫），同时 zip
+// 条目的顺序、块顺序与每个块内容都不变，输出与逐文件读取逐字节一致。
+// 目录、符号链接等小条目仍走原 writeEntry；预取只覆盖普通文件。
 func (r *exportRun) write(ctx context.Context, zw *zip.Writer) error {
 	started := time.Now()
 	r.info("[导出] 版本 %d（%s），共 %d 个条目", r.fileSet.ID, r.fileSet.Timestamp, len(r.entries))
+
+	if exportPrefetchDisabled {
+		for _, entry := range r.entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := r.writeEntry(ctx, zw, entry); err != nil {
+				return err
+			}
+		}
+		return r.finishWrite(started)
+	}
+
+	// batch 收集一批连续的文件条目；目录/符号链接等非文件条目直接写出，
+	// 不进入预取，但它们会打断连续文件段——为保证批内是连续的文件区间，
+	// 遇到非文件条目时先冲刷当前批。
+	var batch []index.FileLookup
+	var batchBytes int64
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := r.writeFileBatch(ctx, zw, batch); err != nil {
+			return err
+		}
+		batch = nil
+		batchBytes = 0
+		return nil
+	}
 
 	for _, entry := range r.entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := r.writeEntry(ctx, zw, entry); err != nil {
-			return err
+		if entry.Type != "file" {
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := r.writeEntry(ctx, zw, entry); err != nil {
+				return err
+			}
+			continue
 		}
+
+		size := entry.Size
+		if size < 0 {
+			size = 0
+		}
+		// 累加达到预算即结束本批；单文件超过预算时它自己独占一批，不拆
+		// 文件（一个文件的所有块必须同批）。
+		if len(batch) > 0 && batchBytes+size > exportPrefetchBudget {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		batch = append(batch, entry)
+		batchBytes += size
+	}
+	if err := flush(); err != nil {
+		return err
 	}
 
+	return r.finishWrite(started)
+}
+
+// finishWrite 收尾：写完成日志。
+func (r *exportRun) finishWrite(started time.Time) error {
 	elapsed := time.Since(started)
 	if elapsed < 0 {
 		elapsed = 0
 	}
 	r.info("[%s] 导出完成 — %d files, 用时 %s", r.taskID, r.result.Files, formatElapsed(elapsed))
+	return nil
+}
+
+// plannedFile 是一个待写文件的“计划”：已经解析好路径/元数据/块序列，块
+// 数据稍后由预取阶段填充。batch 内按 r.entries 的原始顺序保存。
+type plannedFile struct {
+	entry    index.FileLookup
+	rel      string
+	meta     fsutil.Meta
+	blockSet *index.BlockSet
+	blocks   []index.BlockSetEntry
+}
+
+// exportPrefetchBlock 是批内一个唯一块的预取任务。按 (VolumeID, Hash) 排序
+// 后依次读取，使同一卷的块连续命中 blockStore 的卷句柄 LRU。
+type exportPrefetchBlock struct {
+	block *index.Block
+	path  string // 首个引用它的文件路径，用于保持错误文案与旧实现一致
+}
+
+// writeFileBatch 用两阶段处理一批连续的文件条目：先计划并收集唯一块，按卷
+// 分组预取到内存，再按原顺序写 zip。全程单 goroutine。
+func (r *exportRun) writeFileBatch(ctx context.Context, zw *zip.Writer, batch []index.FileLookup) error {
+	plans := make([]*plannedFile, 0, len(batch))
+	// 按 block ID 去重；同一块可能被多个文件引用（相同内容）。
+	unique := make(map[int64]*exportPrefetchBlock)
+	for _, entry := range batch {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		plan, err := r.planFile(ctx, entry)
+		if err != nil {
+			return err
+		}
+		if plan == nil {
+			continue // 非法路径等已跳过并告警
+		}
+		plans = append(plans, plan)
+		for _, ref := range plan.blocks {
+			if _, exists := unique[ref.BlockID]; exists {
+				continue
+			}
+			block, err := r.cache.block(ctx, r.db, ref.BlockID)
+			if err != nil {
+				return fmt.Errorf("读取文件 %s 的块记录 %d 失败: %w", entry.Path, ref.BlockID, err)
+			}
+			unique[ref.BlockID] = &exportPrefetchBlock{block: block, path: entry.Path}
+		}
+	}
+
+	// 按 (VolumeID, Hash) 排序，让同卷块连续读取。Hash 只作为同卷内的稳定
+	// 次序，卷内实际读取顺序不影响 zip 输出（写回仍按文件原始块顺序）。
+	tasks := make([]*exportPrefetchBlock, 0, len(unique))
+	for _, task := range unique {
+		tasks = append(tasks, task)
+	}
+	sort.Slice(tasks, func(i, j int) bool {
+		if tasks[i].block.VolumeID != tasks[j].block.VolumeID {
+			return tasks[i].block.VolumeID < tasks[j].block.VolumeID
+		}
+		return tasks[i].block.Hash < tasks[j].block.Hash
+	})
+
+	prefetched := make(map[int64][]byte, len(tasks))
+	for _, task := range tasks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data, err := r.blocks.readBlock(ctx, r.db, task.block)
+		if err != nil {
+			return fmt.Errorf("导出文件 %s 失败: %w", task.path, err)
+		}
+		prefetched[task.block.ID] = data
+	}
+
+	for _, plan := range plans {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := r.commitFile(ctx, zw, plan, prefetched); err != nil {
+			return err
+		}
+	}
+
+	// 批结束即释放暂存数据，不跨批持有。
+	prefetched = nil
+	return nil
+}
+
+// planFile 解析一个文件条目并读取其块序列，但不读取块数据。返回 nil 表示该
+// 条目被跳过（非法路径），错误语义与 writeFile 前置检查一致。
+func (r *exportRun) planFile(ctx context.Context, entry index.FileLookup) (*plannedFile, error) {
+	rel, err := normalizeExportPath(entry.Path)
+	if err != nil {
+		r.warnf("导出路径 %q 非法，已跳过: %v", entry.Path, err)
+		return nil, nil
+	}
+	meta, metaErr := parseMeta(entry.MetaJSON)
+	if metaErr != nil {
+		r.warnf("解析 %q 的元数据失败，使用默认元数据: %v", entry.Path, metaErr)
+	}
+
+	plan := &plannedFile{entry: entry, rel: rel, meta: meta}
+	if entry.BlocksetID == 0 {
+		return plan, nil
+	}
+	blockSet, err := r.cache.blockSet(ctx, r.db, entry.BlocksetID)
+	if err != nil {
+		return nil, fmt.Errorf("读取文件 %s 的块序列 %d 失败: %w", entry.Path, entry.BlocksetID, err)
+	}
+	if entry.Size != blockSet.Length {
+		r.warnf("文件 %s 的索引大小 %d 与块序列长度 %d 不一致", entry.Path, entry.Size, blockSet.Length)
+	}
+	plan.blockSet = blockSet
+	if blockSet.Length == 0 {
+		return plan, nil
+	}
+	entries, err := r.cache.blockSetEntries(ctx, r.db, blockSet.ID)
+	if err != nil {
+		return nil, fmt.Errorf("读取块序列 %d 的块列表失败: %w", blockSet.ID, err)
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("块序列 %d 的长度为 %d，但没有任何块记录", blockSet.ID, blockSet.Length)
+	}
+	plan.blocks = entries
+	return plan, nil
+}
+
+// commitFile 用预取数据写出一个文件：zip.CreateHeader、hasher、长度与全哈希
+// 校验等逻辑与旧 writeFile 完全一致，只是块数据来自 prefetched map。
+func (r *exportRun) commitFile(ctx context.Context, zw *zip.Writer, plan *plannedFile, prefetched map[int64][]byte) error {
+	entry := plan.entry
+	header := &zip.FileHeader{Name: plan.rel, Method: zip.Deflate}
+	header.SetMode(exportPerm(plan.meta, 0o644))
+	exportSetMtime(header, plan.meta, entry)
+	writer, err := zw.CreateHeader(header)
+	if err != nil {
+		return fmt.Errorf("写入文件条目 %s 失败: %w", entry.Path, err)
+	}
+
+	if entry.BlocksetID == 0 {
+		if entry.Size > 0 {
+			return fmt.Errorf("文件 %s 的大小为 %d 但缺少块序列，无法导出", entry.Path, entry.Size)
+		}
+		r.result.Files++
+		return nil
+	}
+
+	blockSet := plan.blockSet
+	if blockSet.Length == 0 {
+		if blockSet.FullHash != "" {
+			emptySum := sha256.Sum256(nil)
+			actual := base64.RawURLEncoding.EncodeToString(emptySum[:])
+			if actual != blockSet.FullHash {
+				return fmt.Errorf("文件 %s 内容校验失败：期望 %s，实际 %s", entry.Path, blockSet.FullHash, actual)
+			}
+		}
+		r.result.Files++
+		return nil
+	}
+
+	hasher := sha256.New()
+	out := io.MultiWriter(writer, hasher)
+	var written int64
+	for _, blockSetEntry := range plan.blocks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data, ok := prefetched[blockSetEntry.BlockID]
+		if !ok {
+			// 边界回退：预取阶段没有该块时按旧路径补读（兼容未来扩展）。
+			block, err := r.cache.block(ctx, r.db, blockSetEntry.BlockID)
+			if err != nil {
+				return fmt.Errorf("读取文件 %s 的块记录 %d 失败: %w", entry.Path, blockSetEntry.BlockID, err)
+			}
+			data, err = r.blocks.readBlock(ctx, r.db, block)
+			if err != nil {
+				return fmt.Errorf("导出文件 %s 失败: %w", entry.Path, err)
+			}
+		}
+		if _, err := out.Write(data); err != nil {
+			return fmt.Errorf("写入文件 %s 失败: %w", entry.Path, err)
+		}
+		written += int64(len(data))
+	}
+
+	if written != blockSet.Length {
+		return fmt.Errorf("文件 %s 的块序列 %d 长度 %d 与实际块总大小 %d 不一致",
+			entry.Path, blockSet.ID, blockSet.Length, written)
+	}
+	if actual := base64.RawURLEncoding.EncodeToString(hasher.Sum(nil)); actual != blockSet.FullHash {
+		return fmt.Errorf("文件 %s 内容校验失败：期望 %s，实际 %s", entry.Path, blockSet.FullHash, actual)
+	}
+
+	r.result.Files++
+	r.result.Bytes += written
 	return nil
 }
 

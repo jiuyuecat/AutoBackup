@@ -5,9 +5,13 @@
 ## 当前状态
 
 - 阶段：**P0–P6 全部完成**
-- 当前版本：**`v1.2.2`（待发布）**；应用库与索引库均为单 v1 schema，不兼容旧版本数据，旧库需重建数据目录
-- 发布 tag：`v1.2.0`、`v1.2.1`；历史 tag `phase-0` ~ `phase-6` 与 `V1.0` ~ `V1.24`（`v1.2.2` 本次发布）
+- 当前版本：**`v1.2.4`（待发布）**；应用库与索引库均为单 v1 schema，不兼容旧版本数据，旧库需重建数据目录
+- 发布 tag：`v1.2.0`、`v1.2.1`、`v1.2.2`、`v1.2.3`；历史 tag `phase-0` ~ `phase-6` 与 `V1.0` ~ `V1.24`（`v1.2.4` 本次发布）
 - 本轮变更（已实现、门禁全绿，未提交）：
+  - 导出 zip 按卷分组预取：增量导出从"按文件顺序逐块随机定位各 dblock"改为"按整文件分批（128MB 预算）→ 批内块按卷分组排序、按卷顺序读取暂存 → 按文件顺序写 zip"，机械盘磁头从几万次乱跳变为按卷顺序扫；写入顺序/块顺序/校验逻辑不变，4 卷 60 文件跨卷对拍测试逐字节相等（export.go、export_prefetch_test.go）
+  - 通知分级：state.Bus 新增 notices（info/warn/error），完成摘要为 info 不再抬高"警告"计数，warning_count 语义修正为 warn+error 数；前端通知中心按级别着色显示（v1.2.3 已推送）
+  - v1.2.2 已推送：封卷双缓冲/开关、任务暂停/继续、ETA 改 max、磁盘卡片对齐、校验进度/去重/结果复用/并行化、审查后修复批次
+  - v1.2.3 已推送：GC 上限(AUTOBACKUP_MEM_LIMIT)/warnings 环形/SSE 快照缓存、dlist 流式序列化+records 释放、compact 批量化、全量进度节流、SQLite 批量 Insert(2x)+只读池、meta_json 省内存、块大小校验+Pipeline 令牌、seal abort 兜底、前端 8 项优化+25 测试、错误分类类型化、fsutil 缓存上限、恢复页显示备份路径
   - 增量封卷双缓冲：整段封卷（dblock fsync + dindex 写盘 + journal + 索引事务）移入后台单 worker，主流程移交后继续压缩下一卷，消除机械盘 fsync 锯齿停顿；journal add/remove 收敛到 worker，块 ID 回填留 flush 阶段
   - 双缓冲开关 `incr.seal_async`（全局设置，默认 true，非重启键）：每次任务启动读一次快照进 run，运行期冻结——运行中改设置不生效，下个任务才生效
   - 任务级暂停/继续：新增 `internal/taskpause` 门闸（ctx 注入，取消优先），调度器 PauseTask/ResumeTask + `POST /api/tasks/{id}/pause|resume`，Active 增加 paused 字段；全量与增量引擎在既有 ctx 检查点旁接入 Wait；前端任务卡片「取消运行」左边加暂停/继续按钮，暂停时 ETA 冻结
