@@ -28,8 +28,12 @@ type RestoreOptions struct {
 	TargetDir string
 	Conflict  string // "overwrite" | "skip" | "rename"；空=overwrite
 	TaskID    string // 日志/进度用，可为空
-	Log       *logfile.Logger
-	Bus       *state.Bus
+	// Kind/JobID 写入 state.Active 供系统状态页区分作业类型；由恢复作业
+	// 管理器注入（"restore" + 作业 ID）。直接调用引擎时留空即可。
+	Kind  string
+	JobID string
+	Log   *logfile.Logger
+	Bus   *state.Bus
 }
 
 // RestoreReport 是一次全量恢复的结果。
@@ -102,6 +106,8 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreReport, error) {
 		log:     opts.Log,
 		bus:     opts.Bus,
 		taskID:  opts.TaskID,
+		kind:    opts.Kind,
+		jobID:   opts.JobID,
 		target:  target,
 		report:  &report,
 		started: time.Now(),
@@ -230,6 +236,8 @@ type restoreRun struct {
 	log    *logfile.Logger
 	bus    *state.Bus
 	taskID string
+	kind   string
+	jobID  string
 	target string
 	report *RestoreReport
 
@@ -251,8 +259,14 @@ func (r *restoreRun) progress(current string) {
 		return
 	}
 
+	kind := r.kind
+	if kind == "" {
+		kind = "restore"
+	}
 	r.bus.UpdateActive(state.Active{
 		TaskID:      r.taskID,
+		Kind:        kind,
+		JobID:       r.jobID,
 		Phase:       "restoring",
 		FilesTotal:  r.filesTotal,
 		FilesDone:   r.filesDone,

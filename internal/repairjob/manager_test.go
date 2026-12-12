@@ -520,3 +520,61 @@ func TestReuseVerifyPlanForwarded(t *testing.T) {
 		t.Fatal("verify 模式不应启用 ReuseVerifyPlan")
 	}
 }
+
+// ---------- 空闲状态与结束通知 ----------
+
+// TestBusyReflectsQueuedJobs 验证未启动 worker 时排队作业算忙，取消后回到空闲。
+func TestBusyReflectsQueuedJobs(t *testing.T) {
+	h := newRepairjobHarness(t)
+	h.task("inc-task", config.TaskTypeIncremental)
+
+	m := h.manager(nil)
+	if m.Busy() {
+		t.Fatal("没有作业时不应视为忙")
+	}
+	job, err := m.Submit("inc-task", ModeVerify)
+	if err != nil {
+		t.Fatalf("提交作业失败: %v", err)
+	}
+	if !m.Busy() {
+		t.Fatal("排队中的维护作业应视为忙")
+	}
+	if !m.Cancel(job.ID) {
+		t.Fatal("取消排队作业失败")
+	}
+	if m.Busy() {
+		t.Fatal("取消后应回到空闲")
+	}
+}
+
+// TestIdleNotifyAfterFinish 验证作业结束时回调被调用，且回调时管理器已空闲。
+func TestIdleNotifyAfterFinish(t *testing.T) {
+	h := newRepairjobHarness(t)
+	h.task("inc-task", config.TaskTypeIncremental)
+
+	m := h.manager(func(context.Context, repair.Options) (repair.Report, error) {
+		return repair.Report{}, nil
+	})
+	notified := make(chan bool, 4)
+	m.SetIdleNotify(func() {
+		select {
+		case notified <- m.Busy():
+		default:
+		}
+	})
+	startRepairjobManager(t, m)
+
+	job, err := m.Submit("inc-task", ModeVerify)
+	if err != nil {
+		t.Fatalf("提交作业失败: %v", err)
+	}
+	waitRepairjob(t, m, job.ID)
+	select {
+	case busy := <-notified:
+		if busy {
+			t.Fatal("结束通知发出时管理器应已空闲")
+		}
+	case <-time.After(repairjobTestTimeout):
+		t.Fatal("作业结束后应发出空闲通知")
+	}
+}

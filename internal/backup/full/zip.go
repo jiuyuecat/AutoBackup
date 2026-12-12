@@ -46,11 +46,11 @@ func (r *ctxReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-// writeZip 第二次遍历源目录，收集文件清单后并行压缩，再由单一 assembler
-// 按遍历顺序写入 .tmp；随后 Close + Sync + 原子改名。
+// writeZip 把已收集的条目并行压缩，再由单一 assembler 按遍历顺序写入 .tmp；
+// 随后 Close + Sync + 原子改名。收集在调用方完成，因此失败时不会产生 .tmp。
 //
 // 返回成功写入的文件数与字节数。取消或失败时删除 .tmp，不影响已有 zip。
-func (e *Engine) writeZip(ctx context.Context, task config.Task, filters *filterSet, level int, source, outputPath, tmpPath string, rs *runState) (filesDone, bytesDone int64, err error) {
+func (e *Engine) writeZip(ctx context.Context, task config.Task, level int, outputPath, tmpPath string, entries []fileEntry, rs *runState) (filesDone, bytesDone int64, err error) {
 	file, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return 0, 0, fmt.Errorf("创建临时备份文件失败 %s: %w", tmpPath, err)
@@ -67,16 +67,6 @@ func (e *Engine) writeZip(ctx context.Context, task config.Task, filters *filter
 	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
 		return flate.NewWriter(out, level)
 	})
-
-	entries, err := e.collectEntries(ctx, source, task.Depth, filters, rs)
-	if err != nil {
-		_ = zw.Close()
-		_ = file.Close()
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return 0, 0, ctxErr
-		}
-		return 0, 0, err
-	}
 
 	filesDone, bytesDone, err = e.writeEntries(ctx, zw, entries, level, rs)
 	if err != nil {

@@ -136,6 +136,10 @@ type Manager struct {
 	// 调度器可能同时被其他 owner 暂停，释放只移除本管理器的引用。
 	pausedScheduler bool
 	notify          chan struct{}
+
+	// idleNotify 在作业结束、管理器转回空闲后调用，供 app 层在全部作业
+	// 空闲时回收内存；可为 nil，由 SetIdleNotify 注入。必须非阻塞。
+	idleNotify func()
 }
 
 // New 构造维护作业管理器，不做 IO。
@@ -170,6 +174,39 @@ func New(opts Options) *Manager {
 		coordinator:   opts.Coordinator,
 		jobs:          make(map[string]*jobEntry),
 		notify:        make(chan struct{}, 1),
+	}
+}
+
+// SetIdleNotify 注入“一次作业结束”回调，供 app 层在全部作业空闲时回收内存。
+// 回调在作业收尾处调用，必须非阻塞；传 nil 取消通知。
+func (m *Manager) SetIdleNotify(fn func()) {
+	m.mu.Lock()
+	m.idleNotify = fn
+	m.mu.Unlock()
+}
+
+// Busy 报告是否有排队或运行中的校验/修复/重建/清理作业。只读快照。
+func (m *Manager) Busy() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, entry := range m.jobs {
+		if entry == nil {
+			continue
+		}
+		if entry.job.Status == StatusQueued || entry.job.Status == StatusRunning {
+			return true
+		}
+	}
+	return false
+}
+
+// notifyIdle 在作业结束后非阻塞地通知空闲监控；回调由 app 注入。
+func (m *Manager) notifyIdle() {
+	m.mu.Lock()
+	fn := m.idleNotify
+	m.mu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 
@@ -375,6 +412,7 @@ func (m *Manager) Cancel(jobID string) bool {
 		m.resumeIfIdleLocked()
 		m.mu.Unlock()
 		m.logWarn("[修复] 作业 %s 已从队列取消", jobID)
+		m.notifyIdle()
 		return true
 	case StatusRunning:
 		cancel := entry.cancel
@@ -744,6 +782,8 @@ func (m *Manager) finish(ctx context.Context, entry *jobEntry, outcome jobOutcom
 	default:
 		m.logError("[修复] 作业 %s 失败: %s", snapshot.ID, errText)
 	}
+	// 状态已落终态，通知 app 层检查是否整体空闲；回调非阻塞。
+	m.notifyIdle()
 }
 
 // publishOutcome 把维护作业的结束摘要、警告与计数写入共享状态；finish 只在

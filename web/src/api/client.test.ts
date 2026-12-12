@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
+  activeDisplayName,
+  activeKeyOf,
+  activeKindOf,
   normalizeActive,
   normalizeImportResult,
   normalizeLogEntry,
@@ -24,6 +27,8 @@ describe('normalizeActive', () => {
       output_path: 'D:\\backup\\x.zip',
       started_at: '2026-12-12T01:02:03Z',
       paused: true,
+      kind: 'restore',
+      job_id: 'restore-1',
     }
     expect(normalizeActive(raw)).toEqual(raw)
   })
@@ -42,9 +47,17 @@ describe('normalizeActive', () => {
       output_path: '',
       started_at: '',
       paused: false,
+      kind: '',
+      job_id: '',
     })
     expect(normalizeActive({ paused: 'true' }).paused).toBe(false)
     expect(normalizeActive({ paused: 1 }).paused).toBe(false)
+  })
+
+  it('kind/job_id 缺失或非字符串时补空串', () => {
+    const item = normalizeActive({ task_id: 'a', kind: null, job_id: 12 })
+    expect(item.kind).toBe('')
+    expect(item.job_id).toBe('')
   })
 
   it('非对象输入不抛错', () => {
@@ -57,6 +70,36 @@ describe('normalizeActive', () => {
     const item = normalizeActive({ bytes_done: '2048', bytes_total: 'abc' })
     expect(item.bytes_done).toBe(2048)
     expect(item.bytes_total).toBe(0)
+  })
+})
+
+describe('activeKindOf', () => {
+  it('空串与未知值按备份处理', () => {
+    expect(activeKindOf({})).toBe('backup')
+    expect(activeKindOf({ kind: '' })).toBe('backup')
+    expect(activeKindOf({ kind: 'weird' })).toBe('backup')
+  })
+
+  it('restore/export 原样返回', () => {
+    expect(activeKindOf({ kind: 'restore' })).toBe('restore')
+    expect(activeKindOf({ kind: 'export' })).toBe('export')
+  })
+})
+
+describe('activeDisplayName', () => {
+  it('备份保持任务名，恢复/导出加中文前缀', () => {
+    expect(activeDisplayName('backup', '照片')).toBe('照片')
+    expect(activeDisplayName('restore', '照片')).toBe('恢复 · 照片')
+    expect(activeDisplayName('export', '照片')).toBe('导出 · 照片')
+  })
+})
+
+describe('activeKeyOf', () => {
+  it('备份用 task_id，恢复/导出优先用 job_id', () => {
+    const active = (raw: Record<string, unknown>) => activeKeyOf(normalizeActive(raw))
+    expect(active({ task_id: 'a', kind: '', job_id: '' })).toBe('backup:a')
+    expect(active({ task_id: 'a', kind: 'restore', job_id: 'r1' })).toBe('restore:r1')
+    expect(active({ task_id: 'a', kind: 'export', job_id: '' })).toBe('export:a')
   })
 })
 

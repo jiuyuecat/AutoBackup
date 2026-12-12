@@ -364,6 +364,17 @@ func (r *run) commitFileSet(records []volume.FileListRecord, files, bytes int64,
 		}
 		r.fileIDs[pf.entry.Path] = fileID
 	}
+	// 变化条目的 ID 已全部回填到 fileIDs：processed 之后只被上面这个循环
+	// 使用（findProcessed 在 buildFileList 阶段已完成），立即释放，避免几十万
+	// 条 pendingFile 及其 FileContent/块引用常驻到事务提交结束。
+	r.processed = nil
+	// 提交缓存里的批量命中结果同样只服务于上面的 ensureFileLookup/ensureBlockSet；
+	// 后续只按 records 写 filesetentry，提前置 nil 让大 map 在批量插入前可回收。
+	cache.blockSets = nil
+	cache.fileLookups = nil
+	cache.blocksetIDByFile = nil
+	cache.preloadedBS = nil
+	cache.preloadedFL = nil
 
 	filesVolume := &index.RemoteVolume{
 		Name:      dlist.Name,
@@ -400,6 +411,9 @@ func (r *run) commitFileSet(records []volume.FileListRecord, files, bytes int64,
 		}
 		fileIDs = append(fileIDs, fileID)
 	}
+	// fileIDs 已按 records 顺序取齐，r.fileIDs 之后不再被读取（它是与清单
+	// 同规模的大 map），立即释放。
+	r.fileIDs = nil
 	// records 到此已无消费者（后续只写 filesetentry 与提交事务）；清零底层
 	// 数组可释放每条记录里 BlockLists 等大对象的引用，避免它们在提交事务
 	// 期间继续占堆。调用方在本函数返回后不再读取 records。
@@ -486,6 +500,10 @@ func (r *run) preloadCommitKeys(ctx context.Context, tx *index.Tx, stmts *index.
 			return nil, err
 		}
 	}
+	// 阶段一覆盖了全部“有内容文件”的 blockset key（命中或新建都写入了
+	// cache.blockSets），commit 阶段再调 ensureBlockSet 必然命中该 map，
+	// preloadedBS 不再被读取，立即释放。
+	cache.preloadedBS = nil
 
 	// 阶段二：blockset_id 已确定，按完整四元组批量预取 filelookup。
 	flKeys := make([]index.FileLookupKey, 0, len(r.processed))

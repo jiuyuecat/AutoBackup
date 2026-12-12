@@ -21,7 +21,13 @@ type LogEntry struct {
 
 // Active 是一个正在运行的任务进度。
 type Active struct {
-	TaskID      string  `json:"task_id"`
+	TaskID string `json:"task_id"`
+	// Kind 标识作业类型："backup"（默认，空字符串按 backup 处理）、"restore"
+	// 或 "export"；前端据此区分备份/恢复/导出。备份引擎不设置该字段，恢复与
+	// 导出作业由各自的引擎/管理器填入。
+	Kind string `json:"kind"`
+	// JobID 是恢复/导出作业的 ID；备份任务为空。
+	JobID       string  `json:"job_id"`
 	Phase       string  `json:"phase"`
 	FilesTotal  int64   `json:"files_total"`
 	FilesDone   int64   `json:"files_done"`
@@ -169,6 +175,9 @@ func (b *Bus) SetTasks(tasks []TaskView) {
 }
 
 // UpdateActive 按 TaskID 原位替换 active 中的条目；不存在时追加到末尾。
+//
+// Kind/JobID 由调用方填入，本方法不做归一化：空 Kind 视为 "backup" 由前端
+// 处理，恢复/导出引擎显式填 "restore"/"export" 与作业 ID。
 //
 // 整个操作在 b.mu 内完成，其他任务的条目保持不变且顺序不变。调用方只需
 // 构造本任务的快照，因此也不会深拷贝日志、任务列表与警告。Active 全是

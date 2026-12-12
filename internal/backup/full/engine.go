@@ -1,5 +1,6 @@
-// Package full 实现全量备份引擎：两遍扫描（统计 + 收集）、文件级并行压缩、
-// 单一写线程按遍历顺序组装 zip、fsync 后原子改名、进度上报、保留清理与启动清理。
+// Package full 实现全量备份引擎：单遍扫描同时收集文件清单与统计、文件级
+// 并行压缩、单一写线程按遍历顺序组装 zip、fsync 后原子改名、进度上报、
+// 保留清理与启动清理。
 //
 // 行为与 reference/autobackup/core/engine.py 对齐；规格见
 // docs/DEVELOPMENT.md 第 7.1、8 节。运行历史、任务状态与锁由 app 层负责，
@@ -131,7 +132,7 @@ func (e *Engine) Run(ctx context.Context, task config.Task) (Result, error) {
 	e.info("[扫描] 正在统计文件: %s", task.SourcePath)
 	rs.update("scanning", 0, 0, "[扫描] 正在统计文件...")
 
-	stats, err := e.scan(ctx, source, task.Depth, filters, rs)
+	entries, stats, err := e.collectEntriesWithStats(ctx, source, task.Depth, filters, rs)
 	if err != nil {
 		result.Warnings = rs.warnings
 		return result, err
@@ -145,7 +146,7 @@ func (e *Engine) Run(ctx context.Context, task config.Task) (Result, error) {
 	e.info("[压缩] 准备中...")
 	rs.update("compressing", 0, 0, "[压缩] 准备中...")
 
-	files, bytes, err := e.writeZip(ctx, task, filters, level, source, outputPath, tmpPath, rs)
+	files, bytes, err := e.writeZip(ctx, task, level, outputPath, tmpPath, entries, rs)
 	result.Files = files
 	result.Bytes = bytes
 	if err != nil {

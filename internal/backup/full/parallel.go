@@ -98,16 +98,14 @@ func (b *byteBudget) release(n int64) {
 	b.mu.Unlock()
 }
 
-// compressionBufferCap 返回压缩输出的预分配容量。
+// compressionBufferInitialCap 是压缩输出 buffer 的初始容量。
 //
-// deflate 对不可压缩数据的最坏膨胀约为每 64KiB 输入 5 字节；这里按 16KiB
-// 估算，留出 4 倍余量，保证预分配后不会因压缩膨胀而扩容。
-func compressionBufferCap(size int64) int64 {
-	if size <= 0 {
-		return 64
-	}
-	return size + size/16384*5 + 64
-}
+// 不再按原始大小预分配：大量可压缩文件的 deflate 输出远小于输入，按原始
+// 大小预分配会让每个在途结果都占满预算额度（预留按原始大小计），而实际
+// 只用到其中一小部分。改为小初始容量，由 bytes.Buffer 按 deflate 实际输出
+// 增长；输出字节完全不变，代价是扩容时多几次分配/拷贝与短暂的旧+新缓冲
+// 共存峰值（总量受 compressBudget 约束）。
+const compressionBufferInitialCap = 64 << 10
 
 // needsSerialCompression 报告文件是否超过并行缓冲阈值。
 func needsSerialCompression(entry *fileEntry) bool {
@@ -139,7 +137,7 @@ func compressEntry(ctx context.Context, index int, entry fileEntry, level int, r
 	}
 	defer func() { _ = file.Close() }()
 
-	buf := bytes.NewBuffer(make([]byte, 0, int(compressionBufferCap(entry.info.Size()))))
+	buf := bytes.NewBuffer(make([]byte, 0, compressionBufferInitialCap))
 	fw, err := flate.NewWriter(buf, level)
 	if err != nil {
 		res.err = fmt.Errorf("压缩文件 %s 失败: %w", entry.relPath, err)
@@ -180,10 +178,20 @@ func compressEntry(ctx context.Context, index int, entry fileEntry, level int, r
 	return res
 }
 
-// collectEntries 第二次遍历源目录，只收集待写文件的元数据；顺序即 zip 条目
-// 顺序，且保持不写目录条目。[遍历] 日志与顺序实现一致，按 1 秒节流。
+// collectEntries 遍历源目录，只收集待写文件的元数据；顺序即 zip 条目顺序，
+// 且保持不写目录条目。[遍历] 日志与顺序实现一致，按 1 秒节流。
 func (e *Engine) collectEntries(ctx context.Context, source string, maxDepth int, filters *filterSet, rs *runState) ([]fileEntry, error) {
+	entries, _, err := e.collectEntriesWithStats(ctx, source, maxDepth, filters, rs)
+	return entries, err
+}
+
+// collectEntriesWithStats 在一次遍历里同时产出待写文件条目与统计（文件数、
+// 总字节数）。原来独立的 scan 统计遍被合入这里：onFile 每接受一个文件就
+// append 条目并累加 stats，保证静态源下 zip 字节、进度分母、warning 与日志
+// 文本都与原来两遍扫描一致。
+func (e *Engine) collectEntriesWithStats(ctx context.Context, source string, maxDepth int, filters *filterSet, rs *runState) ([]fileEntry, scanStats, error) {
 	var entries []fileEntry
+	var stats scanStats
 	lastLog := e.now()
 
 	err := e.walk(ctx, source, maxDepth, filters, rs, walkHooks{
@@ -197,10 +205,12 @@ func (e *Engine) collectEntries(ctx context.Context, source string, maxDepth int
 		},
 		onFile: func(absPath, relPath string, info fs.FileInfo) error {
 			entries = append(entries, fileEntry{absPath: absPath, relPath: relPath, info: info})
+			stats.files++
+			stats.bytes += info.Size()
 			return nil
 		},
 	})
-	return entries, err
+	return entries, stats, err
 }
 
 // writeEntries 用 worker pool 并行压缩，再由当前 goroutine 按遍历顺序写入 zip。

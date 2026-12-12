@@ -28,10 +28,26 @@ func (m *Manager) exportVersion(ctx context.Context, entry *jobEntry) (restoreRe
 		if err != nil {
 			return restoreResult{}, err
 		}
-		written, err := copyFileAtomic(ctx, src, dest)
+		// 全量导出就是复制源 zip，可以按字节给出准确进度；增量导出需要
+		// 逐个块重新打包，进度由 manager 的入口记录覆盖（files_total 未知）。
+		progress := func(done, total int64) {
+			m.reportExportActive(entry, exportProgress{
+				FilesTotal: 1,
+				FilesDone:  0,
+				BytesTotal: total,
+				BytesDone:  done,
+			}, false)
+		}
+		written, err := copyFileAtomic(ctx, src, dest, progress)
 		if err != nil {
 			return restoreResult{}, err
 		}
+		m.reportExportActive(entry, exportProgress{
+			FilesTotal: 1,
+			FilesDone:  1,
+			BytesTotal: written,
+			BytesDone:  written,
+		}, true)
 		return restoreResult{exported: 1, bytes: written, outputPath: dest}, nil
 	case config.TaskTypeIncremental:
 		filename := exportZipFilename(entry.task.ID, entry.versionTimestamp)
@@ -73,6 +89,14 @@ func (m *Manager) exportVersion(ctx context.Context, entry *jobEntry) (restoreRe
 			return restoreResult{warnings: result.Warnings}, fmt.Errorf("保存导出文件失败: %w", err)
 		}
 		removeTemp = false
+		// 增量导出的卷内条目总数在引擎内部才可知，这里只补一条终态进度，
+		// 让状态页从“导出中”平滑过渡到完成（文件数/字节数为实际结果）。
+		m.reportExportActive(entry, exportProgress{
+			FilesTotal: result.Files,
+			FilesDone:  result.Files,
+			BytesTotal: result.Bytes,
+			BytesDone:  result.Bytes,
+		}, true)
 		return restoreResult{
 			exported:   result.Files,
 			bytes:      result.Bytes,
@@ -114,7 +138,8 @@ func uniqueDestination(dir, name string) (string, error) {
 	return "", errors.New("无法生成不冲突的导出文件名")
 }
 
-func copyFileAtomic(ctx context.Context, src, dest string) (int64, error) {
+// copyFileAtomic 复制源 zip 到目标；progress 非 nil 时按块回调 (已复制, 总大小)。
+func copyFileAtomic(ctx context.Context, src, dest string, progress func(done, total int64)) (int64, error) {
 	in, err := os.Open(src)
 	if err != nil {
 		return 0, fmt.Errorf("打开源 zip 失败: %w", err)
@@ -141,7 +166,7 @@ func copyFileAtomic(ctx context.Context, src, dest string) (int64, error) {
 		}
 	}()
 
-	written, copyErr := copyWithContext(ctx, tmp, in)
+	written, copyErr := copyWithContext(ctx, tmp, in, info.Size(), progress)
 	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
 	if copyErr != nil {
@@ -160,26 +185,30 @@ func copyFileAtomic(ctx context.Context, src, dest string) (int64, error) {
 	return written, nil
 }
 
-func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
+// copyWithContext 复制 src 到 dst；total>0 且 progress 非 nil 时按块回调进度。
+func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader, total int64, progress func(done, total int64)) (int64, error) {
 	buf := make([]byte, 1<<20)
-	var total int64
+	var written int64
 	for {
 		if err := ctx.Err(); err != nil {
-			return total, err
+			return written, err
 		}
 		n, readErr := src.Read(buf)
 		if n > 0 {
 			wrote, writeErr := dst.Write(buf[:n])
-			total += int64(wrote)
+			written += int64(wrote)
+			if progress != nil {
+				progress(written, total)
+			}
 			if writeErr != nil {
-				return total, writeErr
+				return written, writeErr
 			}
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
-				return total, nil
+				return written, nil
 			}
-			return total, readErr
+			return written, readErr
 		}
 	}
 }

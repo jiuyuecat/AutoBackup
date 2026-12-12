@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -179,6 +180,20 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("启动校验/修复管理器失败: %w", err)
 	}
 
+	// 空闲内存回收：三类作业（备份/恢复导出/校验修复）全部空闲时，把 Go
+	// 预留的空闲堆还给 OS。只在“忙→闲”转换瞬间触发，不做定时轮询。
+	monCtx, monCancel := context.WithCancel(runCtx)
+	idleMon := startIdleMonitor(monCtx, logger, func() bool {
+		return sched.Busy() || restoreMgr.Busy() || repairMgr.Busy()
+	})
+	defer func() {
+		monCancel()
+		idleMon.Wait()
+	}()
+	sched.SetIdleNotify(idleMon.Notify)
+	restoreMgr.SetIdleNotify(idleMon.Notify)
+	repairMgr.SetIdleNotify(idleMon.Notify)
+
 	syncDone := make(chan struct{})
 	go func() {
 		defer close(syncDone)
@@ -312,6 +327,104 @@ func syncTaskViews(ctx context.Context, store *config.Store, sched *scheduler.Sc
 			sync()
 		}
 	}
+}
+
+// idleReclaimDelay 是收到“作业结束”信号后等待状态落定的时间。作业结束时
+// finish/run 可能仍在收尾（如发布状态、清理临时文件），立即判断容易误判，
+// 稍等再检查 Busy() 更稳。做成变量便于测试缩短。
+var idleReclaimDelay = 300 * time.Millisecond
+
+// freeOSMemory 间接引用 debug.FreeOSMemory，测试可替换为计数函数。
+var freeOSMemory = debug.FreeOSMemory
+
+// idleMonitor 在全部作业结束的“忙→闲”时刻把空闲堆归还操作系统。
+//
+// 只有作业结束路径会 Notify，且单 goroutine 串行处理：收到信号后等待
+// idleReclaimDelay，合并等待期间到达的其余信号，再检查一次 Busy()，全闲
+// 才回收内存。因此同一批并发作业结束只会触发一次回收，忙时不会触发；
+// 不做定时轮询，避免空闲时白耗 CPU。
+type idleMonitor struct {
+	log    *logfile.Logger // 可为 nil
+	busy   func() bool
+	signal chan struct{}
+	done   chan struct{}
+}
+
+// startIdleMonitor 启动空闲回收协程；返回的监控器在 ctx 取消后退出。
+func startIdleMonitor(ctx context.Context, log *logfile.Logger, busy func() bool) *idleMonitor {
+	m := &idleMonitor{
+		log:    log,
+		busy:   busy,
+		signal: make(chan struct{}, 1),
+		done:   make(chan struct{}),
+	}
+	go m.run(ctx)
+	return m
+}
+
+// Notify 非阻塞地报告“有作业结束”。各作业组件在收尾处调用。
+func (m *idleMonitor) Notify() {
+	select {
+	case m.signal <- struct{}{}:
+	default:
+	}
+}
+
+// Wait 等待监控协程退出。
+func (m *idleMonitor) Wait() {
+	<-m.done
+}
+
+func (m *idleMonitor) run(ctx context.Context) {
+	defer close(m.done)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.signal:
+		}
+
+		// 等待收尾落定；期间到达的信号属于同一批结束事件，合并处理。
+		timer := time.NewTimer(idleReclaimDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		for {
+			select {
+			case <-m.signal:
+				continue
+			default:
+			}
+			break
+		}
+
+		// 忙时不回收，也不保留状态：最后一个作业结束时它会再发信号。
+		if m.busy() {
+			continue
+		}
+		reclaimIdleMemory(m.log)
+	}
+}
+
+// reclaimIdleMemory 调用 FreeOSMemory 并记录堆变化。FreeOSMemory 可能耗时
+// 几十到几百毫秒，但这里已在独立协程中，不阻塞任何作业完成路径。
+func reclaimIdleMemory(log *logfile.Logger) {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	freeOSMemory()
+	elapsed := time.Since(start)
+	runtime.ReadMemStats(&after)
+	if log == nil {
+		return
+	}
+	log.Info("全部作业已空闲，归还空闲内存给操作系统：HeapAlloc %.1f MiB → %.1f MiB，耗时 %s",
+		float64(before.HeapAlloc)/(1024*1024),
+		float64(after.HeapAlloc)/(1024*1024),
+		elapsed.Round(time.Millisecond))
 }
 
 // memoryLimitEnv 是可选环境变量，值为正整数字节数，用于设置 Go 运行时 GC

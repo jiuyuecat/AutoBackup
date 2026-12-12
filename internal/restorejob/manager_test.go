@@ -539,6 +539,84 @@ func TestExportFullVersionToTarget(t *testing.T) {
 	}
 }
 
+// TestExportReportsActiveKind 验证导出作业向 state.Bus 上报 Kind="export"
+// 与作业 ID，系统状态页据此显示“导出中”而不是备份/恢复。
+func TestExportReportsActiveKind(t *testing.T) {
+	h := restorejobNewHarness(t)
+	m := h.manager(Options{})
+	entry := &jobEntry{job: Job{ID: "job-export", TaskID: "task", ExportZip: true, TargetDir: h.root}}
+
+	m.reportExportActive(entry, exportProgress{FilesTotal: 2, FilesDone: 1, BytesTotal: 10, BytesDone: 5}, true)
+
+	active, ok := h.bus.ActiveByTask("task")
+	if !ok {
+		t.Fatal("导出作业应上报 active 条目")
+	}
+	if active.Kind != "export" || active.JobID != "job-export" || active.Phase != "exporting" {
+		t.Fatalf("导出 active = %+v，期望 kind=export/job-export/exporting", active)
+	}
+	if active.FilesDone != 1 || active.BytesDone != 5 || active.StartedAt == "" {
+		t.Fatalf("导出进度未透传: %+v", active)
+	}
+}
+
+// TestExportJobClearsActiveAfterFinish 验证导出作业结束后移除 active 条目，
+// 避免系统状态页残留“导出中”。
+func TestExportJobClearsActiveAfterFinish(t *testing.T) {
+	h := restorejobNewHarness(t)
+	task := h.task(func(task *config.Task) { task.Type = config.TaskTypeFull })
+	version := task.ID + "_20261208_030000.zip"
+	restorejobWriteZip(t, filepath.Join(h.backupDir, version), map[string][]byte{
+		"a.txt": []byte("alpha"),
+	})
+
+	m := h.manager(Options{})
+	restorejobStartManager(t, m)
+	job, _, err := m.Submit(SubmitRequest{
+		TaskID:    task.ID,
+		TargetDir: filepath.Join(h.root, "export"),
+		ExportZip: true,
+	})
+	if err != nil {
+		t.Fatalf("提交导出作业失败: %v", err)
+	}
+	done := restorejobWaitJob(t, m, job.ID)
+	if done.Status != StatusDone {
+		t.Fatalf("导出作业状态 = %s，错误 %s", done.Status, done.Error)
+	}
+	if active, ok := h.bus.ActiveByTask(task.ID); ok {
+		t.Fatalf("导出结束后不应残留 active: %+v", active)
+	}
+}
+
+// TestExportProgressCallback 验证全量导出复制时按块回调进度，供 active 上报。
+func TestExportProgressCallback(t *testing.T) {
+	h := restorejobNewHarness(t)
+	src := filepath.Join(h.root, "src.zip")
+	payload := bytes.Repeat([]byte("x"), 3<<20+17)
+	if err := os.WriteFile(src, payload, 0o644); err != nil {
+		t.Fatalf("写入源文件失败: %v", err)
+	}
+	dest := filepath.Join(h.root, "copy.zip")
+
+	var calls int
+	var lastDone, lastTotal int64
+	written, err := copyFileAtomic(context.Background(), src, dest, func(done, total int64) {
+		calls++
+		lastDone, lastTotal = done, total
+	})
+	if err != nil {
+		t.Fatalf("复制失败: %v", err)
+	}
+	if written != int64(len(payload)) {
+		t.Fatalf("复制字节 = %d, 期望 %d", written, len(payload))
+	}
+	if calls == 0 || lastDone != int64(len(payload)) || lastTotal != int64(len(payload)) {
+		t.Fatalf("进度回调不完整: calls=%d done=%d total=%d", calls, lastDone, lastTotal)
+	}
+}
+
+// TestCancelQueuedRestore 验证取消排队作业。
 func TestCancelQueuedRestore(t *testing.T) {
 	h := restorejobNewHarness(t)
 	task := h.task(func(task *config.Task) { task.Type = config.TaskTypeFull })
@@ -809,5 +887,67 @@ func TestSubmitValidationSymlinkAndCustomSource(t *testing.T) {
 		TargetDir: filepath.Join(h.backupDir, "restore"),
 	}); err == nil {
 		t.Fatal("自定义恢复源的目标位于备份目录内时应拒绝恢复")
+	}
+}
+
+// ---------- 空闲状态与结束通知 ----------
+
+// TestBusyReflectsQueuedJobs 验证未启动 worker 时排队作业算忙，取消后回到空闲。
+func TestBusyReflectsQueuedJobs(t *testing.T) {
+	h := restorejobNewHarness(t)
+	task := h.task(nil)
+	restorejobWriteZip(t, filepath.Join(h.backupDir, task.ID+"_20261208_030000.zip"), map[string][]byte{
+		"a.txt": []byte("alpha"),
+	})
+
+	m := h.manager(Options{})
+	if m.Busy() {
+		t.Fatal("没有作业时不应视为忙")
+	}
+	job, _, err := m.Submit(SubmitRequest{TaskID: task.ID, TargetDir: filepath.Join(h.root, "restore")})
+	if err != nil {
+		t.Fatalf("提交作业失败: %v", err)
+	}
+	if !m.Busy() {
+		t.Fatal("排队中的恢复作业应视为忙")
+	}
+	if !m.Cancel(job.ID) {
+		t.Fatal("取消排队作业失败")
+	}
+	if m.Busy() {
+		t.Fatal("取消后应回到空闲")
+	}
+}
+
+// TestIdleNotifyAfterFinish 验证作业结束时回调被调用，且回调时管理器已空闲。
+func TestIdleNotifyAfterFinish(t *testing.T) {
+	h := restorejobNewHarness(t)
+	task := h.task(nil)
+	restorejobWriteZip(t, filepath.Join(h.backupDir, task.ID+"_20261208_030000.zip"), map[string][]byte{
+		"a.txt": []byte("alpha"),
+	})
+
+	m := h.manager(Options{})
+	notified := make(chan bool, 4)
+	m.SetIdleNotify(func() {
+		select {
+		case notified <- m.Busy():
+		default:
+		}
+	})
+	restorejobStartManager(t, m)
+
+	job, _, err := m.Submit(SubmitRequest{TaskID: task.ID, TargetDir: filepath.Join(h.root, "restore")})
+	if err != nil {
+		t.Fatalf("提交作业失败: %v", err)
+	}
+	restorejobWaitJob(t, m, job.ID)
+	select {
+	case busy := <-notified:
+		if busy {
+			t.Fatal("结束通知发出时管理器应已空闲")
+		}
+	case <-time.After(restorejobTestTimeout):
+		t.Fatal("作业结束后应发出空闲通知")
 	}
 }

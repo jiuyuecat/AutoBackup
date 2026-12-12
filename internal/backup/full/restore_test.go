@@ -627,3 +627,22 @@ func TestRestoreProgressKeepsOtherTasks(t *testing.T) {
 		t.Fatalf("恢复结束应移除本任务并保留其他任务: %+v", active)
 	}
 }
+
+// TestRestoreReportsKindAndJobID 验证全量恢复上报的 Active 带 kind/job_id，
+// 系统状态页据此区分恢复与备份；Kind 留空时按 restore 处理。
+func TestRestoreReportsKindAndJobID(t *testing.T) {
+	bus := state.New(10)
+
+	run := &restoreRun{bus: bus, taskID: "restore-kind", kind: "restore", jobID: "job-42"}
+	run.progress("")
+	active, ok := bus.ActiveByTask("restore-kind")
+	if !ok || active.Kind != "restore" || active.JobID != "job-42" {
+		t.Fatalf("恢复进度缺少 kind/job_id: %+v ok=%v", active, ok)
+	}
+
+	runDefault := &restoreRun{bus: bus, taskID: "restore-default"}
+	runDefault.progress("")
+	if active, _ := bus.ActiveByTask("restore-default"); active.Kind != "restore" {
+		t.Fatalf("空 Kind 应按 restore 上报，实际 %q", active.Kind)
+	}
+}

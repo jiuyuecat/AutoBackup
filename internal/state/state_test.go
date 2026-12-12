@@ -116,7 +116,7 @@ func TestSnapshotJSONFieldNames(t *testing.T) {
 		LastRun: "3:00:02", LastElapsed: "12.3m",
 	}})
 	setActiveForTest(b, []Active{{
-		TaskID: "dfk", Phase: "processing", FilesTotal: 1000, FilesDone: 120,
+		TaskID: "dfk", Kind: "restore", JobID: "job-1", Phase: "processing", FilesTotal: 1000, FilesDone: 120,
 		BytesTotal: 123, BytesDone: 45, CurrentFile: "world/level.dat",
 		ReadSpeed: 1.5, WriteSpeed: 2.5, OutputPath: "out.zip",
 	}})
@@ -137,7 +137,7 @@ func TestSnapshotJSONFieldNames(t *testing.T) {
 		}
 	}
 	taskKeys := []string{"id", "name", "type", "schedule", "source", "next_run", "status", "last_run", "last_elapsed"}
-	activeKeys := []string{"task_id", "phase", "files_total", "files_done", "bytes_total", "bytes_done", "current_file", "read_speed", "write_speed", "output_path", "started_at"}
+	activeKeys := []string{"task_id", "kind", "job_id", "phase", "files_total", "files_done", "bytes_total", "bytes_done", "current_file", "read_speed", "write_speed", "output_path", "started_at"}
 	logKeys := []string{"time", "level", "msg"}
 
 	var tasks []map[string]json.RawMessage
@@ -166,6 +166,15 @@ func TestSnapshotJSONFieldNames(t *testing.T) {
 				t.Errorf("%s 缺少字段 %q", keys.name, k)
 			}
 		}
+	}
+
+	// kind/job_id 是新增字段，必须带出实际值，供前端区分备份/恢复/导出。
+	var kind, jobID string
+	if err := json.Unmarshal(active[0]["kind"], &kind); err != nil || kind != "restore" {
+		t.Errorf("active.kind = %q（err=%v），期望 restore", kind, err)
+	}
+	if err := json.Unmarshal(active[0]["job_id"], &jobID); err != nil || jobID != "job-1" {
+		t.Errorf("active.job_id = %q（err=%v），期望 job-1", jobID, err)
 	}
 }
 

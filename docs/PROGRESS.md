@@ -5,9 +5,14 @@
 ## 当前状态
 
 - 阶段：**P0–P6 全部完成**
-- 当前版本：**`v1.2.4`（待发布）**；应用库与索引库均为单 v1 schema，不兼容旧版本数据，旧库需重建数据目录
-- 发布 tag：`v1.2.0`、`v1.2.1`、`v1.2.2`、`v1.2.3`；历史 tag `phase-0` ~ `phase-6` 与 `V1.0` ~ `V1.24`（`v1.2.4` 本次发布）
+- 当前版本：**`v1.2.5`（待发布）**；应用库与索引库均为单 v1 schema，不兼容旧版本数据，旧库需重建数据目录
+- 发布 tag：`v1.2.0`~`v1.2.4`；历史 tag `phase-0` ~ `phase-6` 与 `V1.0` ~ `V1.24`（`v1.2.5` 本次发布）
 - 本轮变更（已实现、门禁全绿，未提交）：
+  - 系统状态页「运行中的任务」合并显示恢复/导出作业：Active 增加 kind/job_id 字段，恢复进度带类型上报、导出作业补 active 上报与进度；卡片按类型显示名称（恢复·/导出·），备份卡片有暂停/继续+结束任务按钮，恢复/导出仅结束任务按钮（复用现有 API）；恢复作业暂停因风险高不做
+  - 空闲内存回收：各 manager/scheduler 加 Busy()+SetIdleNotify，app 层 idleMonitor 在"最后一个作业结束、转全闲"后延迟 300ms 检查并调用一次 debug.FreeOSMemory（独立 goroutine，不阻塞作业完成；不做定时轮询）
+  - 备份内存「用完即释放」：buildFileList 返回后清 r.current/changes/unchangedKeys，commitFileSet 回填后清 r.processed/fileIDs/cache 各 map，commit 成功后清 r.blocks（99 万全变化场景约省 900MB-1GB 引用）；全量 compressEntry 改 64KiB 小初值按需增长
+  - 全量两遍扫描合一：删独立 scan()，collectEntriesWithStats 一次遍历同时产出 entries+统计；保留 collectEntries 原签名作薄包装（测试零改动）；静态源下 zip 字节/进度/日志/warning 全一致，动态源从"两快照矛盾"变为"一快照自洽"
+  - v1.2.4 已推送：导出 zip 按卷分组预取（机械盘顺序读）
   - 导出 zip 按卷分组预取：增量导出从"按文件顺序逐块随机定位各 dblock"改为"按整文件分批（128MB 预算）→ 批内块按卷分组排序、按卷顺序读取暂存 → 按文件顺序写 zip"，机械盘磁头从几万次乱跳变为按卷顺序扫；写入顺序/块顺序/校验逻辑不变，4 卷 60 文件跨卷对拍测试逐字节相等（export.go、export_prefetch_test.go）
   - 通知分级：state.Bus 新增 notices（info/warn/error），完成摘要为 info 不再抬高"警告"计数，warning_count 语义修正为 warn+error 数；前端通知中心按级别着色显示（v1.2.3 已推送）
   - v1.2.2 已推送：封卷双缓冲/开关、任务暂停/继续、ETA 改 max、磁盘卡片对齐、校验进度/去重/结果复用/并行化、审查后修复批次

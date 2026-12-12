@@ -34,6 +34,9 @@ const (
 	backupPollInterval = time.Second
 	// progressPollInterval 是把 state.Bus 的进度复制到作业的间隔。
 	progressPollInterval = 350 * time.Millisecond
+	// exportActiveInterval 是导出作业向 state.Bus 上报进度的最小间隔；导出按
+	// 1MB 块读写，不节流会让 SSE 反复序列化整个状态快照。
+	exportActiveInterval = 200 * time.Millisecond
 	// indexTimeout 限制 Submit 阶段读取索引库的时间。
 	indexTimeout = 15 * time.Second
 )
@@ -82,6 +85,20 @@ type jobEntry struct {
 	// coordHeld 表示该作业已在共享协调器中登记，终态时需要 End；由
 	// Manager.mu 保护，避免重复释放。
 	coordHeld bool
+	// activeStarted/activeAt 只用于导出作业上报 state.Active：前者是作业
+	// 开始运行时刻，后者是上次上报时刻（节流用）。仅由 worker goroutine
+	// 读写；activeStarted 非零表示已向 Bus 上报过导出条目。
+	activeStarted time.Time
+	activeAt      time.Time
+}
+
+// exportProgress 是导出作业上报到 state.Active 的进度快照。
+type exportProgress struct {
+	FilesTotal  int64
+	FilesDone   int64
+	BytesTotal  int64
+	BytesDone   int64
+	CurrentFile string
 }
 
 // Manager 串行执行恢复作业。所有导出方法并发安全。
@@ -118,6 +135,10 @@ type Manager struct {
 	customByPath  map[string]string
 	// customScanMu 串行化扫描，避免同一目录被并发重建到同一个缓存路径。
 	customScanMu sync.Mutex
+
+	// idleNotify 在作业结束、管理器转回空闲后调用，供 app 层在全部作业
+	// 空闲时回收内存；可为 nil，由 SetIdleNotify 注入。必须非阻塞。
+	idleNotify func()
 }
 
 // New 构造恢复作业管理器，不做 IO。
@@ -139,6 +160,39 @@ func New(opts Options) *Manager {
 		notify:        make(chan struct{}, 1),
 		customSources: make(map[string]*CustomSource),
 		customByPath:  make(map[string]string),
+	}
+}
+
+// SetIdleNotify 注入“一次作业结束”回调，供 app 层在全部作业空闲时回收内存。
+// 回调在作业收尾处调用，必须非阻塞；传 nil 取消通知。
+func (m *Manager) SetIdleNotify(fn func()) {
+	m.mu.Lock()
+	m.idleNotify = fn
+	m.mu.Unlock()
+}
+
+// Busy 报告是否有排队或运行中的恢复/导出作业。只读快照，供空闲回收判断使用。
+func (m *Manager) Busy() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, entry := range m.jobs {
+		if entry == nil {
+			continue
+		}
+		if entry.job.Status == StatusQueued || entry.job.Status == StatusRunning {
+			return true
+		}
+	}
+	return false
+}
+
+// notifyIdle 在作业结束后非阻塞地通知空闲监控；回调由 app 注入。
+func (m *Manager) notifyIdle() {
+	m.mu.Lock()
+	fn := m.idleNotify
+	m.mu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 
@@ -289,6 +343,7 @@ func (m *Manager) Cancel(jobID string) bool {
 		m.resumeIfIdleLocked()
 		m.mu.Unlock()
 		m.logWarn("[恢复] 作业 %s 已从队列取消", jobID)
+		m.notifyIdle()
 		return true
 	case StatusRunning:
 		cancel := entry.cancel
@@ -376,6 +431,11 @@ func (m *Manager) run(ctx context.Context, entry *jobEntry) {
 	}
 	m.setPhase(entry, phase)
 	if entry.job.ExportZip {
+		// 导出引擎不写 state.Active，这里补一条入口记录，让系统状态页立刻
+		// 看到“导出中”；结束时由 finish 移除。
+		entry.activeStarted = m.now()
+		entry.activeAt = time.Time{}
+		m.reportExportActive(entry, exportProgress{}, true)
 		m.logInfo("[导出] 作业 %s 开始导出任务 %s（版本 %s）到 %s", entry.job.ID, entry.job.TaskID, entry.job.Version, entry.job.TargetDir)
 	} else {
 		m.logInfo("[恢复] 作业 %s 开始恢复任务 %s（版本 %s）", entry.job.ID, entry.job.TaskID, entry.job.Version)
@@ -393,6 +453,38 @@ func (m *Manager) run(ctx context.Context, entry *jobEntry) {
 	m.finish(ctx, entry, result, restoreErr)
 }
 
+// reportExportActive 把导出作业的进度写入 state.Active（Kind="export"），
+// 供系统状态页展示。force=false 时按 exportActiveInterval 节流；只在 worker
+// goroutine 内调用，无需 m.mu。
+func (m *Manager) reportExportActive(entry *jobEntry, progress exportProgress, force bool) {
+	if m.bus == nil {
+		return
+	}
+	now := m.now()
+	if !force && !entry.activeAt.IsZero() && now.Sub(entry.activeAt) < exportActiveInterval {
+		return
+	}
+	entry.activeAt = now
+	if entry.activeStarted.IsZero() {
+		entry.activeStarted = now
+	}
+	m.bus.UpdateActive(state.Active{
+		TaskID:      entry.job.TaskID,
+		Kind:        "export",
+		JobID:       entry.job.ID,
+		Phase:       "exporting",
+		FilesTotal:  progress.FilesTotal,
+		FilesDone:   progress.FilesDone,
+		BytesTotal:  progress.BytesTotal,
+		BytesDone:   progress.BytesDone,
+		CurrentFile: progress.CurrentFile,
+		OutputPath:  entry.job.TargetDir,
+		StartedAt:   entry.activeStarted.UTC().Format(time.RFC3339),
+		// 导出只写目标 zip，写速率与已导出字节数一致。
+		BytesWritten: progress.BytesDone,
+	})
+}
+
 // execute 调用全量或增量恢复引擎。
 func (m *Manager) execute(ctx context.Context, entry *jobEntry) (restoreResult, error) {
 	task := entry.task
@@ -406,6 +498,8 @@ func (m *Manager) execute(ctx context.Context, entry *jobEntry) (restoreResult, 
 			TargetDir: entry.job.TargetDir,
 			Conflict:  entry.job.Conflict,
 			TaskID:    task.ID,
+			Kind:      "restore",
+			JobID:     entry.job.ID,
 			Log:       m.log,
 			Bus:       m.bus,
 		})
@@ -421,6 +515,8 @@ func (m *Manager) execute(ctx context.Context, entry *jobEntry) (restoreResult, 
 			TaskID:    task.ID,
 			TargetDir: entry.job.TargetDir,
 			Conflict:  entry.job.Conflict,
+			Kind:      "restore",
+			JobID:     entry.job.ID,
 			Log:       m.log,
 			Bus:       m.bus,
 		})
@@ -512,6 +608,15 @@ func (m *Manager) finish(ctx context.Context, entry *jobEntry, result restoreRes
 	m.trimLocked()
 	m.mu.Unlock()
 
+	// 导出条目由本管理器上报，必须在这里移除；恢复引擎在自己的 defer 中
+	// 已通过 clearActive 清理。放在锁外调用，避免与 ActiveByTask 轮询交叉。
+	// 只在条目确实属于本作业时才删除，避免误删同任务的暂停占位记录。
+	if entry.job.ExportZip && m.bus != nil {
+		if active, ok := m.bus.ActiveByTask(entry.job.TaskID); ok && active.JobID == entry.job.ID {
+			m.bus.RemoveActive(entry.job.TaskID)
+		}
+	}
+
 	m.publishOutcome(snapshot, status, result, errText)
 	switch status {
 	case StatusDone:
@@ -522,6 +627,8 @@ func (m *Manager) finish(ctx context.Context, entry *jobEntry, result restoreRes
 	default:
 		m.logError("[恢复] 作业 %s 失败: %s", snapshot.ID, errText)
 	}
+	// 状态已落终态，通知 app 层检查是否整体空闲；回调非阻塞。
+	m.notifyIdle()
 }
 
 // publishOutcome 把恢复/导出作业的结束摘要、警告与计数写入共享状态。
@@ -590,13 +697,15 @@ func (m *Manager) pollProgress(ctx context.Context, entry *jobEntry, done chan<-
 	}
 }
 
-// copyProgress 只取本任务且 phase=restoring 的活动条目，避免把备份进度混入。
+// copyProgress 只取本任务且 phase=restoring/exporting 的活动条目，避免把
+// 备份进度混入。恢复引擎与导出上报都写 Kind/JobID，但这里仍按 TaskID+phase
+// 过滤，保持原有轮询语义不变。
 func (m *Manager) copyProgress(entry *jobEntry) {
 	if m.bus == nil {
 		return
 	}
 	active, ok := m.bus.ActiveByTask(entry.job.TaskID)
-	if !ok || active.Phase != "restoring" {
+	if !ok || (active.Phase != "restoring" && active.Phase != "exporting") {
 		return
 	}
 

@@ -492,6 +492,14 @@ func (r *run) run(ctx context.Context) (Result, error) {
 	result.Files = files
 	result.Bytes = bytes
 
+	// buildFileList 是 current/changes/unchangedKeys 的最后消费者：records 已
+	// 生成，后续 dlist 写入与版本提交都不再读取扫描清单。此处释放，避免几十
+	// 万条 Entry（及 Added/Changed 的切片）常驻到收尾阶段。只在成功路径清空，
+	// 失败路径 r 随 run 返回被整体丢弃，无需处理。
+	r.current = nil
+	r.changes = scan.Changes{}
+	r.unchangedKeys = nil
+
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -506,6 +514,9 @@ func (r *run) run(ctx context.Context) (Result, error) {
 	if err := r.commitFileSet(records, files, bytes, dlist); err != nil {
 		return result, err
 	}
+	// 版本提交完成后块去重缓存不再被任何流程读取（resolveBlockID 只在
+	// commitFileSet 内使用），立即释放。
+	r.blocks = nil
 
 	r.committed = true
 	result.NewVersion = true

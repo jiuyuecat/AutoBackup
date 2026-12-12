@@ -52,7 +52,6 @@ function onInput(event: Event): void {
           <div class="path-map-source" :title="sourcePath.trim()">
             <span class="path-map-source-text">{{ sourcePath.trim() || '—' }}</span>
           </div>
-          <span class="path-map-hint">此任务的备份文件存放位置</span>
         </div>
         <AppIcon class="path-map-arrow" name="arrow-left" :size="18" />
         <div class="path-map-side">
@@ -163,12 +162,6 @@ function onInput(event: Event): void {
 .path-map-source-text {
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-.path-map-hint {
-  color: var(--muted);
-  font-size: 10.5px;
-  opacity: 0.75;
 }
 
 :global(html[data-theme="light"] .path-map-source) {

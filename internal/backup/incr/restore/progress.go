@@ -27,8 +27,14 @@ func (r *restoreRun) updateActive(current string, force bool) {
 	}
 	r.activeAt = time.Now()
 	r.activeBytes = done
+	kind := r.kind
+	if kind == "" {
+		kind = "restore"
+	}
 	r.bus.UpdateActive(state.Active{
 		TaskID:      r.taskID,
+		Kind:        kind,
+		JobID:       r.jobID,
 		Phase:       "restoring",
 		FilesTotal:  r.filesTotal,
 		FilesDone:   r.filesDone,

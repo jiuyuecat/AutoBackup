@@ -1,6 +1,8 @@
 package app
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -100,5 +102,108 @@ func TestFormatLocalTime(t *testing.T) {
 	}
 	if got, want := formatLocalTime("bad"), "bad"; got != want {
 		t.Errorf("formatLocalTime(非法) = %q, want %q", got, want)
+	}
+}
+
+// ---------- 空闲内存回收 ----------
+
+// swapIdleReclaimForTest 缩短等待并替换回收函数为计数器，测试结束恢复原值。
+func swapIdleReclaimForTest(t *testing.T, delay time.Duration) *int32 {
+	t.Helper()
+	var calls int32
+	oldDelay, oldFree := idleReclaimDelay, freeOSMemory
+	idleReclaimDelay = delay
+	freeOSMemory = func() { atomic.AddInt32(&calls, 1) }
+	t.Cleanup(func() {
+		idleReclaimDelay = oldDelay
+		freeOSMemory = oldFree
+	})
+	return &calls
+}
+
+func waitCalls(t *testing.T, calls *int32, want int32, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for atomic.LoadInt32(calls) < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("回收调用次数 = %d, 期望 %d", atomic.LoadInt32(calls), want)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func TestIdleMonitorReclaimsOnceWhenIdle(t *testing.T) {
+	calls := swapIdleReclaimForTest(t, 5*time.Millisecond)
+	var busy int32
+	ctx, cancel := context.WithCancel(context.Background())
+	mon := startIdleMonitor(ctx, nil, func() bool { return atomic.LoadInt32(&busy) == 1 })
+	t.Cleanup(func() {
+		cancel()
+		mon.Wait()
+	})
+
+	mon.Notify()
+	waitCalls(t, calls, 1, 2*time.Second)
+
+	// 没有新的结束信号时不做轮询式回收。
+	time.Sleep(30 * time.Millisecond)
+	if got := atomic.LoadInt32(calls); got != 1 {
+		t.Fatalf("无新通知时不应重复回收，调用次数 = %d", got)
+	}
+}
+
+func TestIdleMonitorSkipsWhileBusy(t *testing.T) {
+	calls := swapIdleReclaimForTest(t, 5*time.Millisecond)
+	var busy int32 = 1
+	ctx, cancel := context.WithCancel(context.Background())
+	mon := startIdleMonitor(ctx, nil, func() bool { return atomic.LoadInt32(&busy) == 1 })
+	t.Cleanup(func() {
+		cancel()
+		mon.Wait()
+	})
+
+	mon.Notify()
+	time.Sleep(40 * time.Millisecond)
+	if got := atomic.LoadInt32(calls); got != 0 {
+		t.Fatalf("忙时不应回收，调用次数 = %d", got)
+	}
+
+	// 最后一个作业结束：转为空闲并发信号，此时才回收一次。
+	atomic.StoreInt32(&busy, 0)
+	mon.Notify()
+	waitCalls(t, calls, 1, 2*time.Second)
+}
+
+func TestIdleMonitorCoalescesBurstSignals(t *testing.T) {
+	calls := swapIdleReclaimForTest(t, 20*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	mon := startIdleMonitor(ctx, nil, func() bool { return false })
+	t.Cleanup(func() {
+		cancel()
+		mon.Wait()
+	})
+
+	// 一批并发作业连续结束；等待窗口内的信号应被合并为一次回收。
+	for i := 0; i < 5; i++ {
+		mon.Notify()
+	}
+	waitCalls(t, calls, 1, 2*time.Second)
+	time.Sleep(60 * time.Millisecond)
+	if got := atomic.LoadInt32(calls); got != 1 {
+		t.Fatalf("同一批结束事件应只回收一次，调用次数 = %d", got)
+	}
+}
+
+func TestIdleMonitorStopsOnCancel(t *testing.T) {
+	calls := swapIdleReclaimForTest(t, 5*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	mon := startIdleMonitor(ctx, nil, func() bool { return false })
+
+	cancel()
+	mon.Wait()
+	mon.Notify()
+	time.Sleep(20 * time.Millisecond)
+	if got := atomic.LoadInt32(calls); got != 0 {
+		t.Fatalf("取消后不应再回收，调用次数 = %d", got)
 	}
 }

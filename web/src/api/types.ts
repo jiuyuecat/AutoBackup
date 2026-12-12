@@ -86,6 +86,13 @@ export interface ActiveProgress {
   started_at: string
   /** 任务是否被临时暂停；暂停期间进度冻结，前端 ETA 显示“已暂停”。 */
   paused: boolean
+  /**
+   * 运行中作业类型："backup"（空串按备份处理）/"restore"/"export"。
+   * 旧后端或 mock 可能不返回，归一化时补空串。
+   */
+  kind?: string
+  /** 恢复/导出作业的 ID；备份任务为空串。取消恢复/导出作业按此 ID 调用接口。 */
+  job_id?: string
 }
 
 export interface LogEntry {

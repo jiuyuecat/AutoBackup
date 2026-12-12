@@ -17,25 +17,11 @@ type scanStats struct {
 	bytes int64
 }
 
-// walkHooks 是两遍遍历的差异点：扫描统计时只关心文件，压缩时额外需要
-// [遍历] 目录日志。
+// walkHooks 是 walk 在遍历过程中回调的差异点：onDir 输出 [遍历] 目录日志，
+// onFile 在收集条目的同时统计文件数与总字节数。
 type walkHooks struct {
 	onDir  func(absDir string) error
 	onFile func(absPath, relPath string, info fs.FileInfo) error
-}
-
-// scan 统计满足深度与过滤规则的文件数与总字节数。文件打不开/读不到时记
-// warning 并跳过，不中断任务。
-func (e *Engine) scan(ctx context.Context, source string, maxDepth int, filters *filterSet, rs *runState) (scanStats, error) {
-	var stats scanStats
-	err := e.walk(ctx, source, maxDepth, filters, rs, walkHooks{
-		onFile: func(_, _ string, info fs.FileInfo) error {
-			stats.files++
-			stats.bytes += info.Size()
-			return nil
-		},
-	})
-	return stats, err
 }
 
 // walk 从源目录递归遍历。目录深度语义与参考实现一致：源目录本身算第 1 层，

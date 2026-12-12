@@ -3,10 +3,24 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import StatusChart from '../components/StatusChart.vue'
 import type { IconName } from '../components/icons'
-import { fetchSystemStatus } from '../api/client'
+import {
+  activeDisplayName,
+  activeKeyOf,
+  activeKindOf,
+  cancelRestore,
+  cancelTask,
+  fetchSystemStatus,
+  pauseTask,
+  resumeTask,
+} from '../api/client'
 import type { ActiveProgress, SystemHistoryPoint, SystemStatus } from '../api/types'
 import { useETA } from '../composables/useETA'
-import { messageOf, useAppStore } from '../stores/app'
+import {
+  messageOf,
+  refreshState,
+  setBanner,
+  useAppStore,
+} from '../stores/app'
 import {
   formatBytes,
   formatSpeed,
@@ -68,6 +82,8 @@ interface ChartSeries {
 const status = ref<SystemStatus | null>(null)
 const history = ref<HistorySample[]>([])
 const loadError = ref('')
+/** 单飞：任一卡片操作提交期间禁用所有按钮，避免连点造成重复请求。 */
+const busy = ref(false)
 
 let timer: number | undefined
 let disposed = false
@@ -270,9 +286,20 @@ function etaOf(item: ActiveProgress): string {
   return etaCache.etaOf(item)
 }
 
+/**
+ * 恢复/导出作业与备份共用 task_id，但进度字段与 ETA 缓存语义不同，
+ * 直接复用会污染备份的 ETA；非备份作业只显示占位符。
+ */
+function etaText(item: ActiveProgress): string {
+  if (!isBackup(item)) return '—'
+  return item.paused ? '已暂停' : `剩余 ${etaOf(item)}`
+}
+
 // 任务结束后清掉共享缓存中的旧值，下次启动从零开始。
+// 只统计备份条目：恢复/导出与备份共用 task_id，把它们的 id 传进 prune 会
+// 让备份结束后仍保留旧 ETA 缓存。
 watch(
-  () => activeTasks.value.map((item) => item.task_id),
+  () => activeTasks.value.filter(isBackup).map((item) => item.task_id),
   (ids) => etaCache.prune(ids),
   { immediate: true },
 )
@@ -283,6 +310,60 @@ function filesDone(item: ActiveProgress): number {
 
 function filesTotal(item: ActiveProgress): number {
   return Number(item.files_total) || 0
+}
+
+/** 卡片标题：备份保持任务名，恢复/导出带前缀，避免同任务多作业时混淆。 */
+function titleOf(item: ActiveProgress): string {
+  return activeDisplayName(activeKindOf(item), nameOf(item.task_id))
+}
+
+function isBackup(item: ActiveProgress): boolean {
+  return activeKindOf(item) === 'backup'
+}
+
+/** 备份任务暂停/继续；与主页共用同一组接口，暂停状态以快照为准。 */
+async function togglePause(item: ActiveProgress): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  const name = nameOf(item.task_id)
+  try {
+    if (item.paused) {
+      await resumeTask(item.task_id)
+      setBanner('success', `任务「${name}」已继续`)
+    } else {
+      await pauseTask(item.task_id)
+      setBanner('warning', `任务「${name}」已暂停`)
+    }
+  } catch (err) {
+    setBanner('error', `${item.paused ? '继续' : '暂停'}任务失败：${messageOf(err)}`)
+  } finally {
+    busy.value = false
+  }
+  await Promise.allSettled([refreshState(), loadStatus()])
+}
+
+/** 备份走任务取消接口，恢复/导出走作业取消接口；都用 job_id 唯一定位。 */
+async function cancelActive(item: ActiveProgress): Promise<void> {
+  if (busy.value) return
+  const kind = activeKindOf(item)
+  if (kind !== 'backup' && item.job_id === '') {
+    setBanner('error', '该作业缺少编号，无法结束，请刷新后重试。')
+    return
+  }
+  busy.value = true
+  try {
+    if (kind === 'backup') {
+      await cancelTask(item.task_id)
+    } else {
+      await cancelRestore(item.job_id ?? '')
+    }
+    setBanner('warning', `「${titleOf(item)}」已请求结束`)
+  } catch (err) {
+    setBanner('error', `结束任务失败：${messageOf(err)}`)
+  } finally {
+    busy.value = false
+  }
+  await Promise.allSettled([refreshState(), loadStatus()])
 }
 
 function clamp01(value: number): number {
@@ -450,9 +531,13 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="activeTasks.length === 0" class="empty">当前没有运行中的任务</div>
         <div v-else class="sys-active-list">
-          <article v-for="item in activeTasks" :key="item.task_id" class="sys-active">
+          <article
+            v-for="item in activeTasks"
+            :key="activeKeyOf(item)"
+            class="sys-active"
+          >
             <div class="sys-active-head">
-              <span class="sys-active-name">{{ nameOf(item.task_id) }}</span>
+              <span class="sys-active-name">{{ titleOf(item) }}</span>
               <span class="sys-active-phase">{{ phaseLabel(item.phase) }}</span>
             </div>
             <div class="sys-active-stats">
@@ -473,9 +558,47 @@ onBeforeUnmount(() => {
             </div>
             <div class="sys-active-speed">
               读 {{ formatSpeed(item.read_speed) }} · 写 {{ formatSpeed(item.write_speed) }}
-              <span class="sys-active-eta">· {{ item.paused ? '已暂停' : `剩余 ${etaOf(item)}` }}</span>
+              <span class="sys-active-eta">· {{ etaText(item) }}</span>
             </div>
             <div class="sys-active-file">当前文件：{{ item.current_file || '—' }}</div>
+            <div class="sys-active-actions" role="group" :aria-label="`${titleOf(item)} 操作`">
+              <template v-if="isBackup(item)">
+                <button
+                  type="button"
+                  class="task-action"
+                  :disabled="busy"
+                  :aria-label="`${item.paused ? '继续' : '暂停'}任务 ${nameOf(item.task_id)}`"
+                  :title="item.paused ? '继续' : '暂停'"
+                  @click.stop="togglePause(item)"
+                >
+                  <AppIcon :name="item.paused ? 'play' : 'clock'" :size="13" />
+                  <span>{{ item.paused ? '继续' : '暂停' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="task-action"
+                  :disabled="busy"
+                  :aria-label="`结束任务 ${nameOf(item.task_id)}`"
+                  title="结束任务"
+                  @click.stop="cancelActive(item)"
+                >
+                  <AppIcon name="stop" :size="13" />
+                  <span>结束任务</span>
+                </button>
+              </template>
+              <button
+                v-else
+                type="button"
+                class="task-action"
+                :disabled="busy || item.job_id === ''"
+                :aria-label="`结束${activeKindOf(item) === 'restore' ? '恢复' : '导出'}作业 ${titleOf(item)}`"
+                :title="item.job_id === '' ? '作业缺少编号，无法结束' : '结束任务'"
+                @click.stop="cancelActive(item)"
+              >
+                <AppIcon name="stop" :size="13" />
+                <span>结束任务</span>
+              </button>
+            </div>
           </article>
         </div>
       </section>
@@ -813,6 +936,54 @@ onBeforeUnmount(() => {
   color: var(--muted);
   font-size: 10.5px;
   word-break: break-all;
+}
+
+/* 操作按钮沿用任务列表的视觉语言（TaskList 的 .task-action），
+   因 scoped 样式不能跨组件复用，这里按同一 token 重新声明。 */
+.sys-active-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.task-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
+}
+
+.task-action:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.task-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.task-action:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-2);
+}
+
+.task-action:disabled {
+  color: #67676e;
+  cursor: not-allowed;
 }
 
 .sys-queue {

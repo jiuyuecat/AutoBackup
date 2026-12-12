@@ -133,8 +133,12 @@ type Options struct {
 	TaskID    string
 	TargetDir string
 	Conflict  string // overwrite|skip|rename；空=overwrite
-	Log       *logfile.Logger
-	Bus       *state.Bus
+	// Kind/JobID 写入 state.Active 供系统状态页区分作业类型；由恢复作业
+	// 管理器注入（"restore" + 作业 ID）。直接调用引擎时留空即可。
+	Kind  string
+	JobID string
+	Log   *logfile.Logger
+	Bus   *state.Bus
 }
 
 // Engine 是增量恢复引擎。只持有配置，不保存单次恢复状态，可被多个任务
@@ -142,6 +146,8 @@ type Options struct {
 type Engine struct {
 	indexDir  string
 	taskID    string
+	kind      string
+	jobID     string
 	targetDir string
 	conflict  string
 	log       *logfile.Logger
@@ -163,6 +169,8 @@ func New(opts Options) *Engine {
 	return &Engine{
 		indexDir:  opts.IndexDir,
 		taskID:    opts.TaskID,
+		kind:      opts.Kind,
+		jobID:     opts.JobID,
 		targetDir: opts.TargetDir,
 		conflict:  conflict,
 		log:       opts.Log,
@@ -263,6 +271,8 @@ func (e *Engine) prepare(ctx context.Context, req Request, task config.Task) (*r
 		db:              db,
 		fileSet:         fileSet,
 		taskID:          e.taskID,
+		kind:            e.kind,
+		jobID:           e.jobID,
 		root:            root,
 		conflict:        e.conflict,
 		caseInsensitive: fsutil.CaseInsensitiveFS(root),
@@ -447,6 +457,8 @@ type restoreRun struct {
 	db      *index.DB
 	fileSet *index.FileSet
 	taskID  string
+	kind    string
+	jobID   string
 
 	root     string
 	conflict string

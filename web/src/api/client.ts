@@ -148,7 +148,37 @@ export function normalizeActive(raw: unknown): ActiveProgress {
     output_path: textField(record, 'output_path'),
     started_at: textField(record, 'started_at'),
     paused: record.paused === true,
+    // kind/job_id 是恢复与导出作业新增字段；备份任务与旧后端缺失时补空串，
+    // 页面把空 kind 视作备份，避免因缺字段而无法操作。
+    kind: textField(record, 'kind'),
+    job_id: textField(record, 'job_id'),
   }
+}
+
+/** 运行中作业类型；空 kind 与未知值都按备份处理，与旧后端兼容。 */
+export type ActiveKind = 'backup' | 'restore' | 'export'
+
+export function activeKindOf(item: Pick<ActiveProgress, 'kind'>): ActiveKind {
+  const kind = item.kind ?? ''
+  return kind === 'restore' || kind === 'export' ? kind : 'backup'
+}
+
+/**
+ * 运行中卡片的展示名：备份任务保持任务名，恢复/导出加前缀以区分同一任务的
+ * 多种运行作业。base 为空时由调用方传入兜底文本。
+ */
+export function activeDisplayName(kind: ActiveKind, base: string): string {
+  if (kind === 'restore') return `恢复 · ${base}`
+  if (kind === 'export') return `导出 · ${base}`
+  return base
+}
+
+/**
+ * 运行中卡片的列表 key：同一任务可能同时有备份与恢复/导出作业，
+ * 只用 task_id 会重复，因此用 kind + job_id（备份回落 task_id）。
+ */
+export function activeKeyOf(item: ActiveProgress): string {
+  return `${activeKindOf(item)}:${item.job_id || item.task_id}`
 }
 
 /** 通知级别只接受 info/warn/error，其余按 info 处理，避免脏数据破坏样式。 */

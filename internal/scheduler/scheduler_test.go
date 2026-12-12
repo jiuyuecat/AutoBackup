@@ -986,3 +986,56 @@ func TestRefreshPicksUpNewTask(t *testing.T) {
 		t.Fatalf("下次运行时间 = %v, 期望 %v", next, want)
 	}
 }
+
+// ---------- 空闲状态与结束通知 ----------
+
+func TestBusyReflectsQueuedAndRunning(t *testing.T) {
+	scheduler := newQueueTestScheduler("a")
+	if scheduler.Busy() {
+		t.Fatal("空闲任务不应视为忙")
+	}
+	if !scheduler.Enqueue("a") {
+		t.Fatal("空闲任务应能入队")
+	}
+	if !scheduler.Busy() {
+		t.Fatal("排队中的任务应视为忙")
+	}
+	scheduler.mu.Lock()
+	scheduler.tasks["a"].status = statusRunning
+	scheduler.mu.Unlock()
+	if !scheduler.Busy() {
+		t.Fatal("运行中的任务应视为忙")
+	}
+	if !scheduler.Cancel("a") {
+		t.Fatal("取消运行中任务应成功")
+	}
+}
+
+func TestIdleNotifyFiresAfterRun(t *testing.T) {
+	clock := newFakeClock(at(2026, 12, 8, 10, 0))
+	store := newTestStore(t)
+	createTestTask(t, store, "a", true, "1h")
+
+	runner := newGateRunner()
+	scheduler := New(testOptions(store, clock, runner))
+	notified := make(chan struct{}, 8)
+	scheduler.SetIdleNotify(func() {
+		select {
+		case notified <- struct{}{}:
+		default:
+		}
+	})
+	startScheduler(t, scheduler)
+
+	receiveTask(t, runner.started, 3*time.Second, "a")
+	if !scheduler.Busy() {
+		t.Fatal("运行中的任务应视为忙")
+	}
+	close(runner.release)
+	select {
+	case <-notified:
+	case <-time.After(3 * time.Second):
+		t.Fatal("任务结束后应发出空闲通知")
+	}
+	waitFor(t, "任务回到空闲", 2*time.Second, func() bool { return !scheduler.Busy() })
+}

@@ -111,6 +111,11 @@ type Scheduler struct {
 	// bus 用于暴露任务级暂停状态到 /api/state.active[].paused；可为 nil，
 	// 由 app 初始化时通过 SetBus 注入，保持 New/Options 签名不变。
 	bus *state.Bus
+
+	// idleNotify 在每次运行结束、任务转回 idle 后调用，供 app 层判断是否
+	// 进入“全部空闲”并回收内存；可为 nil，由 SetIdleNotify 注入。
+	// 回调必须快速返回，不得阻塞运行协程。
+	idleNotify func()
 }
 
 // SetBus 注入状态总线，使任务级 Pause/Resume 能同步更新 Active.Paused。
@@ -119,6 +124,39 @@ func (s *Scheduler) SetBus(bus *state.Bus) {
 	s.mu.Lock()
 	s.bus = bus
 	s.mu.Unlock()
+}
+
+// SetIdleNotify 注入“一次运行结束”回调，供 app 层在全部作业空闲时回收内存。
+// 回调在运行协程收尾处调用，必须非阻塞；传 nil 取消通知。
+func (s *Scheduler) SetIdleNotify(fn func()) {
+	s.mu.Lock()
+	s.idleNotify = fn
+	s.mu.Unlock()
+}
+
+// Busy 报告是否有排队或运行中的任务。只读快照，供空闲回收判断使用。
+func (s *Scheduler) Busy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, entry := range s.tasks {
+		if entry == nil {
+			continue
+		}
+		if entry.status == statusQueued || entry.status == statusRunning {
+			return true
+		}
+	}
+	return false
+}
+
+// notifyIdle 在运行结束后非阻塞地通知空闲监控；回调由 app 注入。
+func (s *Scheduler) notifyIdle() {
+	s.mu.Lock()
+	fn := s.idleNotify
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // New 构造调度器，不做 IO。opts 非法时错误记录在内部，由 Start 返回。
@@ -353,6 +391,8 @@ func (s *Scheduler) Cancel(taskID string) bool {
 			s.logWarn("任务 %s 取消后重算下次运行时间失败: %v", taskID, nextErr)
 		}
 		s.logWarn("任务 %s 已从队列移除（取消）", taskID)
+		// 排队的任务同样计入 Busy；取消后可能已整体空闲，需通知检查。
+		s.notifyIdle()
 		return true
 	case statusRunning:
 		cancel := entry.cancel
@@ -753,6 +793,8 @@ func (s *Scheduler) run(job *runJob) {
 	default:
 		s.logError("任务 %s 运行失败: %v", task.ID, err)
 	}
+	// 状态已转回 idle，通知 app 层检查是否整体空闲；回调非阻塞。
+	s.notifyIdle()
 }
 
 // nextAfterRun 按规则计算运行结束后的下次运行时间。
