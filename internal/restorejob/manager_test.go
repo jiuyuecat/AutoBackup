@@ -984,3 +984,100 @@ func TestIdleNotifyAfterFinish(t *testing.T) {
 		t.Fatal("作业结束后应发出空闲通知")
 	}
 }
+
+// TestExportProgressReporterWritesExported 验证增量导出的进度回调实时写入
+// job.Exported（增量口径下 filesDone == result.Files），且带锁可读：
+// Get() 拿到的是与回调一致的快照；全量导出分支不写 job.Exported。
+func TestExportProgressReporterWritesExported(t *testing.T) {
+	h := restorejobNewHarness(t)
+	m := h.manager(Options{})
+	entry := &jobEntry{
+		job:  Job{ID: "job-incr", TaskID: "task", TaskType: config.TaskTypeIncremental, ExportZip: true, TargetDir: h.root},
+		task: config.Task{ID: "task", Type: config.TaskTypeIncremental},
+	}
+	m.jobs[entry.job.ID] = entry
+
+	report := m.exportProgressReporter(entry)
+	report(1, 3, 8, 23)
+	if got := entry.job.Exported; got != 1 {
+		t.Fatalf("job.Exported = %d，期望 1", got)
+	}
+	snap, ok := m.Get(entry.job.ID)
+	if !ok || snap.Exported != 1 {
+		t.Fatalf("Get().Exported = %d ok=%v，期望 1", snap.Exported, ok)
+	}
+	report(3, 3, 23, 23)
+	snap, _ = m.Get(entry.job.ID)
+	if snap.Exported != 3 {
+		t.Fatalf("终态 Get().Exported = %d，期望 3（与 result.Files 一致）", snap.Exported)
+	}
+
+	// 全量导出分支不写 Exported；finish 会保留终态 1。
+	full := &jobEntry{
+		job:  Job{ID: "job-full", TaskID: "task", TaskType: config.TaskTypeFull, ExportZip: true, TargetDir: h.root},
+		task: config.Task{ID: "task", Type: config.TaskTypeFull},
+	}
+	m.jobs[full.job.ID] = full
+	m.exportProgressReporter(full)(0, 1, 5, 10)
+	if full.job.Exported != 0 {
+		t.Fatalf("全量导出不应写 job.Exported，实际 %d", full.job.Exported)
+	}
+}
+
+// TestFinishExportWarningsNotDuplicated 验证导出作业的警告经 OnWarning 流式
+// 写入后，finish 以 result.warnings 为准替换：终态列表与流式列表逐条一致、
+// 数量不翻倍；非导出作业仍走 append 合并，不受影响。
+func TestFinishExportWarningsNotDuplicated(t *testing.T) {
+	h := restorejobNewHarness(t)
+	m := h.manager(Options{})
+	entry := &jobEntry{
+		job: Job{
+			ID: "job-export", TaskID: "task", TaskType: config.TaskTypeIncremental,
+			ExportZip: true, Status: StatusRunning,
+			Warnings: []string{},
+		},
+		task: config.Task{ID: "task", Type: config.TaskTypeIncremental},
+		done: make(chan struct{}),
+	}
+	m.jobs[entry.job.ID] = entry
+
+	streamed := []string{"警告 A", "另有 2 条警告未显示"}
+	entry.job.Warnings = append(entry.job.Warnings, streamed...)
+
+	ctx := context.Background()
+	result := restoreResult{
+		exported: 3,
+		warnings: []string{"警告 A", "另有 2 条警告未显示"},
+	}
+	m.finish(ctx, entry, result, nil)
+
+	done, ok := m.Get(entry.job.ID)
+	if !ok || done.Status != StatusDone {
+		t.Fatalf("finish 后状态 = %+v ok=%v", done, ok)
+	}
+	if len(done.Warnings) != len(streamed) {
+		t.Fatalf("finish 后 Warnings = %v（%d 条），期望 %d 条（不可翻倍）",
+			done.Warnings, len(done.Warnings), len(streamed))
+	}
+	for i := range streamed {
+		if done.Warnings[i] != streamed[i] {
+			t.Errorf("第 %d 条警告 = %q，期望 %q", i, done.Warnings[i], streamed[i])
+		}
+	}
+	if done.Exported != 3 {
+		t.Errorf("finish 后 Exported = %d，期望 3", done.Exported)
+	}
+
+	// 非导出作业仍为 append 语义：已有警告 + 新警告合并。
+	normal := &jobEntry{
+		job:  Job{ID: "job-restore", TaskID: "task", Status: StatusRunning, Warnings: []string{"旧警告"}},
+		task: config.Task{ID: "task", Type: config.TaskTypeIncremental},
+		done: make(chan struct{}),
+	}
+	m.jobs[normal.job.ID] = normal
+	m.finish(ctx, normal, restoreResult{warnings: []string{"新警告"}}, nil)
+	got, _ := m.Get(normal.job.ID)
+	if len(got.Warnings) != 2 || got.Warnings[0] != "旧警告" || got.Warnings[1] != "新警告" {
+		t.Fatalf("恢复作业 Warnings = %v，期望 [旧警告 新警告]", got.Warnings)
+	}
+}

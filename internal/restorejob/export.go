@@ -69,7 +69,14 @@ func (m *Manager) exportVersion(ctx context.Context, entry *jobEntry) (restoreRe
 
 		// 增量导出的总条目数只有引擎预检后才知道；通过回调把逐批进度上报到
 		// state.Active，避免状态页一直停在入口的 0/0、结束时突然拉满。
+		// 同一回调还实时写入 job.Exported（仅增量；全量导出的 done 恒为 0，
+		// 终态 1 由 finish 保留）。
 		onProgress := m.exportProgressReporter(entry)
+		onWarning := func(msg string) {
+			m.mu.Lock()
+			entry.job.Warnings = append(entry.job.Warnings, msg)
+			m.mu.Unlock()
+		}
 		result, exportErr := incrrestore.ExportZip(ctx, incrrestore.ExportOptions{
 			IndexDir:   entry.indexDirOr(m.dataDir),
 			TaskID:     entry.task.ID,
@@ -77,6 +84,7 @@ func (m *Manager) exportVersion(ctx context.Context, entry *jobEntry) (restoreRe
 			VersionID:  entry.versionID,
 			Log:        m.log,
 			OnProgress: onProgress,
+			OnWarning:  onWarning,
 		}, tmp)
 		syncErr := tmp.Sync()
 		closeErr := tmp.Close()
@@ -115,7 +123,11 @@ func (m *Manager) exportVersion(ctx context.Context, entry *jobEntry) (restoreRe
 // exportProgressReporter 返回一个把引擎进度回调转为 state.Active 上报的闭包。
 // 第一次回调强制上报，让真实总数立刻替换入口的 0/0；之后交给
 // reportExportActive 内部按 exportActiveInterval 节流，不重复限流。
+// 增量导出还把 filesDone 实时写入 job.Exported，供 UI 的“已导出文件”卡片
+// 实时展示；全量导出不写（其 progress 的 FilesDone 恒为 0，终态 1 由 finish 保留）。
+// 对 entry.job 的写入在 m.mu 内，与 Get()/copyProgress 的读取互斥。
 func (m *Manager) exportProgressReporter(entry *jobEntry) func(filesDone, filesTotal, bytesDone, bytesTotal int64) {
+	incremental := entry.task.Type == config.TaskTypeIncremental
 	first := true
 	return func(filesDone, filesTotal, bytesDone, bytesTotal int64) {
 		m.reportExportActive(entry, exportProgress{
@@ -125,6 +137,11 @@ func (m *Manager) exportProgressReporter(entry *jobEntry) func(filesDone, filesT
 			BytesDone:  bytesDone,
 		}, first)
 		first = false
+		if incremental {
+			m.mu.Lock()
+			entry.job.Exported = filesDone
+			m.mu.Unlock()
+		}
 	}
 }
 

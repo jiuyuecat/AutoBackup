@@ -561,3 +561,84 @@ func TestExportZipInvalidEntryNames(t *testing.T) {
 		}
 	}
 }
+
+// TestExportZipOnWarningCallback 验证 OnWarning：每条警告（含 flushSuppressed
+// 的截断汇总行）都按 result.Warnings 的顺序回调一次，内容与终态完全一致。
+func TestExportZipOnWarningCallback(t *testing.T) {
+	f := restoreNewFixture(t)
+	f.addEmptyFile("../evil.txt")
+	f.addFile("safe.txt", []byte("safe content"))
+	f.build()
+
+	var got []string
+	result, err := ExportZip(context.Background(), ExportOptions{
+		IndexDir:  f.indexDir,
+		TaskID:    f.task.ID,
+		TargetDir: f.volumeDir,
+		VersionID: f.filesetID,
+		OnWarning: func(msg string) { got = append(got, msg) },
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("导出失败: %v", err)
+	}
+	if len(result.Warnings) == 0 {
+		t.Fatal("期望至少一条警告")
+	}
+	if len(got) != len(result.Warnings) {
+		t.Fatalf("OnWarning 调用 %d 次，result.Warnings 有 %d 条", len(got), len(result.Warnings))
+	}
+	for i := range got {
+		if got[i] != result.Warnings[i] {
+			t.Errorf("第 %d 条回调 = %q，期望 %q", i, got[i], result.Warnings[i])
+		}
+	}
+}
+
+// TestExportZipOnWarningNilSafe 不传 OnWarning 时（浏览器下载路径）行为不变：
+// 警告仍进入 result.Warnings，导出不因 nil 回调出错。
+func TestExportZipOnWarningNilSafe(t *testing.T) {
+	f := restoreNewFixture(t)
+	f.addEmptyFile("../evil.txt")
+	f.addFile("safe.txt", []byte("safe content"))
+	f.build()
+
+	result, err := ExportZip(context.Background(), ExportOptions{
+		IndexDir:  f.indexDir,
+		TaskID:    f.task.ID,
+		TargetDir: f.volumeDir,
+		VersionID: f.filesetID,
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("不传 OnWarning 时导出失败: %v", err)
+	}
+	if !restoreWarningContains(result.Warnings, "非法") {
+		t.Errorf("Warnings = %v，期望包含非法路径告警", result.Warnings)
+	}
+}
+
+// TestExportZipOnWarningFlushSuppressed 验证被截断的警告不逐条回调，
+// 但末尾的汇总提示会通过 OnWarning 回调，与 result.Warnings 一一对应。
+func TestExportZipOnWarningFlushSuppressed(t *testing.T) {
+	run := &exportRun{
+		result:    ExportResult{Warnings: []string{}},
+		onWarning: func(string) {},
+	}
+	var got []string
+	run.onWarning = func(msg string) { got = append(got, msg) }
+	for i := 0; i < maxReportItems+7; i++ {
+		run.warnf("警告 %d", i)
+	}
+	if len(got) != maxReportItems {
+		t.Fatalf("截断前回调 %d 次，期望 %d", len(got), maxReportItems)
+	}
+	run.flushSuppressed()
+	if len(run.result.Warnings) != maxReportItems+1 {
+		t.Fatalf("Warnings = %d 条，期望 %d", len(run.result.Warnings), maxReportItems+1)
+	}
+	if len(got) != maxReportItems+1 {
+		t.Fatalf("flushSuppressed 后回调 %d 次，期望 %d", len(got), maxReportItems+1)
+	}
+	if got[len(got)-1] != run.result.Warnings[len(run.result.Warnings)-1] {
+		t.Errorf("汇总回调 = %q，期望 %q", got[len(got)-1], run.result.Warnings[len(run.result.Warnings)-1])
+	}
+}

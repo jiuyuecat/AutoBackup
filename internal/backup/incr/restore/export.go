@@ -48,6 +48,12 @@ type ExportOptions struct {
 	// ExportResult，保证单调不减。nil 时不回调，保持旧调用方行为不变。
 	OnProgress func(filesDone, filesTotal, bytesDone, bytesTotal int64)
 
+	// OnWarning 可选：每产生一条警告后回调其原文（含 flushSuppressed 在导出
+	// 末尾追加的截断汇总行）。回调与 ExportResult.Warnings 一一对应、顺序一致，
+	// 调用方可据此实时展示警告；终态以 result.Warnings 为准。nil 时不回调，
+	// 保持旧调用方（如浏览器下载路径）行为不变。
+	OnWarning func(msg string)
+
 	// queryHook 由本包测试注入块查询计数，生产路径恒为 nil。
 	queryHook func(kind string)
 }
@@ -129,8 +135,9 @@ type exportRun struct {
 	entries []index.FileLookup
 	blocks  *blockStore
 	// cache 缓存本次导出读取的块序列与块记录，生命周期与 run 相同。
-	cache  *blockQueryCache
-	result ExportResult
+	cache     *blockQueryCache
+	result    ExportResult
+	onWarning func(msg string)
 
 	// 进度上报：onProgress 为 nil 时全程不回调；filesTotal/bytesTotal 在预检
 	// 阶段按版本全部 file 条目统计，与 ExportResult 的 Files/Bytes 终态口径
@@ -214,6 +221,7 @@ func newExportRun(ctx context.Context, opts ExportOptions) (*exportRun, error) {
 		cache:      newBlockQueryCache(opts.queryHook),
 		result:     ExportResult{Warnings: []string{}},
 		onProgress: opts.OnProgress,
+		onWarning:  opts.OnWarning,
 		filesTotal: filesTotal,
 		bytesTotal: bytesTotal,
 	}, nil
@@ -769,8 +777,15 @@ func (r *exportRun) warnf(format string, args ...any) {
 		r.suppressedWarnings++
 		return
 	}
-	msg := fmt.Sprintf(format, args...)
+	r.emitWarning(fmt.Sprintf(format, args...))
+}
+
+// emitWarning 把一条警告写入结果并同步回调；回调与 Warnings 一一对应。
+func (r *exportRun) emitWarning(msg string) {
 	r.result.Warnings = append(r.result.Warnings, msg)
+	if r.onWarning != nil {
+		r.onWarning(msg)
+	}
 	if r.log != nil {
 		r.log.Warn("%s", msg)
 	}
@@ -781,9 +796,8 @@ func (r *exportRun) flushSuppressed() {
 	if r.suppressedWarnings == 0 {
 		return
 	}
-	r.result.Warnings = append(r.result.Warnings,
-		fmt.Sprintf("另有 %d 条警告未显示（仅保留前 %d 条，详见日志）",
-			r.suppressedWarnings, maxReportItems))
+	r.emitWarning(fmt.Sprintf("另有 %d 条警告未显示（仅保留前 %d 条，详见日志）",
+		r.suppressedWarnings, maxReportItems))
 	if r.log != nil {
 		r.log.Warn("导出警告过多：%d 条未进入报告（仅保留前 %d 条）",
 			r.suppressedWarnings, maxReportItems)

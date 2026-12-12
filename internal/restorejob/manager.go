@@ -594,7 +594,15 @@ func (m *Manager) finish(ctx context.Context, entry *jobEntry, result restoreRes
 		job.BytesTotal = job.BytesDone
 	}
 	if len(result.warnings) > 0 {
-		job.Warnings = append(job.Warnings, result.warnings...)
+		if job.ExportZip {
+			// 增量导出的每条警告已由 OnWarning 实时流式写入 job.Warnings，
+			// 且 result.warnings 就是引擎按同一顺序收集的终态列表（含末尾的
+			// 截断汇总行）。导出作业没有其他警告来源，因此以终态为准整体
+			// 替换，避免再次 append 造成翻倍；内容与条数与改动前完全一致。
+			job.Warnings = append([]string(nil), result.warnings...)
+		} else {
+			job.Warnings = append(job.Warnings, result.warnings...)
+		}
 	}
 	job.Status = status
 	job.Phase = string(status)
