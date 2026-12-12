@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -554,6 +556,68 @@ func TestSealPipelineRecordFailure(t *testing.T) {
 	}
 	if got := pipelineVolumeFiles(t, h.target, ".dblock.zip"); !equalStrings(got, firstVols) {
 		t.Fatalf("失败后旧卷文件被改动: %v -> %v", firstVols, got)
+	}
+	if got := pipelineQueryInt(t, h.dbPath(task.ID), "SELECT COUNT(*) FROM block"); got != firstBlocks {
+		t.Fatalf("失败后块行数变化: %d -> %d", firstBlocks, got)
+	}
+	if residue := pipelineTmpResidue(t, h.target, task.ID); len(residue) != 0 {
+		t.Fatalf("失败后临时文件残留: %v", residue)
+	}
+}
+
+// TestSealPipelineIndexWriteFailure 验证 dblock Seal 成功后 dindex 写入失败的
+// 分支：错误能上报、本次 dblock 被删除、旧卷不受影响、无临时文件残留。
+// 失败注入方式：worker 处理第一个封卷任务前把 dindex/ 目录改名为 dindex_bak/
+// 并在原位置放一个同名普通文件，使 WriteIndexVolume 的 EnsureLayout 失败。
+func TestSealPipelineIndexWriteFailure(t *testing.T) {
+	withChunkWorkers(t, 1, 1)
+
+	h := pipelineNewHarness(t)
+	task := h.task("seal-idx-fail")
+	task.Blocksize = 128 << 10
+	task.DblockSize = 256 << 10
+
+	// 初始版本（同步串行，避免 hook 影响）。
+	withSealAsync(t, false)
+	for i := 0; i < 4; i++ {
+		h.write(fmt.Sprintf("base%d.bin", i), pipelinePattern(200<<10, i))
+	}
+	h.mustRun(task)
+	firstBlocks := pipelineQueryInt(t, h.dbPath(task.ID), "SELECT COUNT(*) FROM block")
+	firstDBlocks := pipelineVolumeFiles(t, h.target, ".dblock.zip")
+
+	// 新增文件制造至少 1 次封卷。
+	for i := 0; i < 6; i++ {
+		h.write(fmt.Sprintf("new%d.bin", i), pipelinePattern(300<<10, i+20))
+	}
+
+	withSealAsync(t, true)
+	indexDir := filepath.Join(h.target, volume.DirIndexes)
+	var once sync.Once
+	sealWorkerHook = func(*sealCommitTask) {
+		once.Do(func() {
+			if err := os.Rename(indexDir, indexDir+"_bak"); err != nil {
+				t.Errorf("重命名 dindex 目录失败: %v", err)
+				return
+			}
+			if err := os.WriteFile(indexDir, []byte("blocked"), 0o644); err != nil {
+				t.Errorf("创建同名文件失败: %v", err)
+			}
+		})
+	}
+	t.Cleanup(func() { sealWorkerHook = nil })
+
+	res, err := h.run(task)
+	if err == nil || !strings.Contains(err.Error(), "创建卷子目录失败") {
+		t.Fatalf("期望 dindex 写入失败错误，实际 err=%v", err)
+	}
+	if res.NewVersion {
+		t.Fatal("失败的运行不应创建新版本")
+	}
+
+	// 本次新写的 dblock 已被删除；旧卷与块记录不变。
+	if got := pipelineVolumeFiles(t, h.target, ".dblock.zip"); !equalStrings(got, firstDBlocks) {
+		t.Fatalf("失败后 dblock 卷应回到初始状态: %v -> %v", firstDBlocks, got)
 	}
 	if got := pipelineQueryInt(t, h.dbPath(task.ID), "SELECT COUNT(*) FROM block"); got != firstBlocks {
 		t.Fatalf("失败后块行数变化: %d -> %d", firstBlocks, got)

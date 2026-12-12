@@ -605,6 +605,11 @@ func (r *run) doSealTask(task *sealCommitTask) {
 		return
 	}
 
+	// dblock 已原子改名，writer 进入 sealed 状态：此后各失败分支统一用
+	// Abort 兜底（sealed 时是 no-op），保证成功/失败路径的清理语义对称；
+	// 卷文件与 journal 仍由各分支精确清理，不依赖 Abort。
+	defer func() { _ = writer.Abort() }()
+
 	// dblock 已原子改名但尚未记账：先登记 pending，随后才写 dindex，保证
 	// 崩溃对账能精确清理“已落盘未记账”的卷。
 	r.journal.add(sealed.Name)
@@ -934,7 +939,14 @@ func (r *run) recordVolumesSnapshot(ctx context.Context, sealed, indexVol *volum
 		return nil, nil, err
 	}
 
+	// 先按输入顺序把“需要新插入的块”收集成一批，用单条多值 INSERT 写库，
+	// 再把返回的 ID 按原位置回填。块 ID 是 dlist/blocksetentry 的硬依赖，
+	// 顺序必须与逐条 InsertBlock 完全一致：批量插入按原顺序执行，AUTOINCREMENT
+	// 单调递增，因此第 j 个新块的 ID 与逐条版第 j 次插入相同。
+	// repoint 块只迁移 volume_id，不占新 ID，也不参与批插入。
 	blockIDs := make([]int64, len(blocks))
+	insertAt := make([]int, 0, len(blocks))
+	toInsert := make([]index.Block, 0, len(blocks))
 	for i, ref := range blocks {
 		// 卷缺失但块记录仍在：复用原块 ID，只把 volume_id 迁到本次新卷，
 		// 避免 (hash,size) 唯一约束冲突，同时修正旧 blockset 的块位置。
@@ -945,11 +957,15 @@ func (r *run) recordVolumesSnapshot(ctx context.Context, sealed, indexVol *volum
 			blockIDs[i] = existingID
 			continue
 		}
-		block := &index.Block{Hash: ref.Hash, Size: ref.Size, VolumeID: blockVolume.ID}
-		if err := tx.InsertBlock(ctx, block); err != nil {
-			return nil, nil, err
-		}
-		blockIDs[i] = block.ID
+		insertAt = append(insertAt, i)
+		toInsert = append(toInsert, index.Block{Hash: ref.Hash, Size: ref.Size, VolumeID: blockVolume.ID})
+	}
+	newIDs, err := tx.InsertBlocks(ctx, toInsert)
+	if err != nil {
+		return nil, nil, err
+	}
+	for j, pos := range insertAt {
+		blockIDs[pos] = newIDs[j]
 	}
 
 	if err := tx.InsertIndexBlockLink(ctx, indexVolume.ID, blockVolume.ID); err != nil {

@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"autobackup/internal/config"
 	"autobackup/internal/repairjob"
 	"autobackup/internal/state"
+	"autobackup/internal/util"
 )
 
 func newRepairWebStore(t *testing.T) *config.Store {
@@ -86,6 +88,33 @@ func TestRepairSubmitInternalError(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), "缺少数据目录") {
 		t.Fatalf("响应泄露了内部错误细节: %s", rec.Body.String())
+	}
+}
+
+// TestIsInternalErrorUsesTypeNotText 验证 400/500 分类基于类型标记：文案里
+// 不含任何旧兜底关键词时，util.MarkInternal / statusError(500) 仍判为内部错误；
+// 4xx 状态化错误仍保留原文。
+func TestIsInternalErrorUsesTypeNotText(t *testing.T) {
+	if isInternalError(nil) {
+		t.Fatal("nil 不应判为内部错误")
+	}
+	if !isInternalError(util.MarkInternal(errors.New("whatever wording"))) {
+		t.Fatal("util.MarkInternal 标记的错误应判为内部错误")
+	}
+	if !isInternalError(newInternalError(errors.New("cause"), "固定文案")) {
+		t.Fatal("500 的 statusError 应判为内部错误")
+	}
+	if isInternalError(newBadRequest("参数无效")) {
+		t.Fatal("400 的 statusError 不应判为内部错误")
+	}
+
+	rec := httptest.NewRecorder()
+	writeStatusError(rec, httptest.NewRequest(http.MethodGet, "/api/x", nil), newBadRequest("参数 %q 无效", "x"))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d，期望 400", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `参数 \"x\" 无效`) {
+		t.Fatalf("400 响应应保留原文: %s", rec.Body.String())
 	}
 }
 

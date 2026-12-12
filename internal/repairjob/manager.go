@@ -20,6 +20,7 @@ import (
 	"autobackup/internal/logfile"
 	"autobackup/internal/scheduler"
 	"autobackup/internal/state"
+	"autobackup/internal/util"
 )
 
 const (
@@ -43,18 +44,18 @@ var (
 	ErrRestoreJobActive = errors.New("该任务有恢复/导出作业在排队或运行中，暂不能校验修复")
 )
 
-// restoreJobActiveError 是校验修复提交与恢复作业冲突时的错误。Web 层只把
+// repairConflictError 是校验修复提交与恢复作业冲突时的错误。Web 层只把
 // ErrTaskBusy 映射为 409；这里同时匹配 ErrRestoreJobActive 与 ErrTaskBusy，
 // 保留准确文案且不需要扩大 web 层改动。
-type restoreJobActiveError struct {
+type repairConflictError struct {
 	taskID string
 }
 
-func (e *restoreJobActiveError) Error() string {
+func (e *repairConflictError) Error() string {
 	return fmt.Sprintf("任务 %s 有恢复/导出作业正在排队或运行，暂不能校验修复", e.taskID)
 }
 
-func (e *restoreJobActiveError) Is(target error) bool {
+func (e *repairConflictError) Is(target error) bool {
 	return target == ErrRestoreJobActive || target == ErrTaskBusy
 }
 
@@ -269,7 +270,7 @@ func (m *Manager) SubmitRequest(req SubmitRequest) (*Job, error) {
 	entry.allowDList = req.AllowDList
 	entry.reuseVerifyPlan = req.ReuseVerifyPlan && mode == ModeRepair
 	if m.restoreActive != nil && m.restoreActive(entry.job.TaskID) {
-		return nil, &restoreJobActiveError{taskID: entry.job.TaskID}
+		return nil, &repairConflictError{taskID: entry.job.TaskID}
 	}
 
 	if mode == ModeCleanup {
@@ -321,7 +322,7 @@ func (m *Manager) SubmitRequest(req SubmitRequest) (*Job, error) {
 	if m.coordinator != nil {
 		if !m.coordinator.TryBegin(entry.job.TaskID, coordinatorKindRepair) {
 			m.mu.Unlock()
-			return nil, &restoreJobActiveError{taskID: entry.job.TaskID}
+			return nil, &repairConflictError{taskID: entry.job.TaskID}
 		}
 		entry.coordHeld = true
 	}
@@ -392,13 +393,14 @@ func (m *Manager) Cancel(jobID string) bool {
 	}
 }
 
-// buildEntry 读取并校验任务，构造待入队作业。
+// buildEntry 读取并校验任务，构造待入队作业。管理器配置/存储故障用
+// util.MarkInternal 打标，Web 层据此返回 500 而不是依赖错误文案。
 func (m *Manager) buildEntry(taskID string, mode Mode, names, others []string, cleanupMode orphan.CleanupMode) (*jobEntry, error) {
 	if strings.TrimSpace(m.dataDir) == "" {
-		return nil, errors.New("校验/修复管理器缺少数据目录")
+		return nil, util.MarkInternal(errors.New("校验/修复管理器缺少数据目录"))
 	}
 	if m.store == nil {
-		return nil, errors.New("任务存储未配置")
+		return nil, util.MarkInternal(errors.New("任务存储未配置"))
 	}
 
 	taskID = strings.TrimSpace(taskID)
@@ -411,7 +413,7 @@ func (m *Manager) buildEntry(taskID string, mode Mode, names, others []string, c
 		if errors.Is(err, config.ErrNotFound) {
 			return nil, fmt.Errorf("任务 %q 不存在: %w", taskID, config.ErrNotFound)
 		}
-		return nil, fmt.Errorf("读取任务 %q 失败: %w", taskID, err)
+		return nil, util.MarkInternal(fmt.Errorf("读取任务 %q 失败: %w", taskID, err))
 	}
 	if task.Type != config.TaskTypeIncremental {
 		return nil, fmt.Errorf("%w：任务 %s 的类型为 %s", ErrUnsupportedTask, task.ID, task.Type)

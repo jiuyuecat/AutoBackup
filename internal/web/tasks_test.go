@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -981,6 +982,47 @@ func TestTaskNextRunFromScheduler(t *testing.T) {
 	}
 	if got.Status != "idle" {
 		t.Errorf("status = %q，期望 idle", got.Status)
+	}
+}
+
+// TestIsUniqueConstraintUsesDriverCode 验证唯一约束识别基于驱动错误码而非文案：
+// config 层用 %w 包装后仍能 errors.As 到 Code()，文案不含 "unique constraint"
+// 也照样识别。
+func TestIsUniqueConstraintUsesDriverCode(t *testing.T) {
+	store, err := config.Open(filepath.Join(t.TempDir(), "backupd.db"))
+	if err != nil {
+		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	task := config.Task{
+		ID:           "dup",
+		Name:         "dup",
+		Type:         config.TaskTypeFull,
+		SourcePath:   t.TempDir(),
+		TargetPath:   t.TempDir(),
+		Schedule:     "02:00",
+		ScheduleDays: "all",
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	ctx := context.Background()
+	if err := store.CreateTask(ctx, &task); err != nil {
+		t.Fatalf("首次创建任务失败: %v", err)
+	}
+	err = store.CreateTask(ctx, &task)
+	if err == nil {
+		t.Fatal("重复创建任务应失败")
+	}
+	if !isUniqueConstraint(err) {
+		t.Fatalf("驱动唯一约束错误未被识别: %v", err)
+	}
+	if isUniqueConstraint(errors.New("some other failure")) {
+		t.Fatal("非唯一约束错误被误判")
+	}
+	if isUniqueConstraint(nil) {
+		t.Fatal("nil 错误被误判为唯一约束")
 	}
 }
 

@@ -17,6 +17,14 @@ import (
 )
 
 const (
+	// sqliteConstraintPrimaryKey / sqliteConstraintUnique 是 modernc.org/sqlite
+	// 的扩展结果码（SQLITE_CONSTRAINT_PRIMARYKEY=1555、SQLITE_CONSTRAINT_UNIQUE=2067）。
+	// 不 import 驱动包，避免 web 层依赖数据库实现；这里只按接口取 Code()。
+	sqliteConstraintPrimaryKey = 1555
+	sqliteConstraintUnique     = 2067
+)
+
+const (
 	// maxBodyBytes 是写接口请求体上限，避免异常客户端占用内存。
 	maxBodyBytes = 1 << 20
 	// 日志查询的默认/最大条数。
@@ -268,7 +276,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request, id string) {
 	task, err := s.store.GetTask(r.Context(), id)
 	if err != nil {
-		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
 	dto, err := s.taskDTO(r.Context(), task)
@@ -354,7 +362,7 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
 	existing, err := s.store.GetTask(ctx, id)
 	if err != nil {
-		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
 
@@ -412,7 +420,7 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	task, err := s.store.GetTask(r.Context(), id)
 	if err != nil {
-		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
 
@@ -451,7 +459,7 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request, id string) {
 		}
 	}
 	if err := s.store.DeleteTask(r.Context(), id); err != nil {
-		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
 	s.filesCache.invalidateTask(id)
@@ -526,7 +534,7 @@ func (s *Server) taskRun(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	if _, err := s.store.GetTask(r.Context(), id); err != nil {
-		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
 	if s.sched == nil {
@@ -551,7 +559,7 @@ func (s *Server) taskCancel(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	if _, err := s.store.GetTask(r.Context(), id); err != nil {
-		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
 	if s.sched == nil {
@@ -576,7 +584,7 @@ func (s *Server) taskPause(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	if _, err := s.store.GetTask(r.Context(), id); err != nil {
-		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
 	if s.sched == nil {
@@ -601,7 +609,7 @@ func (s *Server) taskResume(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	if _, err := s.store.GetTask(r.Context(), id); err != nil {
-		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
 	if s.sched == nil {
@@ -774,16 +782,6 @@ func (s *Server) runningOrQueued(id string) bool {
 	default:
 		return false
 	}
-}
-
-// writeStoreError 把存储错误映射为可读 JSON：ErrNotFound 为 404，其余为 500，
-// 不把底层 SQL 错误暴露给客户端。
-func (s *Server) writeStoreError(w http.ResponseWriter, r *http.Request, err error, notFoundMsg string) {
-	if errors.Is(err, config.ErrNotFound) {
-		writeError(w, r, http.StatusNotFound, notFoundMsg)
-		return
-	}
-	writeInternalError(w, r, "读取任务失败", err, "读取任务失败")
 }
 
 // taskDTO 把数据库任务与调度器/task_state 信息合并为 API 表示。
@@ -985,6 +983,24 @@ func formatElapsed(ms int64) string {
 	return fmt.Sprintf("%.1fs", d.Seconds())
 }
 
+// isUniqueConstraint 判断错误是否来自唯一约束冲突（任务 ID 已存在）。
+//
+// modernc.org/sqlite 的错误类型暴露 Code() 扩展结果码：
+// SQLITE_CONSTRAINT_PRIMARYKEY(1555) / SQLITE_CONSTRAINT_UNIQUE(2067)。
+// config 包用 %w 包装，所以用 errors.As 沿错误链查找。这里只依赖
+// `Code() int` 接口，避免 web 层 import 具体数据库驱动；若错误链没有该接口，
+// 退回文案匹配（集中在此函数，勿在别处复制）。
 func isUniqueConstraint(err error) bool {
-	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unique constraint")
+	if err == nil {
+		return false
+	}
+	var coder interface{ Code() int }
+	if errors.As(err, &coder) {
+		switch coder.Code() {
+		case sqliteConstraintPrimaryKey, sqliteConstraintUnique:
+			return true
+		}
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "unique constraint")
 }

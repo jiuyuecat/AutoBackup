@@ -11,6 +11,7 @@ import type {
   ActiveProgress,
   CustomSourceInfo,
   LogEntry,
+  Notice,
   OrphanItem,
   OrphanReport,
   RepairJob,
@@ -52,6 +53,8 @@ const timers = new Map<string, MockTimer>()
 const sseClients = new Set<ServerResponse>()
 const logBuffer: LogEntry[] = []
 const warningBuffer: string[] = []
+// 完整通知列表：与真实后端一致，含 info（正常摘要）/warn/error 三级。
+const noticeBuffer: Notice[] = []
 const mockSettings: Record<string, string> = {
   'web.host': '0.0.0.0',
   'web.port': '8234',
@@ -219,9 +222,11 @@ function stateSnapshot(): StateSnapshot {
     active: [...activeTasks.values()].map((item) => ({ ...item })),
     logs: logBuffer.map((entry) => ({ ...entry })),
     warnings: [...warningBuffer],
+    notices: noticeBuffer.map((notice) => ({ ...notice })),
     message,
     error_count: errorCount,
-    warning_count: warningBuffer.length,
+    // 与真实后端一致：warning_count 只统计 warn/error，info 摘要不计。
+    warning_count: noticeBuffer.filter((notice) => notice.level !== 'info').length,
   }
 }
 
@@ -313,6 +318,14 @@ function seed(): void {
     }),
   )
   warningBuffer.push('photos: 跳过 1 个被占用的文件（示例警告）')
+  // 分级通知示例：一条正常完成摘要（info）+ 一条警告（warn）。
+  noticeBuffer.push(
+    {
+      text: '[dfk] 完成 — 1200 files, 用时 1.2m, D:\\backup\\dfk_20261208_020000.zip',
+      level: 'info',
+    },
+    { text: 'photos: 跳过 1 个被占用的文件（示例警告）', level: 'warn' },
+  )
   logBuffer.push(
     { time: '02:00:00', level: 'INFO', msg: '[dfk] 完成 — 1200 files, 用时 1.2m, D:\\backup\\dfk_20261208_020000.zip' },
     { time: '02:00:01', level: 'INFO', msg: '[photos] 版本 v3 完成，新增 42 个块' },
@@ -881,6 +894,8 @@ function finishRun(id: string, cancelled: boolean): void {
     ? `[${id}] 已取消`
     : `[${id}] 完成 — ${filesTotal} files, 用时 0.2m, ${output}`
   message = text
+  // 与真实后端一致：结束摘要作为 info（取消时 warn）通知进入通知列表。
+  noticeBuffer.push({ text, level: cancelled ? 'warn' : 'info' })
 
   appendLog(cancelled ? 'WARN' : 'INFO', text)
 }
@@ -1273,6 +1288,31 @@ function buildTask(
   }
 }
 
+/**
+ * 与真实后端 normalizeTaskDefaults 对齐：YAML 导入允许省略字段，
+ * 校验前先补默认值（压缩级别、块参数、schedule_days），否则必填校验会误报。
+ */
+function normalizeImportDefaults(entry: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...entry }
+  const type = str(out.type)
+  // YAML 省略的字段在 Go 里是零值；这里补同样的零值语义，避免必填校验误报。
+  if (out.depth === undefined) out.depth = 0
+  if (out.keep_count === undefined) out.keep_count = 0
+  if (out.keep_versions === undefined) out.keep_versions = 0
+  if (str(out.schedule_days).trim() === '') out.schedule_days = 'all'
+  if (num(out.compression_level, 0) === 0) out.compression_level = 6
+  if (type === 'full') {
+    out.blocksize = MiB
+    out.dblock_size = 50 * MiB
+    out.keep_versions = 0
+    out.keep_time = ''
+  } else if (type === 'incremental') {
+    if (num(out.blocksize, 0) === 0) out.blocksize = MiB
+    if (num(out.dblock_size, 0) === 0) out.dblock_size = 50 * MiB
+  }
+  return out
+}
+
 function sendJSON(res: ServerResponse, status: number, body: unknown): void {
   if (res.headersSent) return
   const data = JSON.stringify(body)
@@ -1291,7 +1331,7 @@ function sendError(
   sendJSON(res, status, { ok: false, error, ...extra })
 }
 
-async function readJSON(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readText(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
@@ -1300,8 +1340,11 @@ async function readJSON(req: IncomingMessage): Promise<Record<string, unknown>> 
     if (size > 1_000_000) throw new BadRequest('请求体过大')
     chunks.push(buf)
   }
-  if (chunks.length === 0) return {}
-  const text = Buffer.concat(chunks).toString('utf8').trim()
+  return Buffer.concat(chunks).toString('utf8').trim()
+}
+
+async function readJSON(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const text = await readText(req)
   if (text === '') return {}
   let parsed: unknown
   try {
@@ -1313,6 +1356,36 @@ async function readJSON(req: IncomingMessage): Promise<Record<string, unknown>> 
     throw new BadRequest('请求体必须是 JSON 对象')
   }
   return parsed as Record<string, unknown>
+}
+
+/**
+ * 与真实 GET /api/config/export 对应的配置文档。
+ * mock 没有 YAML 编解码器，输出 JSON 文档（JSON 是 YAML 1.2 的子集，仍是合法 YAML），
+ * 同时 import 也只解析该格式；真实后端负责完整 YAML 语义。
+ */
+function configExportDocument(): { version: number; tasks: Record<string, unknown>[] } {
+  return {
+    version: 1,
+    tasks: orderedTasks().map((task) => ({
+      id: task.id,
+      name: task.name,
+      type: task.type,
+      enabled: task.enabled,
+      source_path: task.source_path,
+      target_path: task.target_path,
+      depth: task.depth,
+      schedule: task.schedule,
+      schedule_days: task.schedule_days,
+      compression_level: task.compression_level,
+      auto_delete: task.auto_delete,
+      keep_count: task.keep_count,
+      keep_versions: task.keep_versions,
+      keep_time: task.keep_time,
+      blocksize: task.blocksize,
+      dblock_size: task.dblock_size,
+      filters: task.filters.map((filter) => ({ kind: filter.kind, pattern: filter.pattern })),
+    })),
+  }
 }
 
 function handleEvents(req: IncomingMessage, res: ServerResponse): void {
@@ -1372,6 +1445,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       return
     }
     warningBuffer.length = 0
+    noticeBuffer.length = 0
     message = ''
     errorCount = 0
     broadcast()
@@ -1444,6 +1518,72 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       settings: { ...mockSettings },
       restart_required: false,
     })
+    return
+  }
+
+  if (path === '/api/config/export') {
+    if (method !== 'GET') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const body = JSON.stringify(configExportDocument(), null, 2) + '\n'
+    res.statusCode = 200
+    res.setHeader('Content-Type', 'application/yaml; charset=utf-8')
+    res.setHeader('Content-Disposition', 'attachment; filename="autobackup-tasks.yaml"')
+    res.setHeader('Cache-Control', 'no-store')
+    res.setHeader('Content-Length', String(Buffer.byteLength(body)))
+    res.end(body)
+    return
+  }
+
+  if (path === '/api/config/import') {
+    if (method !== 'POST') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    let doc: Record<string, unknown>
+    try {
+      doc = await readJSON(req)
+    } catch (err) {
+      sendError(res, 400, `配置解析失败: ${err instanceof Error ? err.message : '未知错误'}`)
+      return
+    }
+    if (num(doc.version, 0) !== 1) {
+      sendError(res, 400, 'YAML 版本必须为 1')
+      return
+    }
+    const items = Array.isArray(doc.tasks) ? doc.tasks : []
+    if (items.length === 0) {
+      sendError(res, 400, 'YAML 中没有任务')
+      return
+    }
+    const imported: Array<{ id: string; action: 'created' | 'updated' }> = []
+    const errors: Array<{ id: string; error: string }> = []
+    for (const raw of items) {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+        errors.push({ id: '', error: '任务条目必须是对象' })
+        continue
+      }
+      const entry = normalizeImportDefaults(raw as Record<string, unknown>)
+      const id = str(entry.id).trim()
+      const issue = validate(entry, id, true)
+      if (issue !== null) {
+        errors.push({ id, error: issue.error })
+        continue
+      }
+      const existing = tasks.get(id)
+      const task = buildTask(entry, id, existing)
+      if (existing === undefined) {
+        task.sort_order = nextSortOrder()
+        tasks.set(id, task)
+        imported.push({ id, action: 'created' })
+      } else {
+        tasks.set(id, task)
+        imported.push({ id, action: 'updated' })
+      }
+    }
+    appendLog('INFO', `配置导入完成：成功 ${imported.length} 个，失败 ${errors.length} 个`)
+    sendJSON(res, 200, { ok: true, imported, errors })
     return
   }
 
@@ -1808,6 +1948,59 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       return
     }
     sendJSON(res, 202, { ok: true, job: completedRebuildJob(id) })
+    return
+  }
+
+  const versionDeleteMatch = /^\/api\/tasks\/([^/]+)\/versions\/([^/]+)\/delete$/.exec(path)
+  if (versionDeleteMatch !== null) {
+    if (method !== 'POST') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const id = decodeID(versionDeleteMatch[1])
+    const rawVid = decodeID(versionDeleteMatch[2])
+    const task = tasks.get(id)
+    if (task === undefined) {
+      sendError(res, 404, '任务不存在')
+      return
+    }
+    if (task.type !== 'incremental') {
+      sendError(res, 400, `任务 ${task.id} 的类型是 "${task.type}"，只有增量任务支持删除版本`)
+      return
+    }
+    const versionID = Math.trunc(Number(rawVid))
+    if (!Number.isInteger(versionID) || versionID <= 0) {
+      sendError(res, 400, '版本 ID 必须是正整数')
+      return
+    }
+    if (isRunning(task.status)) {
+      sendError(res, 409, '任务正在运行或排队中，无法删除版本')
+      return
+    }
+    const versions = versionsByTask.get(id) ?? []
+    const target = versions.find(
+      (item): item is Extract<RestoreVersion, { kind: 'incremental' }> =>
+        item.kind === 'incremental' && item.id === versionID,
+    )
+    if (target === undefined) {
+      sendError(res, 404, `版本 ${versionID} 不存在`)
+      return
+    }
+    const latestID = Math.max(
+      ...versions.flatMap((item) => (item.kind === 'incremental' ? [item.id] : [])),
+    )
+    // 最新版本是默认恢复目标，与真实后端 retention.ErrLatestVersion 语义一致。
+    if (versionID === latestID) {
+      sendError(res, 409, '不能删除最新版本')
+      return
+    }
+    versionsByTask.set(
+      id,
+      versions.filter((item) => item.kind !== 'incremental' || item.id !== versionID),
+    )
+    filesByTaskVersion.delete(`incremental:${versionID}`)
+    appendLog('INFO', `[${id}] 版本 v${versionID} 已删除`)
+    sendJSON(res, 200, { ok: true })
     return
   }
 

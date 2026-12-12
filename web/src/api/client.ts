@@ -10,6 +10,7 @@ import type {
   LogEntry,
   LogPage,
   LogQuery,
+  Notice,
   OrphanItem,
   OrphanReport,
   OrphanType,
@@ -132,7 +133,7 @@ function asArray<T>(value: unknown): T[] {
  * 单条运行中任务归一化：started_at 缺失时填空串，前端 ETA 会据此显示“计算中”。
  * 其余字段按空值/0 处理，避免旧后端或 mock 缺字段导致页面崩溃。
  */
-function normalizeActive(raw: unknown): ActiveProgress {
+export function normalizeActive(raw: unknown): ActiveProgress {
   const record = asRecord(raw)
   return {
     task_id: textField(record, 'task_id'),
@@ -150,6 +151,18 @@ function normalizeActive(raw: unknown): ActiveProgress {
   }
 }
 
+/** 通知级别只接受 info/warn/error，其余按 info 处理，避免脏数据破坏样式。 */
+function normalizeNotice(raw: unknown): Notice | null {
+  const record = asRecord(raw)
+  const text = textField(record, 'text')
+  if (text === '') return null
+  const level = record.level
+  return {
+    text,
+    level: level === 'warn' || level === 'error' ? level : 'info',
+  }
+}
+
 /** /api/state 返回裸快照；字段缺失时按空值/0 处理，避免页面崩溃。 */
 export function normalizeSnapshot(raw: unknown): StateSnapshot {
   const record = raw !== null && typeof raw === 'object' ? (raw as Partial<StateSnapshot>) : {}
@@ -158,13 +171,17 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
     active: asArray<unknown>(record.active).map(normalizeActive),
     logs: asArray(record.logs),
     warnings: asArray(record.warnings),
+    notices: asArray<unknown>(record.notices)
+      .map(normalizeNotice)
+      .filter((notice): notice is Notice => notice !== null),
     message: typeof record.message === 'string' ? record.message : '',
     error_count: Number(record.error_count) || 0,
     warning_count: Number(record.warning_count) || 0,
   }
 }
 
-function normalizeTask(raw: TaskDTO): TaskDTO {
+/** 任务列表行归一化：filters/schedule_days 缺失时补默认值。 */
+export function normalizeTask(raw: TaskDTO): TaskDTO {
   return {
     ...raw,
     filters: Array.isArray(raw.filters) ? raw.filters : [],
@@ -255,7 +272,7 @@ export async function resumeTask(id: string): Promise<void> {
   await request<{ ok: true }>(`/tasks/${encodeURIComponent(id)}/resume`, { method: 'POST' })
 }
 
-function normalizeLogEntry(raw: unknown): LogEntry | null {
+export function normalizeLogEntry(raw: unknown): LogEntry | null {
   const record = asRecord(raw)
   const time = textField(record, 'time')
   const msg = textField(record, 'msg')
@@ -321,7 +338,7 @@ function stringArrayField(record: Record<string, unknown>, key: string): string[
   return value.filter((item): item is string => typeof item === 'string' && item !== '')
 }
 
-function normalizeVersion(raw: unknown): RestoreVersion | null {
+export function normalizeVersion(raw: unknown): RestoreVersion | null {
   const record = asRecord(raw)
   if (record.kind === 'incremental') {
     const id = numberField(record, 'id')
@@ -894,7 +911,7 @@ export async function updateSettings(
 
 // ---- 任务配置 YAML 导入导出 ----
 
-function normalizeImportResult(raw: unknown): ConfigImportResult {
+export function normalizeImportResult(raw: unknown): ConfigImportResult {
   const record = asRecord(raw)
   const imported: ConfigImportItem[] = Array.isArray(record.imported)
     ? record.imported.flatMap((item) => {

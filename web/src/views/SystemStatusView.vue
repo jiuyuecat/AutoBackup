@@ -1,15 +1,14 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import StatusChart from '../components/StatusChart.vue'
 import type { IconName } from '../components/icons'
 import { fetchSystemStatus } from '../api/client'
 import type { ActiveProgress, SystemHistoryPoint, SystemStatus } from '../api/types'
+import { useETA } from '../composables/useETA'
 import { messageOf, useAppStore } from '../stores/app'
 import {
-  estimateETA,
   formatBytes,
-  formatCoarseETA,
   formatSpeed,
   phaseLabel,
   progressPercent,
@@ -73,6 +72,12 @@ const loadError = ref('')
 let timer: number | undefined
 let disposed = false
 let inFlight = false
+/**
+ * 历史回填策略：服务端保留最近 5 分钟采样，但每秒都用响应整体覆盖会让 4 张
+ * 图表的 paths computed 每帧全量重算。因此只在首帧与断线重连后用服务端历史
+ * 回填，其余时间保留本地增量采样（每秒追加一个点）。
+ */
+let historyNeedsReset = true
 
 const maxGapMs = REFRESH_MS * 5
 
@@ -258,18 +263,19 @@ function percentOf(item: ActiveProgress): number {
   return progressPercent(item.bytes_done, item.bytes_total)
 }
 
-/** 与主页任务列表共用同一套累积平均 ETA；started_at 缺失时显示“计算中”。 */
+/** 与主页任务列表共用同一个 ETA 缓存：暂停时统一显示“已暂停”。 */
+const etaCache = useETA()
+
 function etaOf(item: ActiveProgress): string {
-  const seconds = estimateETA(
-    item.started_at,
-    item.bytes_done,
-    item.bytes_total,
-    item.files_done,
-    item.files_total,
-    Date.now(),
-  )
-  return seconds === null ? '计算中' : formatCoarseETA(seconds)
+  return etaCache.etaOf(item)
 }
+
+// 任务结束后清掉共享缓存中的旧值，下次启动从零开始。
+watch(
+  () => activeTasks.value.map((item) => item.task_id),
+  (ids) => etaCache.prune(ids),
+  { immediate: true },
+)
 
 function filesDone(item: ActiveProgress): number {
   return Number(item.files_done) || 0
@@ -324,6 +330,39 @@ function historyPointOf(point: SystemHistoryPoint): HistorySample {
   }
 }
 
+/**
+ * 用当前 /api/system 响应生成一个本地采样点。
+ * 磁盘读写速度不在 SystemStatus 里，取 SSE 快照中运行任务的速度合计，
+ * 与下方“当前”指标同源。
+ */
+function localSampleOf(data: SystemStatus): HistorySample {
+  return {
+    time: Date.now(),
+    machineCpu: clamp01(data.cpu_usage),
+    processCpu: clamp01(data.process_cpu_usage),
+    processMemory: data.process_memory > 0 ? data.process_memory : null,
+    heapAlloc: data.heap_alloc > 0 ? data.heap_alloc : null,
+    readSpeed: currentReadSpeed.value,
+    writeSpeed: currentWriteSpeed.value,
+    networkRx: Number.isFinite(data.network_rx_speed) ? data.network_rx_speed : null,
+    networkTx: Number.isFinite(data.network_tx_speed) ? data.network_tx_speed : null,
+  }
+}
+
+/** 保留 5 分钟窗口 + 一点余量，避免数组无限增长。 */
+function appendHistory(sample: HistorySample): void {
+  const list = history.value
+  const last = list.length > 0 ? list[list.length - 1] : null
+  // 服务端回填的最后一点与浏览器时钟可能有偏差；保证时间单调递增，
+  // 否则同一时刻的样本会被图表当成重复点或被后续逻辑丢弃。
+  const time = last !== null ? Math.max(sample.time, last.time + 1) : sample.time
+  list.push({ ...sample, time })
+  const cutoff = time - historyWindowMs - REFRESH_MS * 10
+  let drop = 0
+  while (drop < list.length && list[drop].time < cutoff) drop += 1
+  if (drop > 0) list.splice(0, drop)
+}
+
 async function loadStatus(): Promise<void> {
   if (inFlight) return
   inFlight = true
@@ -332,18 +371,33 @@ async function loadStatus(): Promise<void> {
     if (disposed) return
     status.value = data
     loadError.value = ''
-    // 服务端每秒采样并保留最近 5 分钟：切到后台、刷新页面或重新打开网页后，
-    // 直接用完整历史回填图表，不再依赖浏览器定时器是否被节流。
-    history.value = data.history.map(historyPointOf)
+    if (historyNeedsReset) {
+      // 首帧、重新挂载或断线重连：用服务端完整历史回填，立刻出图。
+      history.value = data.history.map(historyPointOf)
+      historyNeedsReset = false
+    } else {
+      // 平时只追加本地采样，不整体覆盖；图表 computed 只随数组增长重算。
+      appendHistory(localSampleOf(data))
+    }
   } catch (err) {
     if (!disposed) {
-      // 保留上一次采样，同时明确提示数据已停止更新。
+      // 保留上一次采样，同时明确提示数据已停止更新；下次成功时重新回填历史。
       loadError.value = messageOf(err)
+      historyNeedsReset = true
     }
   } finally {
     inFlight = false
   }
 }
+
+// SSE 断线后恢复时服务端历史更完整，标记为需要重新回填；首次 connecting→sse
+// 不算重连（挂载时的首帧已经回填过）。
+watch(
+  () => store.connection,
+  (next, prev) => {
+    if (next === 'sse' && (prev === 'offline' || prev === 'poll')) historyNeedsReset = true
+  },
+)
 
 onMounted(() => {
   void loadStatus()
@@ -419,7 +473,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="sys-active-speed">
               读 {{ formatSpeed(item.read_speed) }} · 写 {{ formatSpeed(item.write_speed) }}
-              <span class="sys-active-eta">· 剩余 {{ etaOf(item) }}</span>
+              <span class="sys-active-eta">· {{ item.paused ? '已暂停' : `剩余 ${etaOf(item)}` }}</span>
             </div>
             <div class="sys-active-file">当前文件：{{ item.current_file || '—' }}</div>
           </article>

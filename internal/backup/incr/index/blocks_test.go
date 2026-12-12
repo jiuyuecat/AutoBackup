@@ -3,6 +3,7 @@ package index
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -402,5 +403,114 @@ func TestListBlockVolumeNamesByFileSet(t *testing.T) {
 	}
 	if len(empty) != 0 {
 		t.Fatalf("空版本依赖的卷 = %v，期望空", empty)
+	}
+}
+
+// TestInsertBlocksMatchesRowByRow 验证批量插入返回的 ID 与逐条 InsertBlock
+// 完全一致：两个全新库按相同顺序插入，AUTOINCREMENT 产生的 ID 必须相同，
+// 且返回切片的顺序与输入顺序一一对应。
+func TestInsertBlocksMatchesRowByRow(t *testing.T) {
+	ctx := context.Background()
+
+	build := func() []Block {
+		blocks := make([]Block, 0, 1301) // 跨 3 批（500+500+301）
+		for i := 0; i < 1301; i++ {
+			blocks = append(blocks, Block{
+				Hash:     fmt.Sprintf("hash-%04d", i),
+				Size:     int64(i%17 + 1),
+				VolumeID: 0, // 下面按卷 ID 回填
+			})
+		}
+		return blocks
+	}
+
+	rowDB := openTestDB(t)
+	batchDB := openTestDB(t)
+	rowVol := insertTestVolume(t, rowDB, "dblock-row.zip", "blocks")
+	batchVol := insertTestVolume(t, batchDB, "dblock-batch.zip", "blocks")
+
+	rowBlocks := build()
+	for i := range rowBlocks {
+		rowBlocks[i].VolumeID = rowVol.ID
+		if err := rowDB.InsertBlock(ctx, &rowBlocks[i]); err != nil {
+			t.Fatalf("逐条插入第 %d 个块失败: %v", i, err)
+		}
+	}
+
+	batchBlocks := build()
+	for i := range batchBlocks {
+		batchBlocks[i].VolumeID = batchVol.ID
+	}
+	ids, err := batchDB.InsertBlocks(ctx, batchBlocks)
+	if err != nil {
+		t.Fatalf("批量插入块失败: %v", err)
+	}
+	if len(ids) != len(batchBlocks) {
+		t.Fatalf("返回 ID 数 = %d，期望 %d", len(ids), len(batchBlocks))
+	}
+
+	for i := range batchBlocks {
+		if ids[i] != rowBlocks[i].ID {
+			t.Fatalf("第 %d 个块 ID = %d，逐条版 = %d", i, ids[i], rowBlocks[i].ID)
+		}
+		if batchBlocks[i].ID != ids[i] {
+			t.Fatalf("第 %d 个块未回填 ID：字段 %d，返回值 %d", i, batchBlocks[i].ID, ids[i])
+		}
+	}
+
+	// 落库结果逐条一致：ID/hash/size/volume 全字段对拍。
+	rowList, err := rowDB.ListAllBlocks(ctx)
+	if err != nil {
+		t.Fatalf("读取逐条版全部块失败: %v", err)
+	}
+	batchList, err := batchDB.ListAllBlocks(ctx)
+	if err != nil {
+		t.Fatalf("读取批量版全部块失败: %v", err)
+	}
+	if len(rowList) != len(batchList) {
+		t.Fatalf("块数量 = %d，期望 %d", len(batchList), len(rowList))
+	}
+	for i := range rowList {
+		if rowList[i] != batchList[i] {
+			t.Fatalf("第 %d 个块记录不一致：逐条 %+v，批量 %+v", i, rowList[i], batchList[i])
+		}
+	}
+}
+
+// TestInsertBlocksEmpty 验证空输入返回空切片且不报错。
+func TestInsertBlocksEmpty(t *testing.T) {
+	d := openTestDB(t)
+	ids, err := d.InsertBlocks(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("空批量插入应成功: %v", err)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("空批量插入返回 %d 个 ID，期望 0", len(ids))
+	}
+}
+
+// TestInsertBlocksDuplicateRollsBack 验证唯一键冲突时整批失败（与逐条语义
+// 一致），且调用方事务回滚后无残留。
+func TestInsertBlocksDuplicateRollsBack(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	vol := insertTestVolume(t, d, "dblock-dup.zip", "blocks")
+
+	tx, err := d.Begin(ctx)
+	if err != nil {
+		t.Fatalf("开始事务失败: %v", err)
+	}
+	blocks := []Block{
+		{Hash: "dup", Size: 4, VolumeID: vol.ID},
+		{Hash: "dup", Size: 4, VolumeID: vol.ID},
+	}
+	if _, err := tx.InsertBlocks(ctx, blocks); err == nil {
+		t.Fatal("批内重复 (hash,size) 应返回错误")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("回滚失败: %v", err)
+	}
+	if n := testCountRows(t, d, `SELECT COUNT(*) FROM block`); n != 0 {
+		t.Fatalf("回滚后残留 %d 个块", n)
 	}
 }

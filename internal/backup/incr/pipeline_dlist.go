@@ -400,6 +400,10 @@ func (r *run) commitFileSet(records []volume.FileListRecord, files, bytes int64,
 		}
 		fileIDs = append(fileIDs, fileID)
 	}
+	// records 到此已无消费者（后续只写 filesetentry 与提交事务）；清零底层
+	// 数组可释放每条记录里 BlockLists 等大对象的引用，避免它们在提交事务
+	// 期间继续占堆。调用方在本函数返回后不再读取 records。
+	clear(records)
 	if err := tx.InsertFileSetEntries(ctx, fileset.ID, fileIDs); err != nil {
 		return err
 	}

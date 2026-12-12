@@ -319,15 +319,15 @@ func TestRestorePublishesOutcomeToBus(t *testing.T) {
 	}
 
 	snap := h.bus.Snapshot()
-	// warningCount 等于列表条数：跳过提示与结束摘要各一条。
-	if snap.WarningCount != 2 || snap.ErrorCount != 0 {
-		t.Fatalf("Bus 计数 = %d/%d, 期望 0/2", snap.ErrorCount, snap.WarningCount)
+	// warning_count 只统计真警告：跳过提示一条；正常完成摘要作为 info 入列。
+	if snap.WarningCount != 1 || snap.ErrorCount != 0 {
+		t.Fatalf("Bus 计数 = %d/%d, 期望 0/1", snap.ErrorCount, snap.WarningCount)
 	}
-	if len(snap.Warnings) != 2 || !strings.Contains(snap.Warnings[0], "evil") {
+	if len(snap.Warnings) != 1 || !strings.Contains(snap.Warnings[0], "evil") {
 		t.Fatalf("Bus warnings = %v", snap.Warnings)
 	}
-	if !strings.Contains(snap.Warnings[1], "完成") {
-		t.Fatalf("摘要应进入通知列表: %v", snap.Warnings)
+	if len(snap.Notices) != 2 || !strings.Contains(snap.Notices[1].Text, "完成") || snap.Notices[1].Level != "info" {
+		t.Fatalf("摘要应作为 info 进入通知列表: %+v", snap.Notices)
 	}
 	if !strings.Contains(snap.Message, "完成") {
 		t.Fatalf("Bus message = %q", snap.Message)

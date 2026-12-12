@@ -49,10 +49,6 @@ type settingFieldErrorBody struct {
 	Field string `json:"field"`
 }
 
-func writeSettingFieldError(w http.ResponseWriter, r *http.Request, field, msg string) {
-	writeJSON(w, r, http.StatusBadRequest, settingFieldErrorBody{OK: false, Error: msg, Field: field})
-}
-
 // handleSettings 处理 GET/PUT /api/settings。设置只存 SQLite，不读取 YAML。
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil {

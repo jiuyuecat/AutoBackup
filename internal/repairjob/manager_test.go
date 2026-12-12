@@ -400,12 +400,15 @@ func TestPublishOutcomeToBus(t *testing.T) {
 	}
 
 	snap := h.bus.Snapshot()
-	// warningCount 等于列表条数：警告 [修复] w1 与结束摘要各一条。
+	// warning_count = 1 条 warn + 1 条 error 摘要（作业失败，errorCount=1）。
 	if snap.WarningCount != 2 || snap.ErrorCount != 1 {
 		t.Fatalf("Bus 计数 = %d/%d, 期望 1/2", snap.ErrorCount, snap.WarningCount)
 	}
-	if len(snap.Warnings) != 2 || snap.Warnings[0] != "[修复] w1" || snap.Warnings[1] != snap.Message {
-		t.Fatalf("Bus warnings = %v", snap.Warnings)
+	if len(snap.Warnings) != 1 || snap.Warnings[0] != "[修复] w1" {
+		t.Fatalf("Bus warnings = %v（摘要不应进入 warnings）", snap.Warnings)
+	}
+	if len(snap.Notices) != 2 || snap.Notices[1].Text != snap.Message || snap.Notices[1].Level != "error" {
+		t.Fatalf("Bus notices = %+v", snap.Notices)
 	}
 	if !strings.Contains(snap.Message, "失败") || !strings.Contains(snap.Message, "bad volume") {
 		t.Fatalf("Bus message = %q", snap.Message)
@@ -437,11 +440,11 @@ func TestPublishOutcomeSimplifiesWarningText(t *testing.T) {
 	var snap state.Snapshot
 	for {
 		snap = h.bus.Snapshot()
-		if len(snap.Warnings) >= 3 {
+		if len(snap.Notices) >= 3 {
 			break
 		}
 		if time.Now().After(deadline) {
-			break // 超时仍断言，让失败信息显示实际 warnings
+			break // 超时仍断言，让失败信息显示实际 notices
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -449,17 +452,20 @@ func TestPublishOutcomeSimplifiesWarningText(t *testing.T) {
 		"[修复] 跳过 session.lock：文件被其他程序占用",
 		"[修复] 仅校验模式：没有修改任何卷或索引库",
 	}
-	if len(snap.Warnings) != len(want)+1 {
-		t.Fatalf("Bus warnings = %v，期望 %v 加一条结束摘要", snap.Warnings, want)
+	if len(snap.Warnings) != len(want) {
+		t.Fatalf("Bus warnings = %v，期望 %v（摘要不入 warnings）", snap.Warnings, want)
 	}
 	for i := range want {
 		if snap.Warnings[i] != want[i] {
 			t.Errorf("warning[%d] = %q, want %q", i, snap.Warnings[i], want[i])
 		}
 	}
-	// 结束摘要也进入通知列表（最后一条），仅校验前缀即可。
-	if !strings.Contains(snap.Warnings[len(snap.Warnings)-1], "完成") {
-		t.Errorf("摘要应进入通知列表: %q", snap.Warnings[len(snap.Warnings)-1])
+	// 结束摘要作为 info 通知进入 notices（最后一条），仅校验前缀即可。
+	if len(snap.Notices) != len(want)+1 {
+		t.Fatalf("Bus notices = %+v，期望 %v 加一条结束摘要", snap.Notices, want)
+	}
+	if last := snap.Notices[len(snap.Notices)-1]; !strings.Contains(last.Text, "完成") || last.Level != "info" {
+		t.Errorf("摘要应作为 info 进入通知列表: %+v", last)
 	}
 
 	// job.Warnings 与 Report.Warnings 是排障历史，应保留原始完整文案。

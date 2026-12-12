@@ -111,11 +111,22 @@ export interface LogPage {
   has_more: boolean
 }
 
+export type NoticeLevel = 'info' | 'warn' | 'error'
+
+/** /api/state 的一条分级通知；info 为正常摘要，不计入 warning_count。 */
+export interface Notice {
+  text: string
+  level: NoticeLevel
+}
+
 export interface StateSnapshot {
   tasks: TaskRuntime[]
   active: ActiveProgress[]
   logs: LogEntry[]
+  /** 真正的警告文本（只含 warn，旧字段，保留兼容）。 */
   warnings: string[]
+  /** 完整通知列表（info/warn/error），通知面板的数据源。 */
+  notices: Notice[]
   message: string
   error_count: number
   warning_count: number

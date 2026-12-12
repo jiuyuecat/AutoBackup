@@ -64,14 +64,26 @@ interface KeyedLogEntry {
   key: string
 }
 
+/** 实时日志（SSE 快照）不带 date；按本地当天补齐，与 LogsView 的去重键一致。 */
+function localDateKey(now = new Date()): string {
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const day = String(now.getDate()).padStart(2, '0')
+  return `${now.getFullYear()}-${month}-${day}`
+}
+
 /**
  * 用“日期 + 时间 + 级别 + 消息 + 同内容序号”生成稳定 key。
  * 加载更早日志是在数组头部插入，index key 会让所有行重新渲染并丢失滚动锚点。
+ *
+ * date 缺失时补本地当天：LogsView 合并历史与实时日志时也按同一规则去重，
+ * 若这里用空串而那边补日期，同一条日志会得到两个 key、重复渲染。
  */
 const keyedEntries = computed<KeyedLogEntry[]>(() => {
   const seen = new Map<string, number>()
+  const today = localDateKey()
   return visibleEntries.value.map((entry) => {
-    const base = `${entry.date ?? ''}\u0000${entry.time}\u0000${entry.level}\u0000${entry.msg}`
+    const date = typeof entry.date === 'string' && entry.date !== '' ? entry.date : today
+    const base = `${date}\u0000${entry.time}\u0000${entry.level}\u0000${entry.msg}`
     const occurrence = seen.get(base) ?? 0
     seen.set(base, occurrence + 1)
     return { entry, key: `${base}\u0000${occurrence}` }

@@ -151,7 +151,7 @@ func (s *Server) restoreSource(w http.ResponseWriter, r *http.Request, id string
 	}
 	task, err := s.store.GetTask(r.Context(), id)
 	if err != nil {
-		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return config.Task{}, "", false
 	}
 	indexDir := ""
@@ -310,7 +310,7 @@ func (s *Server) taskFiles(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	if err != nil {
-		writeRestoreStatusError(w, r, err)
+		writeStatusError(w, r, err)
 		return
 	}
 
@@ -403,7 +403,7 @@ func (s *Server) exportFull(w http.ResponseWriter, r *http.Request, targetDir, t
 
 	zipPath, err := fullVersionPath(targetDir, taskID, version)
 	if err != nil {
-		writeRestoreStatusError(w, r, err)
+		writeStatusError(w, r, err)
 		return
 	}
 
@@ -465,7 +465,7 @@ func (s *Server) exportIncremental(w http.ResponseWriter, r *http.Request, index
 	fileSet, err := resolveFileSet(r, db, versionID)
 	closeErr := db.Close()
 	if err != nil {
-		writeRestoreStatusError(w, r, err)
+		writeStatusError(w, r, err)
 		return
 	}
 	if closeErr != nil {
@@ -504,26 +504,6 @@ func (s *Server) exportIncremental(w http.ResponseWriter, r *http.Request, index
 	if !stream.started {
 		stream.start()
 	}
-}
-
-// writeRestoreStatusError 输出携带 HTTP 状态码的恢复错误。客户端参数错误
-// （400/404）保留原文；500 只返回固定文案，底层错误与 cause 仅写日志。
-func writeRestoreStatusError(w http.ResponseWriter, r *http.Request, err error) {
-	var statusErr *restoreStatusError
-	if errors.As(err, &statusErr) {
-		if statusErr.status < http.StatusInternalServerError {
-			// 客户端参数错误（400/404）保留原文，便于定位版本参数问题。
-			writeError(w, r, statusErr.status, statusErr.Error())
-			return
-		}
-		cause := statusErr.cause
-		if cause == nil {
-			cause = statusErr
-		}
-		writeInternalError(w, r, statusErr.msg, cause, statusErr.msg)
-		return
-	}
-	writeInternalError(w, r, "读取版本失败", err, "读取版本失败")
 }
 
 // exportZipName 按版本时间生成本地时间文件名：{taskid}_{YYYYMMDD_HHMMSS}.zip。
@@ -572,25 +552,8 @@ func (s *exportStream) Write(p []byte) (int, error) {
 	return s.w.Write(p)
 }
 
-// restoreStatusError 携带需要返回给客户端的 HTTP 状态码。cause 只用于日志，
-// 不会写入响应体。
-type restoreStatusError struct {
-	status int
-	msg    string
-	cause  error
-}
-
-func (e *restoreStatusError) Error() string { return e.msg }
-
-func statusError(status int, format string, args ...any) error {
-	return &restoreStatusError{status: status, msg: fmt.Sprintf(format, args...)}
-}
-
-// internalStatusError 构造 500 错误：msg 是返回给客户端的固定文案，cause 是
-// 只写入日志的底层错误。
-func internalStatusError(cause error, msg string) error {
-	return &restoreStatusError{status: http.StatusInternalServerError, msg: msg, cause: cause}
-}
+// 恢复相关的状态化错误统一使用 errors.go 的 statusError / newStatusError /
+// newInternalError / writeStatusError，避免每个模块各自定义一套。
 
 // parseFileQuery 解析 offset/limit。limit 默认 200，最大 1000。
 func parseFileQuery(offsetRaw, limitRaw string) (int, int, error) {
@@ -706,7 +669,7 @@ func (s *Server) fullFiles(targetDir, taskID, version, cacheSource string) ([]fi
 
 	reader, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return nil, "", internalStatusError(err, "打开 zip 文件失败")
+		return nil, "", newInternalError(err, "打开 zip 文件失败")
 	}
 	defer func() { _ = reader.Close() }()
 
@@ -745,18 +708,18 @@ func fullVersionPath(targetDir, taskID, version string) (string, error) {
 // fullVersionFile 与 fullVersionPath 相同，额外返回 stat 结果，供缓存签名使用。
 func fullVersionFile(targetDir, taskID, version string) (string, os.FileInfo, error) {
 	if !restorejob.ValidFullVersionName(version, taskID) {
-		return "", nil, statusError(http.StatusBadRequest, "备份文件名无效：必须是任务 %s 的 {taskid}_*.zip 文件名", taskID)
+		return "", nil, newBadRequest("备份文件名无效：必须是任务 %s 的 {taskid}_*.zip 文件名", taskID)
 	}
 	path := filepath.Join(targetDir, version)
 	info, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return "", nil, statusError(http.StatusNotFound, "全量备份文件不存在: %s", version)
+			return "", nil, newStatusError(http.StatusNotFound, "全量备份文件不存在: %s", version)
 		}
-		return "", nil, internalStatusError(err, "读取备份文件失败")
+		return "", nil, newInternalError(err, "读取备份文件失败")
 	}
 	if !info.Mode().IsRegular() {
-		return "", nil, statusError(http.StatusBadRequest, "备份路径不是普通文件: %s", version)
+		return "", nil, newBadRequest("备份路径不是普通文件: %s", version)
 	}
 	return path, info, nil
 }
@@ -795,7 +758,7 @@ func zipEntryTime(file *zip.File) time.Time {
 func (s *Server) resolveIncrementalVersionForFiles(r *http.Request, indexDir, taskID, version string) (string, error) {
 	versionID, err := strconv.ParseInt(strings.TrimSpace(version), 10, 64)
 	if err != nil || versionID < 0 {
-		return "", statusError(http.StatusBadRequest, "version 参数必须是增量版本 ID")
+		return "", newBadRequest("version 参数必须是增量版本 ID")
 	}
 	if versionID > 0 {
 		return strconv.FormatInt(versionID, 10), nil
@@ -804,22 +767,22 @@ func (s *Server) resolveIncrementalVersionForFiles(r *http.Request, indexDir, ta
 	dbPath := filepath.Join(indexDir, taskID+".db")
 	if _, err := os.Stat(dbPath); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return "", statusError(http.StatusNotFound, "任务 %s 的索引库不存在", taskID)
+			return "", newStatusError(http.StatusNotFound, "任务 %s 的索引库不存在", taskID)
 		}
-		return "", internalStatusError(err, "检查索引库失败")
+		return "", newInternalError(err, "检查索引库失败")
 	}
 	db, err := index.Open(dbPath)
 	if err != nil {
-		return "", internalStatusError(err, "打开索引库失败")
+		return "", newInternalError(err, "打开索引库失败")
 	}
 	defer func() { _ = db.Close() }()
 
 	fileSet, err := db.LatestFileSet(r.Context())
 	if errors.Is(err, index.ErrNotFound) {
-		return "", statusError(http.StatusNotFound, "任务没有可恢复的版本")
+		return "", newStatusError(http.StatusNotFound, "任务没有可恢复的版本")
 	}
 	if err != nil {
-		return "", internalStatusError(err, "读取最新版本失败")
+		return "", newInternalError(err, "读取最新版本失败")
 	}
 	return strconv.FormatInt(fileSet.ID, 10), nil
 }
@@ -830,7 +793,7 @@ func (s *Server) resolveIncrementalVersionForFiles(r *http.Request, indexDir, ta
 func (s *Server) incrementalFiles(r *http.Request, indexDir, taskID, version, cacheSource string) ([]fileDTO, error) {
 	versionID, err := strconv.ParseInt(version, 10, 64)
 	if err != nil || versionID < 0 {
-		return nil, statusError(http.StatusBadRequest, "version 参数必须是增量版本 ID")
+		return nil, newBadRequest("version 参数必须是增量版本 ID")
 	}
 
 	// generation 为空串：增量记录按请求的 version 缓存，删除版本/任务时主动
@@ -842,13 +805,13 @@ func (s *Server) incrementalFiles(r *http.Request, indexDir, taskID, version, ca
 	dbPath := filepath.Join(indexDir, taskID+".db")
 	if _, err := os.Stat(dbPath); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, statusError(http.StatusNotFound, "任务 %s 的索引库不存在", taskID)
+			return nil, newStatusError(http.StatusNotFound, "任务 %s 的索引库不存在", taskID)
 		}
-		return nil, internalStatusError(err, "检查索引库失败")
+		return nil, newInternalError(err, "检查索引库失败")
 	}
 	db, err := index.Open(dbPath)
 	if err != nil {
-		return nil, internalStatusError(err, "打开索引库失败")
+		return nil, newInternalError(err, "打开索引库失败")
 	}
 	defer func() { _ = db.Close() }()
 
@@ -858,7 +821,7 @@ func (s *Server) incrementalFiles(r *http.Request, indexDir, taskID, version, ca
 	}
 	lookups, err := db.ListFileLookupsByFileSet(r.Context(), fileSet.ID)
 	if err != nil {
-		return nil, internalStatusError(err, "读取版本文件失败")
+		return nil, newInternalError(err, "读取版本文件失败")
 	}
 
 	files := make([]fileDTO, 0, len(lookups))
@@ -891,19 +854,19 @@ func resolveFileSet(r *http.Request, db *index.DB, versionID int64) (*index.File
 	if versionID == 0 {
 		fileSet, err := db.LatestFileSet(r.Context())
 		if errors.Is(err, index.ErrNotFound) {
-			return nil, statusError(http.StatusNotFound, "任务没有可恢复的版本")
+			return nil, newStatusError(http.StatusNotFound, "任务没有可恢复的版本")
 		}
 		if err != nil {
-			return nil, internalStatusError(err, "读取最新版本失败")
+			return nil, newInternalError(err, "读取最新版本失败")
 		}
 		return fileSet, nil
 	}
 	fileSet, err := db.GetFileSet(r.Context(), versionID)
 	if errors.Is(err, index.ErrNotFound) {
-		return nil, statusError(http.StatusNotFound, "版本 %d 不存在", versionID)
+		return nil, newStatusError(http.StatusNotFound, "版本 %d 不存在", versionID)
 	}
 	if err != nil {
-		return nil, internalStatusError(err, "读取版本失败")
+		return nil, newInternalError(err, "读取版本失败")
 	}
 	return fileSet, nil
 }
@@ -933,7 +896,7 @@ func (s *Server) taskRestore(w http.ResponseWriter, r *http.Request, id string) 
 	token, custom := restorejob.CustomSourceToken(id)
 	if !custom {
 		if _, err := s.store.GetTask(r.Context(), id); err != nil {
-			s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+			writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 			return
 		}
 		req.SourceID = ""
@@ -949,6 +912,8 @@ func (s *Server) taskRestore(w http.ResponseWriter, r *http.Request, id string) 
 		if message == "" {
 			message = err.Error()
 		}
+		// 状态码分类集中在此；4xx 走 writeStatusError 保留原文，500 只回固定
+		// 文案，底层错误仅写日志。
 		switch {
 		case errors.Is(err, restorejob.ErrBackupRunning):
 			writeError(w, r, http.StatusConflict, message)

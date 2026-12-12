@@ -96,9 +96,46 @@ func ApplyMetaWithSource(path string, meta Meta, sourceOS string) []error {
 	return applyMeta(path, meta, sourceOS)
 }
 
+// caseSensitivityCacheLimit 限制大小写敏感探测缓存的条目数。键按“卷/设备 +
+// 目录”区分，备份/恢复遍历大量目录时条目会持续增长，必须设上限。
+const caseSensitivityCacheLimit = 512
+
 // caseSensitivityCache 按“卷/设备 + 目录”缓存探测结果，避免对同一目录反复
 // 写探针，同时不会把逐目录的大小写敏感特性误合并。
-var caseSensitivityCache sync.Map // map[string]bool
+//
+// 采用“满则清空”策略而非 LRU：探测结果只影响路径比较的保守/精确程度，
+// 清空后重新探测即可，正确性不受影响；这样避免在每次探测时维护链表。
+type caseSensitivityCache struct {
+	mu      sync.Mutex
+	entries map[string]bool
+}
+
+var caseSensitivityMemo = &caseSensitivityCache{entries: make(map[string]bool, caseSensitivityCacheLimit)}
+
+func (c *caseSensitivityCache) load(key string) (bool, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	value, ok := c.entries[key]
+	return value, ok
+}
+
+func (c *caseSensitivityCache) store(key string, value bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) >= caseSensitivityCacheLimit {
+		// 清空而不是逐条淘汰：map 重新分配后仍保持 O(1)，且不会因长尾目录
+		// 长期占满缓存。
+		c.entries = make(map[string]bool, caseSensitivityCacheLimit)
+	}
+	c.entries[key] = value
+}
+
+// len 返回当前缓存条目数，仅用于测试断言容量上限。
+func (c *caseSensitivityCache) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}
 
 // CaseInsensitiveFS 用临时探测文件判断 dir 所在文件系统是否区分大小写。
 //
@@ -108,13 +145,13 @@ var caseSensitivityCache sync.Map // map[string]bool
 func CaseInsensitiveFS(dir string) bool {
 	key, cacheable := caseSensitivityKey(dir)
 	if cacheable {
-		if value, ok := caseSensitivityCache.Load(key); ok {
-			return value.(bool)
+		if value, ok := caseSensitivityMemo.load(key); ok {
+			return value
 		}
 	}
 	value, probed := probeCaseInsensitiveFS(dir)
 	if cacheable && probed {
-		caseSensitivityCache.Store(key, value)
+		caseSensitivityMemo.store(key, value)
 	}
 	return value
 }

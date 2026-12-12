@@ -18,6 +18,7 @@ import (
 	"autobackup/internal/logfile"
 	"autobackup/internal/scheduler"
 	"autobackup/internal/state"
+	"autobackup/internal/util"
 )
 
 // ErrBackupRunning 表示当前有备份正在运行或排队，不能开始恢复。
@@ -53,18 +54,18 @@ type Options struct {
 	Coordinator JobCoordinator
 }
 
-// repairJobActiveError 是恢复提交与修复作业冲突时的错误。Web 层只把
+// restoreConflictError 是恢复提交与校验/修复作业冲突时的错误。Web 层只把
 // ErrBackupRunning 映射为 409；这里同时匹配 ErrRepairJobActive 与
 // ErrBackupRunning，既保留准确文案，又不扩大 web 层改动。
-type repairJobActiveError struct {
+type restoreConflictError struct {
 	taskID string
 }
 
-func (e *repairJobActiveError) Error() string {
+func (e *restoreConflictError) Error() string {
 	return fmt.Sprintf("任务 %s 有校验/修复/重建/清理作业正在排队或运行，暂不能开始恢复", e.taskID)
 }
 
-func (e *repairJobActiveError) Is(target error) bool {
+func (e *restoreConflictError) Is(target error) bool {
 	return target == ErrRepairJobActive || target == ErrBackupRunning
 }
 
@@ -195,18 +196,29 @@ func (m *Manager) DataDir() string {
 // Submit 校验请求并加入恢复队列。返回作业、用户可读的错误消息与 error；
 // 成功时消息为空。第一个作业入队时会暂停调度器。
 func (m *Manager) Submit(req SubmitRequest) (*Job, string, error) {
+	// 在业务边界先检查管理器依赖，用类型标记表达“内部配置故障”，避免 Web 层
+	// 靠“缺少数据目录”等中文文案判断 500。buildEntry 内的同类检查仍保留，
+	// 便于其他入口直接复用。
+	if strings.TrimSpace(m.dataDir) == "" {
+		err := util.MarkInternal(errors.New("恢复管理器缺少数据目录"))
+		return nil, err.Error(), err
+	}
+	if m.store == nil {
+		err := util.MarkInternal(errors.New("任务存储未配置"))
+		return nil, err.Error(), err
+	}
 	entry, err := m.buildEntry(req)
 	if err != nil {
 		return nil, err.Error(), err
 	}
 	if m.repairActive != nil && m.repairActive(entry.job.TaskID) {
-		conflict := &repairJobActiveError{taskID: entry.job.TaskID}
+		conflict := &restoreConflictError{taskID: entry.job.TaskID}
 		return nil, conflict.Error(), conflict
 	}
 	if m.sched != nil {
 		busy, busyErr := m.backupsBusy(context.Background())
 		if busyErr != nil {
-			return nil, "检查备份状态失败", busyErr
+			return nil, "检查备份状态失败", util.MarkInternal(busyErr)
 		}
 		if busy {
 			return nil, ErrBackupRunning.Error(), fmt.Errorf("%w：任务 %s", ErrBackupRunning, entry.job.TaskID)
@@ -216,14 +228,14 @@ func (m *Manager) Submit(req SubmitRequest) (*Job, string, error) {
 	m.mu.Lock()
 	if m.closed || (m.lifecycle != nil && m.lifecycle.Err() != nil) {
 		m.mu.Unlock()
-		return nil, "恢复管理器已停止", errors.New("恢复管理器已停止")
+		return nil, "恢复管理器已停止", util.MarkInternal(errors.New("恢复管理器已停止"))
 	}
 	// 共享协调器是跨管理器的最终互斥点：即使修复作业在 repairActive
 	// 预检之后才登记，这里也会拒绝，避免两者同时运行。
 	if m.coordinator != nil {
 		if !m.coordinator.TryBegin(entry.job.TaskID, coordinatorKindRestore) {
 			m.mu.Unlock()
-			conflict := &repairJobActiveError{taskID: entry.job.TaskID}
+			conflict := &restoreConflictError{taskID: entry.job.TaskID}
 			return nil, conflict.Error(), conflict
 		}
 		entry.coordHeld = true

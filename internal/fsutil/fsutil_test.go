@@ -3,6 +3,7 @@ package fsutil
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -351,5 +352,22 @@ func TestCaseSensitivityKeyIncludesDirectory(t *testing.T) {
 	again, ok := caseSensitivityKey(first)
 	if !ok || again != key1 {
 		t.Fatalf("同一目录缓存键不稳定: %q -> %q", key1, again)
+	}
+}
+
+func TestCaseSensitivityCacheIsBounded(t *testing.T) {
+	cache := &caseSensitivityCache{entries: make(map[string]bool, caseSensitivityCacheLimit)}
+	for i := 0; i < caseSensitivityCacheLimit*3; i++ {
+		cache.store(fmt.Sprintf("key-%d", i), i%2 == 0)
+		if got := cache.len(); got > caseSensitivityCacheLimit {
+			t.Fatalf("缓存条目数 %d 超过上限 %d", got, caseSensitivityCacheLimit)
+		}
+	}
+	if cache.len() == 0 {
+		t.Fatal("缓存清空后应保留最后一次写入的条目")
+	}
+	// 清空策略下，最近写入的键必须仍可命中。
+	if _, ok := cache.load(fmt.Sprintf("key-%d", caseSensitivityCacheLimit*3-1)); !ok {
+		t.Fatal("最后一次写入的键应仍在缓存中")
 	}
 }

@@ -78,6 +78,9 @@ func TestSnapshotDeepCopy(t *testing.T) {
 	if fresh.Warnings[0] != "warn-one" {
 		t.Errorf("Warnings 被快照修改影响: %+v", fresh.Warnings)
 	}
+	if len(fresh.Notices) != 3 || fresh.Notices[0].Text != "warn-one" {
+		t.Errorf("Notices 被快照修改影响: %+v", fresh.Notices)
+	}
 	if fresh.Message != "hello" || fresh.ErrorCount != 1 || fresh.WarningCount != 3 {
 		t.Errorf("标量字段被快照修改影响: %+v", fresh)
 	}
@@ -88,7 +91,7 @@ func TestEmptySnapshotJSONIsArrays(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
-	want := `{"tasks":[],"active":[],"logs":[],"warnings":[],"message":"","error_count":0,"warning_count":0}`
+	want := `{"tasks":[],"active":[],"logs":[],"warnings":[],"notices":[],"message":"","error_count":0,"warning_count":0}`
 	if string(raw) != want {
 		t.Fatalf("空快照 JSON\n期望: %s\n实际: %s", want, raw)
 	}
@@ -128,7 +131,7 @@ func TestSnapshotJSONFieldNames(t *testing.T) {
 	if err := json.Unmarshal(raw, &top); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	for _, key := range []string{"tasks", "active", "logs", "warnings", "message", "error_count", "warning_count"} {
+	for _, key := range []string{"tasks", "active", "logs", "warnings", "notices", "message", "error_count", "warning_count"} {
 		if _, ok := top[key]; !ok {
 			t.Errorf("缺少顶层字段 %q: %s", key, raw)
 		}
@@ -174,14 +177,28 @@ func TestWarningsCap(t *testing.T) {
 	}
 	b.PublishResult("结束", warnings, 0)
 	snap := b.Snapshot()
+	// warnings 只保留真警告：205 条环形淘汰后剩 warn-5..warn-204，摘要不入列。
 	if len(snap.Warnings) != maxWarnings {
 		t.Fatalf("警告条数 = %d, 期望 %d", len(snap.Warnings), maxWarnings)
 	}
-	if snap.Warnings[0] != "warn-6" {
-		t.Errorf("首条警告 = %q, 期望 warn-6", snap.Warnings[0])
+	if snap.Warnings[0] != "warn-5" {
+		t.Errorf("首条警告 = %q, 期望 warn-5", snap.Warnings[0])
 	}
-	if last := snap.Warnings[len(snap.Warnings)-1]; last != "结束" {
-		t.Errorf("末条警告 = %q, 期望摘要「结束」（环形淘汰保留最新）", last)
+	if last := snap.Warnings[len(snap.Warnings)-1]; last != fmt.Sprintf("warn-%d", maxWarnings+4) {
+		t.Errorf("末条警告 = %q, 期望 warn-%d", last, maxWarnings+4)
+	}
+	// notices 含摘要，同样 200 条上限：淘汰 warn-5，末尾是 info 摘要。
+	if len(snap.Notices) != maxWarnings {
+		t.Fatalf("通知条数 = %d, 期望 %d", len(snap.Notices), maxWarnings)
+	}
+	if snap.Notices[0].Text != "warn-6" {
+		t.Errorf("首条通知 = %q, 期望 warn-6", snap.Notices[0].Text)
+	}
+	if last := snap.Notices[len(snap.Notices)-1]; last.Text != "结束" || last.Level != "info" {
+		t.Errorf("末条通知 = %+v, 期望 info 摘要「结束」", last)
+	}
+	if snap.WarningCount != maxWarnings-1 {
+		t.Errorf("warning_count = %d, 期望 %d（摘要不计入）", snap.WarningCount, maxWarnings-1)
 	}
 }
 
@@ -424,8 +441,8 @@ func TestConcurrentMutations(t *testing.T) {
 	if len(snap.Logs) != 100 {
 		t.Fatalf("最终日志条数 = %d, 期望 100", len(snap.Logs))
 	}
-	if len(snap.Warnings) > maxWarnings {
-		t.Fatalf("最终警告条数 = %d, 上限 %d", len(snap.Warnings), maxWarnings)
+	if len(snap.Notices) > maxWarnings {
+		t.Fatalf("最终通知条数 = %d, 上限 %d", len(snap.Notices), maxWarnings)
 	}
 	b.mu.Lock()
 	subs := len(b.subs)
@@ -523,12 +540,15 @@ func TestPublishResult(t *testing.T) {
 	if snap.Message != "[task] 完成" {
 		t.Fatalf("message = %q", snap.Message)
 	}
-	// warningCount 等于列表条数：w1、w2 与摘要 [task] 完成 各一条。
+	// warning_count 只统计真警告：w1、w2 两条；摘要（error 级）也计入，共 3 条。
 	if snap.ErrorCount != 2 || snap.WarningCount != 3 {
 		t.Fatalf("counts = %d/%d, want 2/3", snap.ErrorCount, snap.WarningCount)
 	}
-	if len(snap.Warnings) != 3 || snap.Warnings[0] != "w1" || snap.Warnings[1] != "w2" || snap.Warnings[2] != "[task] 完成" {
-		t.Fatalf("warnings = %v", snap.Warnings)
+	if len(snap.Warnings) != 2 || snap.Warnings[0] != "w1" || snap.Warnings[1] != "w2" {
+		t.Fatalf("warnings = %v（摘要不应进入 warnings）", snap.Warnings)
+	}
+	if len(snap.Notices) != 3 || snap.Notices[2].Text != "[task] 完成" || snap.Notices[2].Level != "error" {
+		t.Fatalf("notices = %+v", snap.Notices)
 	}
 
 	// 跨调用也按内容去重：流式警告已入 Bus 时，结束摘要不会重复推送。
@@ -537,20 +557,26 @@ func TestPublishResult(t *testing.T) {
 	if snap.WarningCount != 4 || snap.ErrorCount != 1 {
 		t.Fatalf("第二次 counts = %d/%d, want 1/4", snap.ErrorCount, snap.WarningCount)
 	}
-	if len(snap.Warnings) != 4 {
-		t.Fatalf("重复警告不应追加，但新摘要应入列: %v", snap.Warnings)
+	if len(snap.Warnings) != 2 {
+		t.Fatalf("重复警告不应追加，摘要也不入 warnings: %v", snap.Warnings)
+	}
+	if len(snap.Notices) != 4 || snap.Notices[3].Text != "[task] 失败" || snap.Notices[3].Level != "error" {
+		t.Fatalf("第二次 notices = %+v", snap.Notices)
 	}
 
 	b.PublishResult("no warnings", nil, -1)
 	snap = b.Snapshot()
-	if snap.WarningCount != 5 || snap.ErrorCount != 0 {
-		t.Fatalf("空结果 counts = %d/%d, want 0/5", snap.ErrorCount, snap.WarningCount)
+	if snap.WarningCount != 4 || snap.ErrorCount != 0 {
+		t.Fatalf("空结果 counts = %d/%d, want 0/4", snap.ErrorCount, snap.WarningCount)
+	}
+	if len(snap.Notices) != 5 || snap.Notices[4].Level != "info" {
+		t.Fatalf("正常完成摘要应为 info: %+v", snap.Notices)
 	}
 }
 
-// TestPublishResultMessageEntersWarnings 验证结束摘要作为一条普通通知
-// 进入 warnings 列表，且 toast 字段 message 保持独立。
-func TestPublishResultMessageEntersWarnings(t *testing.T) {
+// TestPublishResultMessageEntersNotices 验证结束摘要作为一条 info 通知进入
+// notices 列表，不进入 warnings，也不增加 warning_count；toast 字段独立。
+func TestPublishResultMessageEntersNotices(t *testing.T) {
 	b := New(10)
 	const summary = "[dfk] 完成 — 120 files, 用时 0.2m, D:\\backup\\dfk_xxx.zip"
 	b.PublishResult(summary, nil, 0)
@@ -559,18 +585,44 @@ func TestPublishResultMessageEntersWarnings(t *testing.T) {
 	if snap.Message != summary {
 		t.Fatalf("message = %q, want %q（toast 字段应保留原文）", snap.Message, summary)
 	}
-	if len(snap.Warnings) != 1 || snap.Warnings[0] != summary {
-		t.Fatalf("摘要未进入通知列表: %v", snap.Warnings)
+	if len(snap.Notices) != 1 || snap.Notices[0].Text != summary || snap.Notices[0].Level != "info" {
+		t.Fatalf("摘要未作为 info 进入通知列表: %+v", snap.Notices)
 	}
-	if snap.WarningCount != 1 {
-		t.Fatalf("warning_count = %d, want 1（warningCount 即列表条数）", snap.WarningCount)
+	if len(snap.Warnings) != 0 {
+		t.Fatalf("正常完成摘要不应进入 warnings: %v", snap.Warnings)
+	}
+	if snap.WarningCount != 0 {
+		t.Fatalf("warning_count = %d, want 0（info 摘要不计数）", snap.WarningCount)
 	}
 	if snap.ErrorCount != 0 {
 		t.Fatalf("error_count = %d, want 0（摘要不应影响错误计数）", snap.ErrorCount)
 	}
 }
 
-// TestPublishResultMessageDedup 验证摘要按内容去重：重复摘要不重复追加，
+// TestPublishResultErrorSummaryLevel 验证 errorCount>0 时摘要标记为 error 并计入
+// warning_count；errorCount 归零后新摘要回到 info。
+func TestPublishResultErrorSummaryLevel(t *testing.T) {
+	b := New(10)
+	b.PublishResult("[task] 失败: boom", nil, 1)
+	snap := b.Snapshot()
+	if len(snap.Notices) != 1 || snap.Notices[0].Level != "error" {
+		t.Fatalf("失败摘要应为 error: %+v", snap.Notices)
+	}
+	if snap.WarningCount != 1 {
+		t.Fatalf("warning_count = %d, want 1（error 级摘要计入警告数）", snap.WarningCount)
+	}
+
+	b.PublishResult("[task] 完成", nil, 0)
+	snap = b.Snapshot()
+	if snap.Notices[1].Level != "info" {
+		t.Fatalf("正常完成摘要应为 info: %+v", snap.Notices)
+	}
+	if snap.WarningCount != 1 {
+		t.Fatalf("warning_count = %d, want 1（仅保留失败摘要）", snap.WarningCount)
+	}
+}
+
+// TestPublishResultMessageDedup 验证摘要按文本去重：重复摘要不重复追加，
 // 且摘要与 warnings 中已有条目相同时也不重复。
 func TestPublishResultMessageDedup(t *testing.T) {
 	b := New(10)
@@ -579,34 +631,34 @@ func TestPublishResultMessageDedup(t *testing.T) {
 	b.PublishResult(summary, nil, 0)
 	b.PublishResult(summary, nil, 0)
 	b.PublishResult(summary, nil, 0)
-	if snap := b.Snapshot(); len(snap.Warnings) != 1 {
-		t.Fatalf("重复摘要不应重复追加: %v", snap.Warnings)
+	if snap := b.Snapshot(); len(snap.Notices) != 1 || len(snap.Warnings) != 0 {
+		t.Fatalf("重复摘要不应重复追加: notices=%+v warnings=%v", snap.Notices, snap.Warnings)
 	}
 
-	// 摘要与流式警告内容相同：只保留先到达的那条。
+	// 摘要与流式警告内容相同：只保留先到达的那条（warn）。
 	b2 := New(10)
 	b2.AddWarning(summary)
 	b2.PublishResult(summary, nil, 0)
-	if snap := b2.Snapshot(); len(snap.Warnings) != 1 || snap.Warnings[0] != summary {
-		t.Fatalf("摘要与已有警告重复: %v", snap.Warnings)
+	if snap := b2.Snapshot(); len(snap.Notices) != 1 || snap.Notices[0].Level != "warn" {
+		t.Fatalf("摘要与已有警告重复: %+v", snap.Notices)
 	}
 
-	// 摘要出现在 warnings 参数里：与 message 合并后只追加一条。
+	// 摘要出现在 warnings 参数里：与 message 合并后只追加一条（warn）。
 	b3 := New(10)
 	b3.PublishResult(summary, []string{summary}, 0)
-	if snap := b3.Snapshot(); len(snap.Warnings) != 1 || snap.Warnings[0] != summary {
-		t.Fatalf("warnings 中的摘要应只追加一次: %v", snap.Warnings)
+	if snap := b3.Snapshot(); len(snap.Notices) != 1 || snap.Notices[0].Level != "warn" {
+		t.Fatalf("warnings 中的摘要应只追加一次: %+v", snap.Notices)
 	}
 }
 
 // TestPublishResultEmptyMessageNotAppended 验证空 message 不追加通知，
-// toast 字段为空，且不影响既有 warnings。
+// toast 字段为空，且不影响既有警告。
 func TestPublishResultEmptyMessageNotAppended(t *testing.T) {
 	b := New(10)
 	b.PublishResult("", nil, 0)
 	snap := b.Snapshot()
-	if len(snap.Warnings) != 0 || snap.WarningCount != 0 {
-		t.Fatalf("空 message 不应追加通知: %v / %d", snap.Warnings, snap.WarningCount)
+	if len(snap.Warnings) != 0 || len(snap.Notices) != 0 || snap.WarningCount != 0 {
+		t.Fatalf("空 message 不应追加通知: %v / %+v / %d", snap.Warnings, snap.Notices, snap.WarningCount)
 	}
 	if snap.Message != "" {
 		t.Fatalf("空 message 的 toast 字段应为空: %q", snap.Message)
@@ -618,26 +670,29 @@ func TestPublishResultEmptyMessageNotAppended(t *testing.T) {
 	if len(snap.Warnings) != 1 || snap.Warnings[0] != "已有警告" {
 		t.Fatalf("空白 message 不应追加且不影响既有警告: %v", snap.Warnings)
 	}
+	if len(snap.Notices) != 1 || snap.Notices[0].Level != "warn" {
+		t.Fatalf("空白 message 不应追加通知: %+v", snap.Notices)
+	}
 }
 
-// TestPublishResultMessageCleared 验证 ClearWarnings 后摘要与 warnings 一并清空，
+// TestPublishResultMessageCleared 验证 ClearWarnings 后摘要、通知与 warnings 一并清空，
 // toast 状态也回到干净（无需额外改动）。
 func TestPublishResultMessageCleared(t *testing.T) {
 	b := New(10)
 	b.PublishResult("[dfk] 完成", []string{"警告一"}, 1)
-	if snap := b.Snapshot(); len(snap.Warnings) != 2 || snap.Message == "" {
+	if snap := b.Snapshot(); len(snap.Warnings) != 1 || len(snap.Notices) != 2 || snap.Message == "" {
 		t.Fatalf("前置状态异常: %+v", snap)
 	}
 
 	b.ClearWarnings()
 	snap := b.Snapshot()
-	if len(snap.Warnings) != 0 || snap.WarningCount != 0 || snap.ErrorCount != 0 || snap.Message != "" {
+	if len(snap.Warnings) != 0 || len(snap.Notices) != 0 || snap.WarningCount != 0 || snap.ErrorCount != 0 || snap.Message != "" {
 		t.Fatalf("ClearWarnings 后应全部清空: %+v", snap)
 	}
 }
 
 // TestPublishResultMessageMixedOrder 验证 message 与 warnings 混合时的
-// 顺序与去重规则：warnings 按传入顺序先追加，摘要随后追加（去重后），
+// 顺序与去重规则：warnings 按传入顺序先追加（warn），摘要随后追加（error/info），
 // 淘汰在列表头部、尾部为最新。
 func TestPublishResultMessageMixedOrder(t *testing.T) {
 	b := New(10)
@@ -646,14 +701,22 @@ func TestPublishResultMessageMixedOrder(t *testing.T) {
 	b.PublishResult("summary-A", []string{"w1", "w2", "w1", " "}, 3)
 	snap := b.Snapshot()
 	want := []string{"w1", "w2", "summary-A"}
-	if len(snap.Warnings) != len(want) {
-		t.Fatalf("混合通知条数 = %d, want %d: %v", len(snap.Warnings), len(want), snap.Warnings)
+	if len(snap.Notices) != len(want) {
+		t.Fatalf("混合通知条数 = %d, want %d: %+v", len(snap.Notices), len(want), snap.Notices)
 	}
 	for i := range want {
-		if snap.Warnings[i] != want[i] {
-			t.Errorf("warnings[%d] = %q, want %q", i, snap.Warnings[i], want[i])
+		if snap.Notices[i].Text != want[i] {
+			t.Errorf("notices[%d] = %q, want %q", i, snap.Notices[i].Text, want[i])
 		}
 	}
+	if snap.Notices[0].Level != "warn" || snap.Notices[2].Level != "error" {
+		t.Errorf("级别不符: %+v", snap.Notices)
+	}
+	// warnings 只含真警告，摘要不入列。
+	if len(snap.Warnings) != 2 || snap.Warnings[0] != "w1" || snap.Warnings[1] != "w2" {
+		t.Errorf("warnings = %v", snap.Warnings)
+	}
+	// 2 条 warn + 1 条 error 摘要。
 	if snap.WarningCount != 3 || snap.ErrorCount != 3 {
 		t.Fatalf("counts = %d/%d, want 3/3", snap.ErrorCount, snap.WarningCount)
 	}
@@ -663,16 +726,23 @@ func TestPublishResultMessageMixedOrder(t *testing.T) {
 	b.PublishResult("summary-A", nil, 0)
 	snap = b.Snapshot()
 	want = []string{"w1", "w2", "summary-A", "w3", "summary-B"}
-	if len(snap.Warnings) != len(want) {
-		t.Fatalf("追加后条数 = %d, want %d: %v", len(snap.Warnings), len(want), snap.Warnings)
+	if len(snap.Notices) != len(want) {
+		t.Fatalf("追加后条数 = %d, want %d: %+v", len(snap.Notices), len(want), snap.Notices)
 	}
 	for i := range want {
-		if snap.Warnings[i] != want[i] {
-			t.Errorf("追加后 warnings[%d] = %q, want %q", i, snap.Warnings[i], want[i])
+		if snap.Notices[i].Text != want[i] {
+			t.Errorf("追加后 notices[%d] = %q, want %q", i, snap.Notices[i].Text, want[i])
 		}
 	}
 	if snap.Message != "summary-A" {
 		t.Fatalf("toast 字段应为最近一次 message: %q", snap.Message)
+	}
+	if snap.Notices[4].Level != "info" {
+		t.Errorf("正常完成摘要应为 info: %+v", snap.Notices[4])
+	}
+	// w1、w2、w3 三条 warn + summary-A 一条 error。
+	if snap.WarningCount != 4 {
+		t.Errorf("warning_count = %d, want 4", snap.WarningCount)
 	}
 }
 
@@ -697,17 +767,21 @@ func TestAddWarningAndClear(t *testing.T) {
 		t.Fatalf("AddWarning 不应改写 message/error_count: %+v", snap)
 	}
 
-	// 结束摘要使用已推送的警告时不会造成重复；摘要本身作为新条目入列。
+	// 结束摘要使用已推送的警告时不会造成重复；摘要本身作为 info 通知入列，
+	// 不进入 warnings、也不增加 warning_count。
 	b.PublishResult("[task] 完成", snap.Warnings, 0)
 	after := b.Snapshot()
-	if len(after.Warnings) != 3 || after.WarningCount != 3 {
-		t.Fatalf("流式警告不重复、摘要应入列: %v / %d", after.Warnings, after.WarningCount)
+	if len(after.Warnings) != 2 || after.WarningCount != 2 {
+		t.Fatalf("流式警告不重复: %v / %d", after.Warnings, after.WarningCount)
+	}
+	if len(after.Notices) != 3 || after.Notices[2].Level != "info" {
+		t.Fatalf("摘要应作为 info 通知入列: %+v", after.Notices)
 	}
 
 	b.ClearWarnings()
 	expectSignal(t, ch, "ClearWarnings")
 	after = b.Snapshot()
-	if len(after.Warnings) != 0 || after.WarningCount != 0 || after.Message != "" {
+	if len(after.Warnings) != 0 || len(after.Notices) != 0 || after.WarningCount != 0 || after.Message != "" {
 		t.Fatalf("ClearWarnings 后应清空: %+v", after)
 	}
 }

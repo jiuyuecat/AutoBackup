@@ -677,7 +677,8 @@ onBeforeUnmount(() => {
         v-else-if="step === 2"
         v-model="targetDir"
         v-model:conflict="conflict"
-        :source-path="selectedTask?.source_path ?? ''"
+        :source-path="selectedTask?.target_path ?? ''"
+        :original-path="selectedTask?.source_path ?? ''"
         :error="stepError"
       />
       <StepConfirm

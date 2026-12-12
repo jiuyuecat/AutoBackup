@@ -2,6 +2,7 @@ package volume
 
 import (
 	"archive/zip"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -86,8 +87,48 @@ func WriteFileList(opts WriteFileListOptions) (*SealedVolume, error) {
 		if err := sink.addJSON(filesetName, fileSet); err != nil {
 			return err
 		}
-		return sink.addJSON(filelistName, files)
+		return sink.addFileListJSON(filelistName, files)
 	})
+}
+
+// addFileListJSON 以流式方式把文件记录数组编码为 JSON 并写入 zip 条目。
+//
+// 不能直接复用 addJSON：几十万条记录的 json.Marshal 会一次性分配数百 MB。
+// 这里逐条编码后直接写入 zip 条目 writer，峰值内存只有一个记录的编码结果。
+//
+// 输出必须与 json.Marshal(records) 逐字节一致：
+//   - nil 切片编码为 null，但调用方已把 nil 归一成空切片，这里对空切片写 [];
+//   - 单条记录由 encoding/json 编码，字段顺序、转义、数字格式与整体编码相同；
+//   - 分隔符只用 ","，不加任何空白或换行。
+func (s *zipSink) addFileListJSON(name string, records []FileListRecord) error {
+	header := &zip.FileHeader{Name: name, Method: zip.Deflate}
+	writer, err := s.zw.CreateHeader(header)
+	if err != nil {
+		return fmt.Errorf("创建 zip 条目 %s 失败: %w", name, err)
+	}
+
+	if _, err := writer.Write([]byte{'['}); err != nil {
+		return fmt.Errorf("写入 zip 条目 %s 失败: %w", name, err)
+	}
+	// 每条记录单独编码；data 只在本次迭代存活，随后即可被回收。
+	for i := range records {
+		data, err := json.Marshal(records[i])
+		if err != nil {
+			return fmt.Errorf("编码 %s 第 %d 条记录失败: %w", name, i, err)
+		}
+		if i > 0 {
+			if _, err := writer.Write([]byte{','}); err != nil {
+				return fmt.Errorf("写入 zip 条目 %s 失败: %w", name, err)
+			}
+		}
+		if _, err := writer.Write(data); err != nil {
+			return fmt.Errorf("写入 zip 条目 %s 失败: %w", name, err)
+		}
+	}
+	if _, err := writer.Write([]byte{']'}); err != nil {
+		return fmt.Errorf("写入 zip 条目 %s 失败: %w", name, err)
+	}
+	return nil
 }
 
 // ReadFileList 读取并校验一个 dlist。

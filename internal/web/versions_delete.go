@@ -38,7 +38,7 @@ func (s *Server) taskVersionDelete(w http.ResponseWriter, r *http.Request, id, v
 
 	task, err := s.store.GetTask(r.Context(), id)
 	if err != nil {
-		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
 	if task.Type != config.TaskTypeIncremental {

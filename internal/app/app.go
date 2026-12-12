@@ -108,6 +108,9 @@ func Run(ctx context.Context, opts Options) error {
 	if opts.Console {
 		logger.Info("控制台日志已启用；按 Ctrl+C 停止服务")
 	}
+	// 在启动调度、引擎与 Web 服务前设置 GC 软上限，避免超大目录扫描时
+	// 默认 GOGC 让堆在 live set 基础上翻倍增长。
+	applyMemoryLimit(logger)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -309,6 +312,30 @@ func syncTaskViews(ctx context.Context, store *config.Store, sched *scheduler.Sc
 			sync()
 		}
 	}
+}
+
+// memoryLimitEnv 是可选环境变量，值为正整数字节数，用于设置 Go 运行时 GC
+// 软内存上限（debug.SetMemoryLimit）。未设置或无效时保持 Go 默认行为。
+//
+// 跨平台约束：Go 标准库没有读取物理内存总量的 API，Windows 需要 syscall，
+// 而本项目禁止业务层出现平台分支。因此这里不做“物理内存百分比”自动推算，
+// 只接受用户显式给出的字节数；这既避免了平台相关代码，也避免在容器/共享
+// 主机上按宿主机内存误设上限。
+const memoryLimitEnv = "AUTOBACKUP_MEM_LIMIT"
+
+// applyMemoryLimit 按环境变量设置 GC 软内存上限；无效值只告警，不阻断启动。
+func applyMemoryLimit(logger *logfile.Logger) {
+	raw := strings.TrimSpace(os.Getenv(memoryLimitEnv))
+	if raw == "" {
+		return
+	}
+	limit, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || limit <= 0 {
+		logger.Warn("环境变量 %s=%q 无效（需为正整数字节数），保持 Go 默认 GC 内存上限", memoryLimitEnv, raw)
+		return
+	}
+	debug.SetMemoryLimit(limit)
+	logger.Info("GC 内存上限设为 %d MiB（%s）", limit/(1024*1024), memoryLimitEnv)
 }
 
 // listenAddress 返回监听地址：命令行 --listen 优先，否则用 web.host/web.port。

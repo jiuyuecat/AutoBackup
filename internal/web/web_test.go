@@ -52,6 +52,7 @@ func TestStateEmptySnapshot(t *testing.T) {
 		`"active":[]`,
 		`"logs":[]`,
 		`"warnings":[]`,
+		`"notices":[]`,
 		`"message":""`,
 		`"error_count":0`,
 		`"warning_count":0`,
@@ -65,7 +66,7 @@ func TestStateEmptySnapshot(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
 		t.Fatalf("解析快照失败: %v", err)
 	}
-	if snap.Tasks == nil || snap.Active == nil || snap.Logs == nil || snap.Warnings == nil {
+	if snap.Tasks == nil || snap.Active == nil || snap.Logs == nil || snap.Warnings == nil || snap.Notices == nil {
 		t.Error("空快照的切片应为 [] 而不是 null")
 	}
 }
@@ -116,8 +117,12 @@ func TestStateReflectsBusUpdates(t *testing.T) {
 	if len(snap.Logs) != 1 || snap.Logs[0].Msg != "开始" || snap.Logs[0].Level != "info" {
 		t.Errorf("日志未反映: %+v", snap.Logs)
 	}
-	if len(snap.Warnings) != 2 || snap.Warnings[0] != "源目录不可读" || snap.Warnings[1] != "任务结束" {
-		t.Errorf("警告与结束摘要未反映: %+v", snap.Warnings)
+	// 结束摘要进入 notices（error 级，因 error_count=1），不再进入 warnings。
+	if len(snap.Warnings) != 1 || snap.Warnings[0] != "源目录不可读" {
+		t.Errorf("警告未反映: %+v", snap.Warnings)
+	}
+	if len(snap.Notices) != 2 || snap.Notices[1].Text != "任务结束" || snap.Notices[1].Level != "error" {
+		t.Errorf("通知未反映: %+v", snap.Notices)
 	}
 	if snap.ErrorCount != 1 || snap.WarningCount != 2 || snap.Message != "任务结束" {
 		t.Errorf("计数/消息未反映: errors=%d warnings=%d message=%q", snap.ErrorCount, snap.WarningCount, snap.Message)
@@ -409,7 +414,7 @@ func TestEventsStream(t *testing.T) {
 	}
 
 	first := rec.snapshots()[0]
-	if first.Tasks == nil || first.Active == nil || first.Logs == nil || first.Warnings == nil {
+	if first.Tasks == nil || first.Active == nil || first.Logs == nil || first.Warnings == nil || first.Notices == nil {
 		t.Error("首帧快照的空切片应为 [] 而不是 null")
 	}
 

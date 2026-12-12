@@ -3,10 +3,9 @@ import { ref, watch } from 'vue'
 import type { ActiveProgress, TaskRow } from '../api/types'
 import AppIcon from './AppIcon.vue'
 import type { IconName } from './icons'
+import { useETA } from '../composables/useETA'
 import {
-  estimateETA,
   formatBytes,
-  formatCoarseETA,
   formatSpeed,
   isActiveStatus,
   phaseLabel,
@@ -99,55 +98,22 @@ function percentOf(id: string): number {
 
 /**
  * ETA 用“累积平均速率”计算（见 estimateETA）：done/elapsed 本身已稳定，
- * 不再需要 EMA 二次平滑。只保留“任务重新开始”时清缓存与粗粒度显示。
+ * 不再需要 EMA 二次平滑。缓存与暂停冻结由 useETA 统一实现，系统状态页共用
+ * 同一份状态，避免两页对同一任务给出不同文案。
  */
-interface EtaState {
-  /** 上一次的任务开始时刻；变化时视为任务重启，丢弃旧值。 */
-  startedAt: string
-  /** 该任务最近一次算出的有效剩余秒数，供瞬时速度缺失时沿用。 */
-  seconds: number | null
-}
-
-/** 每个运行任务一份状态；任务结束后移除，下次启动从零开始。 */
-const etaState = new Map<string, EtaState>()
+const etaCache = useETA()
 
 function etaOf(id: string): string {
   const item = activeOf(id)
   if (item === undefined) return '计算中'
-
-  // 暂停期间后端不再推进 bytes_done，elapsed 继续增长会把 ETA 误算成“即将完成”。
-  // 直接冻结文案，且不改动缓存状态，继续后沿用同一 started_at 正常重算。
-  if (item.paused) return '已暂停'
-
-  // 当前时间由前端在 SSE 帧到达时取，不依赖后端持续推 now。
-  const seconds = estimateETA(
-    item.started_at,
-    item.bytes_done,
-    item.bytes_total,
-    item.files_done,
-    item.files_total,
-    Date.now(),
-  )
-  let state = etaState.get(id)
-  if (state === undefined || state.startedAt !== item.started_at) {
-    state = { startedAt: item.started_at, seconds: null }
-    etaState.set(id, state)
-  }
-  if (seconds !== null) state.seconds = seconds
-  // started_at 缺失（旧后端/mock）或 elapsed 太短时返回“计算中”，不报错。
-  if (state.seconds === null) return '计算中'
-  return formatCoarseETA(state.seconds)
+  return etaCache.etaOf(item)
 }
 
 /** 任务不再运行时清掉状态，确保下次启动不沿用旧值。 */
 watch(
   () => props.active.map((item) => item.task_id),
-  (ids) => {
-    const running = new Set(ids)
-    for (const id of etaState.keys()) {
-      if (!running.has(id)) etaState.delete(id)
-    }
-  },
+  (ids) => etaCache.prune(ids),
+  { immediate: true },
 )
 
 function orderedIDs(): string[] {
@@ -655,7 +621,7 @@ function move(id: string, delta: number): void {
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-  color: #e6e6e6;
+  color: var(--text);
   font-size: 16px;
   font-weight: 600;
   line-height: 1.35;

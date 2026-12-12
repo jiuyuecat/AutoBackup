@@ -1,5 +1,5 @@
 // Package state 维护进程共享的运行时状态：任务视图、运行中进度、
-// 内存日志环形缓冲、警告与计数，并向 SSE 订阅者广播变更信号。
+// 内存日志环形缓冲、分级通知（info/warn/error）与计数，并向 SSE 订阅者广播变更信号。
 //
 // 纯内存、并发安全，不依赖 config/logfile；logfile.Logger 通过 logfile.Sink
 // 接口把日志送入 Bus.AddLog。空切片一律初始化为非 nil，保证 /api/state
@@ -71,12 +71,22 @@ type TaskView struct {
 	LastElapsed string `json:"last_elapsed"`
 }
 
+// Notice 是通知面板中的一条通知，Level 为 info、warn 或 error。
+//
+// notices 是完整的通知列表（含正常结束摘要）；warnings 仅保留真正的警告文本，
+// 供旧客户端与既有逻辑兼容。warning_count 统计 notices 中 warn/error 条数。
+type Notice struct {
+	Text  string `json:"text"`
+	Level string `json:"level"`
+}
+
 // Snapshot 是 /api/state 的完整载荷。
 type Snapshot struct {
 	Tasks        []TaskView `json:"tasks"`
 	Active       []Active   `json:"active"`
 	Logs         []LogEntry `json:"logs"`
 	Warnings     []string   `json:"warnings"`
+	Notices      []Notice   `json:"notices"`
 	Message      string     `json:"message"`
 	ErrorCount   int        `json:"error_count"`
 	WarningCount int        `json:"warning_count"`
@@ -99,6 +109,7 @@ type Bus struct {
 	tasks    []TaskView
 	active   []Active
 	warnings []string
+	notices  []Notice
 
 	message      string
 	errorCount   int
@@ -127,6 +138,7 @@ func New(maxLogs int) *Bus {
 		tasks:        []TaskView{},
 		active:       []Active{},
 		warnings:     []string{},
+		notices:      []Notice{},
 		subs:         make(map[chan struct{}]struct{}),
 		now:          time.Now,
 		speedSamples: make(map[string]activeSpeedSample),
@@ -345,12 +357,46 @@ func (b *Bus) hasWarningLocked(msg string) bool {
 	return false
 }
 
+// appendNoticeLocked 追加一条通知；调用方必须持有 b.mu。
+// 与 warnings 一样使用固定容量环形窗口：满 200 条时淘汰最旧一条。
+func (b *Bus) appendNoticeLocked(notice Notice) {
+	if len(b.notices) < maxWarnings {
+		b.notices = append(b.notices, notice)
+		return
+	}
+	copy(b.notices, b.notices[1:])
+	b.notices[len(b.notices)-1] = notice
+}
+
+// hasNoticeLocked 判断通知列表中是否已有相同文本（不区分级别）；调用方必须持有 b.mu。
+// 通知身份由文本唯一确定，因此同一文本只保留先到达的那条（可能是 info 或 warn）。
+func (b *Bus) hasNoticeLocked(text string) bool {
+	for _, existing := range b.notices {
+		if existing.Text == text {
+			return true
+		}
+	}
+	return false
+}
+
+// countWarningsLocked 统计通知列表中真正的警告数（warn + error，info 不计）；
+// 调用方必须持有 b.mu。
+func (b *Bus) countWarningsLocked() int {
+	count := 0
+	for _, notice := range b.notices {
+		if notice.Level == "warn" || notice.Level == "error" {
+			count++
+		}
+	}
+	return count
+}
+
 // AddWarning 立即把一条警告推送到通知面板，并同步唤醒所有 SSE 订阅者。
 //
 // 与 PublishResult 的区别：AddWarning 不改写 message/error_count，且不等待任务
 // 结束。这让“文件被占用/无权限”等跳过警告在产生时就能显示。warning_count 递增，
-// 表示当前批次新收到的警告数；完全相同的文本只会保留一条，避免全量/扫描两遍
-// 遍历或任务结束摘要重复推送造成刷屏。
+// 表示当前通知中真正的警告数（warn/error）；完全相同的文本只会保留一条，避免
+// 全量/扫描两遍遍历或任务结束摘要重复推送造成刷屏。
 func (b *Bus) AddWarning(msg string) {
 	msg = strings.TrimSpace(msg)
 	if msg == "" {
@@ -358,20 +404,31 @@ func (b *Bus) AddWarning(msg string) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.hasWarningLocked(msg) {
+	// warnings 与 notices 的环形窗口各自独立淘汰，可能不同步；分别判重，
+	// 保证任何一个列表缺失该文本时都能补上，而不是整体跳过。
+	added := false
+	if !b.hasWarningLocked(msg) {
+		b.appendWarningLocked(msg)
+		added = true
+	}
+	if !b.hasNoticeLocked(msg) {
+		b.appendNoticeLocked(Notice{Text: msg, Level: "warn"})
+		added = true
+	}
+	if !added {
 		return
 	}
-	b.appendWarningLocked(msg)
-	b.warningCount = len(b.warnings)
+	b.warningCount = b.countWarningsLocked()
 	b.notifyLocked()
 }
 
-// ClearWarnings 清空全部通知（警告列表、计数与提示消息），并通知前端刷新。
+// ClearWarnings 清空全部通知（警告列表、通知列表、计数与提示消息），并通知前端刷新。
 // 已读水位、逐条关闭等纯前端状态由 NotificationCenter 自行处理。
 func (b *Bus) ClearWarnings() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.warnings = []string{}
+	b.notices = []Notice{}
 	b.warningCount = 0
 	b.errorCount = 0
 	b.message = ""
@@ -380,15 +437,19 @@ func (b *Bus) ClearWarnings() {
 
 // PublishResult 记录一次备份/恢复/维护作业结束的界面摘要。
 //
-// message 覆盖当前提示消息（toast 仍然只由该字段驱动），同时作为一条普通
-// 通知追加进 warnings 列表，使通知面板可回看；与列表已有条目按内容去重。
-// warnings 中非空、且与 Bus 中已有条目不重复的才追加（流式警告已入 Bus 时
-// 不会重复弹通知）。warning_count 始终等于当前通知列表条数；error_count 由
-// 调用方根据本次结果给出。生产路径应在任务/作业结束时调用一次。
+// message 覆盖当前提示消息（toast 仍然只由该字段驱动），同时作为一条 info（本次
+// 有错误时为 error）通知追加进 notices 列表，使通知面板可回看；与列表已有条目按
+// 文本去重。warnings 中非空、且与 Bus 中已有条目不重复的才追加为 warn 通知
+// （流式警告已入 Bus 时不会重复弹通知）。warning_count 统计 notices 中 warn/error
+// 条数，正常完成摘要不再计入；error_count 由调用方根据本次结果给出。生产路径应在
+// 任务/作业结束时调用一次。
 func (b *Bus) PublishResult(message string, warnings []string, errorCount int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if errorCount < 0 {
+		errorCount = 0
+	}
 	seen := make(map[string]struct{}, len(warnings))
 	for _, warning := range warnings {
 		warning = strings.TrimSpace(warning)
@@ -400,27 +461,40 @@ func (b *Bus) PublishResult(message string, warnings []string, errorCount int) {
 		}
 		seen[warning] = struct{}{}
 		// 流式警告已经在 Bus 中（全量/增量运行时的 addWarning/AddWarning），
-		// 这里只跳过重复条目；首次出现的警告仍然追加。
-		if b.hasWarningLocked(warning) {
-			continue
+		// 这里只跳过重复条目；首次出现的警告仍然追加。两个列表的环形窗口
+		// 可能不同步，因此分别判重，避免向某一侧重复追加。
+		if !b.hasWarningLocked(warning) {
+			b.appendWarningLocked(warning)
 		}
-		b.appendWarningLocked(warning)
+		if !b.hasNoticeLocked(warning) {
+			b.appendNoticeLocked(Notice{Text: warning, Level: "warn"})
+		}
 	}
-	// 结束摘要同样进入通知列表：按内容去重，与 warnings（含本次传入的内容）
-	// 重复时不再追加；消息本身仍写入 message 字段供 toast 使用，互不影响。
+	// 结束摘要进入通知列表：按文本去重；有错误时标记为 error，否则 info。
+	// 摘要仍写入 message 字段供 toast 使用，互不影响。
 	if summary := strings.TrimSpace(message); summary != "" {
-		if !b.hasWarningLocked(summary) {
-			b.appendWarningLocked(summary)
+		if !b.hasNoticeLocked(summary) {
+			level := "info"
+			if errorCount > 0 {
+				level = "error"
+			}
+			b.appendNoticeLocked(Notice{Text: summary, Level: level})
 		}
-	}
-	if errorCount < 0 {
-		errorCount = 0
 	}
 	b.message = message
 	b.errorCount = errorCount
-	// warningCount 始终等于当前通知列表条数，避免流式警告在任务结束时被清零。
-	b.warningCount = len(b.warnings)
+	// warningCount 统计 notices 中真正的警告（warn/error），正常完成摘要不计入；
+	// 同时避免流式警告在任务结束时被清零。
+	b.warningCount = b.countWarningsLocked()
 	b.notifyLocked()
+}
+
+// Version 返回当前状态版本号。每次状态变更（notifyLocked）自增，供只读
+// 调用方判断是否需要重新序列化快照；版本号不进入 JSON。
+func (b *Bus) Version() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.version
 }
 
 // Snapshot 返回当前状态的深拷贝。
@@ -432,6 +506,7 @@ func (b *Bus) Snapshot() Snapshot {
 		Active:       cloneActive(b.active),
 		Logs:         cloneLogs(b.logs),
 		Warnings:     cloneStrings(b.warnings),
+		Notices:      cloneNotices(b.notices),
 		Message:      b.message,
 		ErrorCount:   b.errorCount,
 		WarningCount: b.warningCount,
@@ -492,6 +567,12 @@ func cloneLogs(in []LogEntry) []LogEntry {
 
 func cloneStrings(in []string) []string {
 	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneNotices(in []Notice) []Notice {
+	out := make([]Notice, len(in))
 	copy(out, in)
 	return out
 }

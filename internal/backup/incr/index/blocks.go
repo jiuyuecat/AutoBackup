@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -275,6 +276,85 @@ func (q *Queries) InsertBlock(ctx context.Context, b *Block) error {
 	}
 	b.ID = id
 	return nil
+}
+
+// InsertBlocks 批量写入块记录，每批最多 batchInsertLimit 组，返回与输入
+// 顺序一一对应的块 ID 列表，并同时回填 blocks[i].ID。空输入返回空切片。
+//
+// 实现要点：单条多值 INSERT ... RETURNING id，避免每块一次往返（99 万块
+// 时逐条 Exec 是主要瓶颈）。RETURNING 返回的 ID 按 SQLite 实际插入顺序，
+// 这里再按升序排列后映射回输入顺序：AUTOINCREMENT 保证后插入的行 rowid
+// 严格更大，因此升序即插入顺序，与逐条 InsertBlock 的 ID 分配完全一致。
+// 每批内 ID 必须互不相同且数量与输入相等，否则视为异常并报错（正常路径
+// 不会触发；block 表没有触发器）。
+//
+// 唯一键 (hash, size) 冲突时整批失败，与逐条写入一样返回错误；需要跨批
+// 原子性时调用方应先 Begin 事务。
+func (q *Queries) InsertBlocks(ctx context.Context, blocks []Block) ([]int64, error) {
+	ids := make([]int64, len(blocks))
+	for start := 0; start < len(blocks); start += batchInsertLimit {
+		end := start + batchInsertLimit
+		if end > len(blocks) {
+			end = len(blocks)
+		}
+		batch := blocks[start:end]
+		values := make([]string, len(batch))
+		args := make([]any, 0, len(batch)*3)
+		for i := range batch {
+			values[i] = `(?, ?, ?)`
+			args = append(args, batch[i].Hash, batch[i].Size, batch[i].VolumeID)
+		}
+		query := `INSERT INTO block (hash, size, volume_id) VALUES ` +
+			strings.Join(values, ",") + ` RETURNING id`
+		batchIDs, err := q.queryBlockIDs(ctx, query, len(batch), args...)
+		if err != nil {
+			return nil, fmt.Errorf("批量写入 %d 个块失败: %w", len(batch), err)
+		}
+		copy(ids[start:end], batchIDs)
+		for i := range batch {
+			batch[i].ID = batchIDs[i]
+		}
+	}
+	return ids, nil
+}
+
+// queryBlockIDs 执行 INSERT ... RETURNING id 并返回按插入顺序排列的 ID。
+//
+// RETURNING 的行顺序不应用作契约，因此这里排序后再做完整性校验：数量必须
+// 等于 want，且没有重复 ID。排序后的顺序就是插入顺序（AUTOINCREMENT 单调
+// 递增），从而保证与逐条 InsertBlock 的 ID 分配一一对应。
+func (q *Queries) queryBlockIDs(ctx context.Context, query string, want int, args ...any) ([]int64, error) {
+	rows, err := q.q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, want)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("读取插入块的 ID 失败: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("读取插入块的 ID 失败: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("关闭插入块的 ID 查询失败: %w", err)
+	}
+
+	if len(ids) != want {
+		return nil, fmt.Errorf("插入 %d 个块但返回 %d 个 ID", want, len(ids))
+	}
+	slices.Sort(ids)
+	for i := 1; i < len(ids); i++ {
+		if ids[i] == ids[i-1] {
+			return nil, fmt.Errorf("插入块的 ID 出现重复 %d", ids[i])
+		}
+	}
+	return ids, nil
 }
 
 // findBlockHook 由测试注入，用于统计 FindBlock 的调用次数（确认 pipeline

@@ -26,6 +26,7 @@ import (
 	"autobackup/internal/restorejob"
 	"autobackup/internal/scheduler"
 	"autobackup/internal/state"
+	"autobackup/internal/util"
 	webassets "autobackup/web"
 )
 
@@ -82,6 +83,14 @@ type Server struct {
 	systemLatestAt  time.Time
 	systemHistory   []systemHistoryPoint
 	systemStartOnce sync.Once
+
+	// SSE 快照缓存：ticker 每 500ms 触发一次，状态未变时复用上次序列化结果，
+	// 避免对 4 份切片做无意义的深拷贝与 JSON 编码。snapData 一旦写入不再修改，
+	// 可被多个订阅者共享。
+	snapMu      sync.Mutex
+	snapVersion uint64
+	snapData    []byte
+	snapValid   bool
 }
 
 // New 构造 Server；不会启动监听。
@@ -211,14 +220,40 @@ func logWebError(scope string, err error) {
 // isInternalError 判断错误是否更像服务端内部故障而不是客户端参数错误。
 // 只用于决定响应状态与是否隐藏原始错误；无法识别的错误仍按客户端错误处理，
 // 以保留恢复/修复引擎现有的中文校验提示。
+//
+// 判定优先使用类型标记（util.InternalError、500 的 statusError、上下文错误），
+// 不再依赖错误文案。legacyInternalErrorText 只是兼容兜底：config、index、
+// restorejob/validate.go 等包本批次不允许修改，仍会返回未标记的中文错误；
+// 这些包接入 util.MarkInternal 后应删除兜底列表。
 func isInternalError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if util.IsInternal(err) {
+		return true
+	}
+	var statusErr *statusError
+	if errors.As(err, &statusErr) {
+		return statusErr.status >= http.StatusInternalServerError
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
-	message := err.Error()
+	if legacyInternalErrorText(err.Error()) {
+		return true
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		// 用户提供的路径不存在/无权限仍按参数错误处理；其余文件系统错误
+		//（磁盘 IO、句柄异常等）按内部错误处理，不把原始路径细节回给客户端。
+		return !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission)
+	}
+	return false
+}
+
+// legacyInternalErrorText 是尚未接入类型化标记的包的兼容兜底。新增代码不要
+// 依赖文案匹配：在错误产生处用 util.MarkInternal 打标即可。
+func legacyInternalErrorText(message string) bool {
 	for _, marker := range []string{
 		"缺少数据目录",
 		"任务存储未配置",
@@ -236,12 +271,6 @@ func isInternalError(err error) bool {
 			return true
 		}
 	}
-	var pathErr *os.PathError
-	if errors.As(err, &pathErr) {
-		// 用户提供的路径不存在/无权限仍按参数错误处理；其余文件系统错误
-		//（磁盘 IO、句柄异常等）按内部错误处理，不把原始路径细节回给客户端。
-		return !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission)
-	}
 	return false
 }
 
@@ -253,17 +282,6 @@ type errorBody struct {
 func methodNotAllowed(w http.ResponseWriter, r *http.Request, allow string) {
 	w.Header().Set("Allow", allow)
 	writeError(w, r, http.StatusMethodNotAllowed, "method not allowed")
-}
-
-func writeError(w http.ResponseWriter, r *http.Request, status int, msg string) {
-	writeJSON(w, r, status, errorBody{OK: false, Error: msg})
-}
-
-// writeInternalError 统一处理 500：底层错误原文只进日志，客户端只看到固定
-// 中文文案，避免把 SQL、文件路径或索引库细节回传给浏览器。
-func writeInternalError(w http.ResponseWriter, r *http.Request, scope string, err error, msg string) {
-	logWebError(scope, err)
-	writeError(w, r, http.StatusInternalServerError, msg)
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {

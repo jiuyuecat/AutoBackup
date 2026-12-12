@@ -48,7 +48,7 @@ func (s *Server) taskRepair(w http.ResponseWriter, r *http.Request, id string) {
 
 	task, err := s.store.GetTask(r.Context(), id)
 	if err != nil {
-		s.writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
+		writeStoreError(w, r, err, fmt.Sprintf("任务 %q 不存在", id))
 		return
 	}
 	if task.Type != config.TaskTypeIncremental {
@@ -81,7 +81,8 @@ func (s *Server) taskRepair(w http.ResponseWriter, r *http.Request, id string) {
 	writeJSON(w, r, http.StatusOK, repairJobBody{OK: true, Job: *job})
 }
 
-// writeRepairSubmitError 把提交错误映射为 HTTP 状态码。
+// writeRepairSubmitError 把提交错误映射为 HTTP 状态码。分类逻辑集中在此，
+// 写出统一交给 writeError / writeInternalError，避免每个 handler 各自拼状态。
 func writeRepairSubmitError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, config.ErrNotFound):

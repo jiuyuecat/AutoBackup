@@ -28,6 +28,7 @@ function emptySnapshot(): StateSnapshot {
     active: [],
     logs: [],
     warnings: [],
+    notices: [],
     message: '',
     error_count: 0,
     warning_count: 0,
@@ -121,10 +122,109 @@ function scheduleTaskRefresh(snapshot: StateSnapshot): void {
   }, 250)
 }
 
+/**
+ * 同一位置的两条日志是否等价。SSE 每 500ms 推一次完整快照，数组元素每次都是
+ * 新对象，引用比较永远不等；逐条深比较 500 条又太贵，因此用“长度 + 首尾内容”
+ * 判断：日志只追加/从头部淘汰，长度不变且首尾相同时内容必然相同。
+ */
+function sameLogList(left: StateSnapshot['logs'], right: StateSnapshot['logs']): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  if (left.length === 0) return true
+  const first = left[0]
+  const firstRight = right[0]
+  const last = left[left.length - 1]
+  const lastRight = right[right.length - 1]
+  return (
+    first.time === firstRight.time &&
+    first.level === firstRight.level &&
+    first.msg === firstRight.msg &&
+    first.date === firstRight.date &&
+    last.time === lastRight.time &&
+    last.level === lastRight.level &&
+    last.msg === lastRight.msg &&
+    last.date === lastRight.date
+  )
+}
+
+/** 警告列表同理：只追加、满 200 条从头部淘汰。 */
+function sameStringList(left: string[], right: string[]): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  if (left.length === 0) return true
+  return left[0] === right[0] && left[left.length - 1] === right[right.length - 1]
+}
+
+/**
+ * 通知列表同样只追加、满 200 条从头部淘汰；元素是 {text, level} 对象，
+ * 每次都是新引用，因此比较首尾文本与级别。
+ */
+function sameNoticeList(left: StateSnapshot['notices'], right: StateSnapshot['notices']): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  if (left.length === 0) return true
+  const first = left[0]
+  const firstRight = right[0]
+  const last = left[left.length - 1]
+  const lastRight = right[right.length - 1]
+  return (
+    first.text === firstRight.text &&
+    first.level === firstRight.level &&
+    last.text === lastRight.text &&
+    last.level === lastRight.level
+  )
+}
+
+/** 运行中任务列表很短，直接序列化比较，避免漏掉中途字段变化。 */
+function sameActiveList(
+  left: StateSnapshot['active'],
+  right: StateSnapshot['active'],
+): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+function sameTaskList(left: StateSnapshot['tasks'], right: StateSnapshot['tasks']): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+/**
+ * 把快照逐字段写入响应式状态，内容未变的字段不赋值。
+ *
+ * 每帧整体替换 state.snapshot 会让所有依赖 snapshot 的组件重渲染；SSE 500ms
+ * 一帧、内容大多不变，这里做浅层比较后只写变化字段，让 Vue 的依赖追踪跳过
+ * 未变化的部分（日志面板、任务列表、通知面板各自独立更新）。
+ */
 function applySnapshot(snapshot: StateSnapshot, via: 'sse' | 'poll'): void {
   // SSE 已经在推送时，轮询响应通常更旧，直接丢弃避免进度/日志回退。
   if (via === 'poll' && state.connection === 'sse' && hasSSEData) return
-  state.snapshot = snapshot
+  const current = state.snapshot
+  // 连接方式切换（poll ↔ sse、断线重连）时两边的列表可能长度相同但内容不同，
+  // 长度+首尾的增量比较会误判为“未变化”，因此这时强制整体写入一次。
+  const modeChanged =
+    (via === 'sse' && state.connection !== 'sse') ||
+    (via === 'poll' && state.connection !== 'poll')
+  if (modeChanged || !sameTaskList(current.tasks, snapshot.tasks)) {
+    current.tasks = snapshot.tasks
+  }
+  if (modeChanged || !sameActiveList(current.active, snapshot.active)) {
+    current.active = snapshot.active
+  }
+  if (modeChanged || !sameLogList(current.logs, snapshot.logs)) {
+    current.logs = snapshot.logs
+  }
+  if (modeChanged || !sameStringList(current.warnings, snapshot.warnings)) {
+    current.warnings = snapshot.warnings
+  }
+  if (modeChanged || !sameNoticeList(current.notices, snapshot.notices)) {
+    current.notices = snapshot.notices
+  }
+  if (current.message !== snapshot.message) current.message = snapshot.message
+  if (current.error_count !== snapshot.error_count) current.error_count = snapshot.error_count
+  if (current.warning_count !== snapshot.warning_count) current.warning_count = snapshot.warning_count
   if (via === 'sse') {
     hasSSEData = true
     state.connection = 'sse'

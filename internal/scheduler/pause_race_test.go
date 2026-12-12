@@ -130,3 +130,53 @@ func TestCancelPausedQueuedTaskRemovesActiveEntry(t *testing.T) {
 		t.Fatalf("取消后 active 条数 = %d, 期望 0", got)
 	}
 }
+
+// TestCancelAfterResumeQueuedClearsPlaceholder 锁定既有契约：ResumeTask 只清
+// Paused 标志、不移除占位 active 条目（留给运行/结束清理）。若任务随后被取消
+// 且从未真正运行，取消路径的 clearTaskGateLocked -> ClearActivePaused 仍会
+// 移除该占位条目，不会残留一条永不清除的空 Active。
+func TestCancelAfterResumeQueuedClearsPlaceholder(t *testing.T) {
+	bus := state.New(0)
+	s := New(testOptions(newTestStore(t), newFakeClock(at(2026, 12, 8, 10, 0)), newChannelRunner()))
+	s.SetBus(bus)
+
+	// 不启动循环，直接构造 queued 状态，避免异步 dispatch 抢跑。
+	s.mu.Lock()
+	s.started = true
+	s.tasks["a"] = &taskEntry{task: config.Task{ID: "a"}, status: statusQueued}
+	s.queue = append(s.queue, "a")
+	s.mu.Unlock()
+
+	if !s.PauseTask("a") {
+		t.Fatal("queued 任务应可暂停")
+	}
+	if !s.ResumeTask("a") {
+		t.Fatal("ResumeTask 应返回 true")
+	}
+	// 既有契约：Resume 只清 paused，占位条目仍在（由运行或结束路径清理）。
+	a, ok := bus.ActiveByTask("a")
+	if !ok {
+		t.Fatal("Resume 后占位 active 条目应保留（既有契约）")
+	}
+	if a.Paused {
+		t.Fatalf("Resume 后 Paused 应为 false: %+v", a)
+	}
+	if !isPlaceholderActiveForTest(a) {
+		t.Fatalf("Resume 后条目应仍是占位记录: %+v", a)
+	}
+
+	if !s.Cancel("a") {
+		t.Fatal("取消排队任务应返回 true")
+	}
+	if a, ok := bus.ActiveByTask("a"); ok {
+		t.Fatalf("取消后不应残留占位 active 条目: %+v", a)
+	}
+	if got := len(bus.Snapshot().Active); got != 0 {
+		t.Fatalf("取消后 active 条数 = %d, 期望 0", got)
+	}
+}
+
+// isPlaceholderActiveForTest 对应 state 包的占位判定：无 StartedAt、无 Phase。
+func isPlaceholderActiveForTest(a state.Active) bool {
+	return a.StartedAt == "" && a.Phase == ""
+}

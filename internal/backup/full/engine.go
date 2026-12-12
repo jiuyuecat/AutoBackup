@@ -25,6 +25,12 @@ import (
 // maxOutputNameAttempts 限制同一秒内文件名冲突的回退次数，避免异常目录下死循环。
 const maxOutputNameAttempts = 10000
 
+// maxRunWarnings 限制一次运行保留的警告条数，与 state.Bus 的通知上限（200）
+// 保持一致。warnings 与去重 map 组成固定容量环形窗口：窗口满时淘汰最旧一条，
+// 保证几十万唯一路径的 warning 不会长期驻留内存。完整原文始终写入 WARN 日志；
+// 旧条目被淘汰后同一 warning 可能再次记录一次，这是可接受的取舍。
+const maxRunWarnings = 200
+
 // Options 是 Engine 的配置。Log、Bus 可为 nil（测试或无人值守场景）；
 // Now 可注入时钟，nil 表示 time.Now。LockDir 非空时，Run/Cleanup 会获取
 // {LockDir}/{taskid}.lock，防止跨进程重复运行；为空表示不启用任务锁
@@ -56,7 +62,8 @@ func New(opts Options) *Engine {
 // Result 是一次全量备份的结果。
 //
 // OutputPath 是正式 zip 的绝对路径；Files/Bytes 只统计成功写入的文件。
-// Warnings 记录被跳过/清理失败的文件与目录，已按出现顺序去重。
+// Warnings 记录被跳过/清理失败的文件与目录，已按出现顺序去重，最多保留
+// 最近 maxRunWarnings 条（完整原文见 WARN 日志）。
 type Result struct {
 	OutputPath string
 	Files      int64
@@ -224,12 +231,24 @@ func simplifyWarning(taskID, msg string) string {
 }
 
 // recordWarning 只记录警告，不写日志；返回是否为首次出现。
+//
+// warnings 本身既是返回给调用方的列表，也是去重窗口的淘汰顺序：
+// 窗口满时先删除最旧一条的 map 键，再用新消息覆盖该槽位。
 func (rs *runState) recordWarning(msg string) bool {
+	if rs.warned == nil {
+		rs.warned = make(map[string]struct{})
+	}
 	if _, ok := rs.warned[msg]; ok {
 		return false
 	}
+	if len(rs.warnings) >= maxRunWarnings {
+		delete(rs.warned, rs.warnings[0])
+		copy(rs.warnings, rs.warnings[1:])
+		rs.warnings[len(rs.warnings)-1] = msg
+	} else {
+		rs.warnings = append(rs.warnings, msg)
+	}
 	rs.warned[msg] = struct{}{}
-	rs.warnings = append(rs.warnings, msg)
 	return true
 }
 

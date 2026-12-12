@@ -7,6 +7,9 @@
 //
 // 由于连接池被限制为单连接（写事务串行），持有一个 Tx 期间不要在 DB 上
 // 发起查询，否则会等待到事务结束。
+//
+// 需要并发读（恢复文件树、校验等显式只读阶段）时用 OpenReadonly 打开独立
+// 的只读连接池：WAL 下多个读连接可以与唯一的写连接并发，写语义不变。
 package index
 
 import (
@@ -15,8 +18,10 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"modernc.org/sqlite"
@@ -114,6 +119,70 @@ func Open(path string) (*DB, error) {
 		return nil, err
 	}
 	return d, nil
+}
+
+// readonlyPoolSize 返回只读连接池的上限：至少 2 个连接（读并发才有意义），
+// 最多 8 个（再多的并发读对本地 SQLite 只会增加内存与锁竞争）。
+func readonlyPoolSize() int {
+	n := runtime.NumCPU()
+	if n < 2 {
+		return 2
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
+}
+
+// OpenReadonly 打开一个指向同一索引库文件的**独立只读连接池**。
+//
+// 为什么需要它：DB 的连接池被限制为单连接以保证写事务串行（见 Open），
+// 所有查询都排在同一个连接上，恢复/校验这类大量只读查询无法并行。WAL 允许
+// 多个读连接与唯一写连接并发，因此这里另开一个连接池：每个连接在连接钩子
+// 中执行 PRAGMA query_only = ON，任何写入都会被 SQLite 拒绝（只读语义由
+// 数据库强制，而不是靠调用方自觉）。
+//
+// 与 Open 的区别：
+//   - 不创建父目录、不创建空库：库文件不存在时返回 fs.ErrNotExist 包装的错误；
+//   - 不执行迁移、不设置 journal_mode（只读连接不能改库头，WAL 是库级持久
+//     设置，由写连接在 Open 时写入）；
+//   - 连接池上限为 readonlyPoolSize()，连接可并发使用。
+//
+// 返回的 *DB 上的写方法（Insert*/Update*/Delete* 等）会返回
+// “attempt to write a readonly database” 错误；调用方应只使用读方法。
+// 需要跨语句一致视图时可照常 Begin：query_only 下 BEGIN 与读查询可用，
+// 事务内写入同样会被拒绝。关闭仍用 Close。
+func OpenReadonly(path string) (*DB, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("索引数据库路径不能为空")
+	}
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("索引数据库 %q 不存在: %w", path, fs.ErrNotExist)
+		}
+		return nil, fmt.Errorf("检查索引数据库 %q 失败: %w", path, err)
+	}
+
+	drv := &sqlite.Driver{}
+	drv.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, _ string) error {
+		for _, stmt := range []string{busyTimeoutPragma, foreignKeysPragma, "PRAGMA query_only = ON"} {
+			if _, err := conn.ExecContext(context.Background(), stmt, nil); err != nil {
+				return fmt.Errorf("执行只读索引库连接初始化语句 %q 失败: %w", stmt, err)
+			}
+		}
+		return nil
+	})
+
+	db := sql.OpenDB(driverConnector{drv: drv, name: path})
+	size := readonlyPoolSize()
+	db.SetMaxOpenConns(size)
+	db.SetMaxIdleConns(size)
+
+	if err := db.PingContext(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("打开只读索引数据库 %q 失败: %w", path, err)
+	}
+	return &DB{Queries: &Queries{q: db}, db: db, path: path}, nil
 }
 
 // Close 关闭数据库。可重复调用。

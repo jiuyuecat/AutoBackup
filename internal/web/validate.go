@@ -3,7 +3,6 @@ package web
 import (
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -27,15 +26,6 @@ type validationErrorBody struct {
 	Error string `json:"error"`
 	Field string `json:"field"`
 	Step  int    `json:"step"`
-}
-
-func writeValidationError(w http.ResponseWriter, r *http.Request, e *validationError) {
-	writeJSON(w, r, http.StatusBadRequest, validationErrorBody{
-		OK:    false,
-		Error: e.Msg,
-		Field: e.Field,
-		Step:  e.Step,
-	})
 }
 
 // validationStepForField 把 config.ValidateTask 的字段名映射到向导步骤：
