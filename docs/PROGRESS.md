@@ -57,6 +57,7 @@
 - 发版落地（commit 2e82dfd / 5ef94e6，tag v1.2.8-001）：代码与 tag 已推 Gitee + 自建 Gitea；Gitee Release 已建（id 1445345，标记预发布），**但 Gitee 公开 API 无 Release 附件上传接口**（有效 token 下 `/releases/{id}/assets` 仍返回 HTML 404，列表接口同 token 正常 200，确认非权限/路由存在性问题），且 Gitee→GitHub 同步不带 Release，故 GitHub 侧 Release 为空。
 - 决定：**两个常用平台产物（win_x64 / linux_x64，共约 28MB）直接随仓库发布**，`.gitignore` 移除 `/bin/` 与 `*.exe` 忽略；用户从仓库 `bin/` 目录下载。Release description 说明在 bin 目录下载。Gitee contents API 已确认两个文件完整入库（size 一致、有 download_url）。
 - 注意：检查更新读到 Gitee Release 的 tag/说明后可提示新版本，“前往下载”跳 Release 页；实际 exe 需用户到仓库 bin/ 目录下载。
+- v1.2.8-002（tag，HEAD=3f75b97）：删除主页“任务列表加载失败”与系统状态页“系统状态刷新失败”两处断连红色横幅（含重试按钮）；重建前端 dist 与 win_x64/linux_x64 产物。合并了用户在 Gitee 网页添加的 LICENSE（commit e5aa405），两端 main/tag 已对齐；全门禁通过（Go 30 包 + 前端 58 测试 + typecheck/build）。
 
 ## 阶段总览
 
