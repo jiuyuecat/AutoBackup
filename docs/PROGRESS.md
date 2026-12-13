@@ -46,6 +46,16 @@
 - 待复验：正式 Linux 发行版的 systemd 部署
 - 最近更新：2026-12-12（新增封卷双缓冲+开关、任务暂停/继续、ETA 改 max、磁盘卡片对齐、校验进度/去重/结果复用/并行化，以及审查后修复批次：暂停竞态/幽灵Active/verify计划加固/块大小校验/compact批量/全量节流/meta_json省内存；全项目 gofmt/vet/test(28包)、改动包 race、双平台交叉编译、前端 typecheck/build/23 测试全通过，浏览器验收通过；尚未提交推送）
 
+### 检查更新 Level 1 + 固定产物名（2026-12-13）
+
+- 决定：**检查更新采用 Level 1（只检查、提示前往下载，不自动替换）**。后端并发查 GitHub + Gitee 的 releases 列表（`/releases?per_page=20`），按标准 SemVer 取最高版本，与本地 `version.Version` 比较；404/空列表按“暂无发布”处理，双源网络失败返回 503。新增 `GET /api/update/check`。
+- 决定：版本方案采用**四段兼容的标准 SemVer 预发布**：正式线 v1.2.7 → v1.2.8；测试线 v1.2.8-001 → v1.2.8-002 → v1.2.8（预发布严格低于同版本正式版，序号按数值比较）。本次改动发 **v1.2.8-001**（测试版）。
+- 设置页新增“检查更新”卡片 + **接收测试版更新**开关（设置键 `update.prerelease`，默认 false）：关闭时过滤所有预发布，只看正式版；开启时包含预发布。切换开关后旧检查结果失效，需重新检查。
+- 决定：**发布产物名固定不带版本号**（`autobackup_{平台}`，如 `autobackup_win_x64.exe` / `autobackup_linux_x64`），以支持 exe 双击直接启动与原地覆盖更新；版本信息仍由 ldflags 注入 `internal/version`，并在 WebUI“关于”页展示。两个构建脚本与 README/DEVELOPMENT/DEPLOYMENT/deploy 文档/服务安装脚本已改；DEVELOPMENT 设置表同步修正 `web.host` 默认值为 `::` 并补 `update.prerelease`。
+- Level 2（一键下载并自替换）已做只读可行性评估：难度中偏高、约 1–2 人周；风险集中在 Windows 服务重启、Linux 非 root 权限，且需 Release 附带 `checksums.txt`。**暂不实施**，先跑稳 Level 1。
+- 验证：全项目 gofmt/vet/test（30 包）、改动包 race、双平台交叉编译、前端 typecheck/build/58 测试全通过；`bash -n build.sh`、PowerShell 解析检查通过。
+- 注意：Gitee/GitHub 仓库已推送代码与 tag，但两者 Release 均为空，检查更新上线初期显示“暂无发布版本”；需发版时在 Gitee（及 GitHub）建 Release 并上传 7 个固定名资产后才有数据。
+
 ## 阶段总览
 
 | 阶段 | 状态 | 完成标准 |

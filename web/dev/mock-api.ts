@@ -60,7 +60,10 @@ const mockSettings: Record<string, string> = {
   'web.port': '8234',
   'log.level': 'info',
   'incr.seal_async': 'true',
+  'update.prerelease': 'false',
 }
+/** 检查更新是否包含测试版；由 PUT /api/settings 的 update.prerelease 驱动。 */
+let mockUpdatePrerelease = false
 let message = '开发模式 mock API 已启动'
 let errorCount = 0
 
@@ -1439,6 +1442,45 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
+  // 检查更新：按测试版开关模拟不同结果，便于开发环境验证设置页卡片。
+  if (path === '/api/update/check') {
+    const currentVersion = 'v1.2.7'
+    if (!mockUpdatePrerelease) {
+      sendJSON(res, 200, {
+        status: 'up_to_date',
+        current_version: currentVersion,
+        latest_version: currentVersion,
+        published_at: '',
+        release_notes: '',
+        release_url: '',
+        assets: [],
+        sources_checked: ['github', 'gitee'],
+        sources_ok: ['github'],
+      })
+      return
+    }
+    const releaseUrl = 'https://github.com/jiuyuecat/AutoBackup/releases'
+    sendJSON(res, 200, {
+      status: 'update_available',
+      current_version: currentVersion,
+      latest_version: 'v1.2.8-001',
+      published_at: '2026-12-12T08:00:00Z',
+      release_notes:
+        '新增：恢复向导支持只恢复选中目录。\n修复：增量任务取消后可能残留临时卷的问题。',
+      release_url: releaseUrl,
+      assets: [
+        {
+          name: 'AutoBackup-v1.2.8-001-x64.exe',
+          url: `${releaseUrl}/download/v1.2.8-001/AutoBackup-v1.2.8-001-x64.exe`,
+          size: 12_345_678,
+        },
+      ],
+      sources_checked: ['github', 'gitee'],
+      sources_ok: ['github'],
+    })
+    return
+  }
+
   if (path === '/api/notifications/clear') {
     if (method !== 'POST') {
       sendError(res, 405, 'method not allowed')
@@ -1513,6 +1555,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
         mockSettings[key] = String(value)
       }
     }
+    const prereleaseRaw = mockSettings['update.prerelease']
+    mockUpdatePrerelease = prereleaseRaw === 'true' || prereleaseRaw === '1'
+    mockSettings['update.prerelease'] = mockUpdatePrerelease ? 'true' : 'false'
     sendJSON(res, 200, {
       ok: true,
       settings: { ...mockSettings },

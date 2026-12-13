@@ -11,15 +11,15 @@ $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 
 # 目标表: Name / Goos / Goarch / Goarm（arm 用 7，其余空字符串）/ Out
-# {VER} 在构建时替换为纯版本号（如 v1.2.7），便于区分不同版本产物。
+# 产物名固定不带版本号，便于双击启动与原地覆盖更新；版本信息由 ldflags 注入。
 $targets = @(
-    @{ Name = "win_x64";      Goos = "windows"; Goarch = "amd64"; Goarm = ""; Out = "autobackup-{VER}_win_x64.exe" }
-    @{ Name = "win_arm64";    Goos = "windows"; Goarch = "arm64"; Goarm = ""; Out = "autobackup-{VER}_win_arm64.exe" }
-    @{ Name = "win_x86";      Goos = "windows"; Goarch = "386";   Goarm = ""; Out = "autobackup-{VER}_win_x86.exe" }
-    @{ Name = "linux_x64";    Goos = "linux";   Goarch = "amd64"; Goarm = ""; Out = "autobackup-{VER}_linux_x64" }
-    @{ Name = "linux_arm64";  Goos = "linux";   Goarch = "arm64"; Goarm = ""; Out = "autobackup-{VER}_linux_arm64" }
-    @{ Name = "linux_x86";    Goos = "linux";   Goarch = "386";   Goarm = ""; Out = "autobackup-{VER}_linux_x86" }
-    @{ Name = "linux_arm32v7"; Goos = "linux";  Goarch = "arm";   Goarm = "7"; Out = "autobackup-{VER}_linux_arm32v7" }
+    @{ Name = "win_x64";      Goos = "windows"; Goarch = "amd64"; Goarm = ""; Out = "autobackup_win_x64.exe" }
+    @{ Name = "win_arm64";    Goos = "windows"; Goarch = "arm64"; Goarm = ""; Out = "autobackup_win_arm64.exe" }
+    @{ Name = "win_x86";      Goos = "windows"; Goarch = "386";   Goarm = ""; Out = "autobackup_win_x86.exe" }
+    @{ Name = "linux_x64";    Goos = "linux";   Goarch = "amd64"; Goarm = ""; Out = "autobackup_linux_x64" }
+    @{ Name = "linux_arm64";  Goos = "linux";   Goarch = "arm64"; Goarm = ""; Out = "autobackup_linux_arm64" }
+    @{ Name = "linux_x86";    Goos = "linux";   Goarch = "386";   Goarm = ""; Out = "autobackup_linux_x86" }
+    @{ Name = "linux_arm32v7"; Goos = "linux";  Goarch = "arm";   Goarm = "7"; Out = "autobackup_linux_arm32v7" }
 )
 $defaultTargets = @("win_x64", "linux_x64")
 
@@ -54,10 +54,6 @@ if (-not $SkipWeb -and (Test-Path "web/package.json")) {
 
 $version = (git describe --tags --always --dirty 2>$null)
 if (-not $version) { $version = "dev" }
-# 产物文件名用的纯版本号：取最近的 tag，去掉 -dirty/-N-gSHA 后缀。
-$verTag = (git describe --tags --abbrev=0 2>$null)
-if ($verTag) { $fileVer = $verTag }
-else { $fileVer = $version -replace '-dirty$','' -replace '-[0-9]+-g[0-9a-f]+$','' }
 $commit = (git rev-parse --short HEAD 2>$null)
 if (-not $commit) { $commit = "none" }
 $buildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -71,7 +67,7 @@ New-Item -ItemType Directory -Force -Path bin | Out-Null
 $env:CGO_ENABLED = "0"
 $built = @()
 foreach ($t in $selected) {
-    $out = $t.Out -replace '\{VER\}', $fileVer
+    $out = $t.Out
     $suffix = if ($t.Goarm) { ", GOARM=$($t.Goarm)" } else { "" }
     Write-Host "==> $($t.Name) ($($t.Goos)/$($t.Goarch)$suffix) -> $out"
     $env:GOOS = $t.Goos

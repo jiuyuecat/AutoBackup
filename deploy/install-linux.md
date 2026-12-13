@@ -2,7 +2,7 @@
 
 本文说明如何把 AutoBackup 作为 systemd 系统服务安装到 Linux x64。文件：
 
-- `autobackup-v1.2.7_linux_x64`：Linux 可执行文件（`scripts/build.sh` 产物，命名格式 `autobackup-v{版本}_{平台}`）。
+- `autobackup_linux_x64`：Linux 可执行文件（`scripts/build.sh` 产物，固定名 `autobackup_{平台}`，不带版本号）。
 - `deploy/autobackup.service`：systemd unit 模板。
 
 以下命令需要 root 或 `sudo`。示例假设当前目录是解压后的发布目录。
@@ -37,7 +37,7 @@ sudo install -d -o autobackup -g autobackup -m 0750 /var/lib/autobackup
 ## 2. 安装可执行文件
 
 ```bash
-sudo install -o root -g root -m 0755 autobackup-v1.2.7_linux_x64 /usr/local/bin/autobackup
+sudo install -o root -g root -m 0755 autobackup_linux_x64 /usr/local/bin/autobackup
 /usr/local/bin/autobackup --version
 ```
 

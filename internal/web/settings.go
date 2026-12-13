@@ -245,6 +245,13 @@ func normalizeSettingValue(key string, raw json.RawMessage) (string, error) {
 			return "", errors.New("增量封卷后台写入必须是布尔值")
 		}
 		return strconv.FormatBool(value), nil
+
+	case config.SettingUpdatePrerelease:
+		value, ok := rawBool(raw)
+		if !ok {
+			return "", errors.New("接收测试版更新必须是布尔值")
+		}
+		return strconv.FormatBool(value), nil
 	}
 	return "", fmt.Errorf("未知的设置项 %q", key)
 }

@@ -426,6 +426,35 @@ export interface FsListing {
   entries: FsEntry[]
 }
 
+// ---- 检查更新（GET /api/update/check） ----
+
+/** 更新检查结果状态；后端固定返回这四种之一。 */
+export type UpdateStatus = 'update_available' | 'up_to_date' | 'no_releases' | 'dev_build'
+
+/** 新版本发布附带的下载文件。 */
+export interface UpdateAsset {
+  name: string
+  url: string
+  size: number
+}
+
+/** GET /api/update/check 的响应；缺失字段由 client 归一化为空值。 */
+export interface UpdateCheckResult {
+  status: UpdateStatus
+  current_version: string
+  latest_version: string
+  /** 发布时间（RFC3339）；为空串表示未提供。 */
+  published_at: string
+  /** 更新说明，保留原始换行。 */
+  release_notes: string
+  release_url: string
+  assets: UpdateAsset[]
+  /** 本次实际查询的发布源。 */
+  sources_checked: string[]
+  /** 本次查询成功的发布源。 */
+  sources_ok: string[]
+}
+
 export type ConfigImportAction = 'created' | 'updated'
 
 export interface ConfigImportItem {

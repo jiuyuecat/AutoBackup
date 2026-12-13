@@ -33,6 +33,9 @@ import type {
   SystemStatus,
   TaskDTO,
   TaskPayload,
+  UpdateAsset,
+  UpdateCheckResult,
+  UpdateStatus,
 } from './types'
 
 /**
@@ -855,6 +858,56 @@ export async function startCleanup(
 export async function fetchVersion(): Promise<string> {
   const data = await request<{ ok: true; version?: string }>('/version')
   return data.version ?? ''
+}
+
+// ---- 检查更新 ----
+
+const UPDATE_STATUSES: UpdateStatus[] = [
+  'update_available',
+  'up_to_date',
+  'no_releases',
+  'dev_build',
+]
+
+/** 只接受契约内的四种状态；未知值直接报错，避免把异常结果当正常版本展示。 */
+function normalizeUpdateStatus(value: unknown): UpdateStatus {
+  if (typeof value !== 'string' || !UPDATE_STATUSES.includes(value as UpdateStatus)) {
+    throw new ApiError('服务返回了无法识别的更新状态。', 0)
+  }
+  return value as UpdateStatus
+}
+
+function normalizeUpdateAssets(raw: unknown): UpdateAsset[] {
+  if (!Array.isArray(raw)) return []
+  const assets: UpdateAsset[] = []
+  for (const item of raw) {
+    const record = asRecord(item)
+    const name = textField(record, 'name')
+    const url = textField(record, 'url')
+    if (name === '' || url === '') continue
+    assets.push({ name, url, size: numberField(record, 'size') })
+  }
+  return assets
+}
+
+function normalizeUpdateResult(raw: unknown): UpdateCheckResult {
+  const record = asRecord(raw)
+  return {
+    status: normalizeUpdateStatus(record.status),
+    current_version: textField(record, 'current_version'),
+    latest_version: textField(record, 'latest_version'),
+    published_at: textField(record, 'published_at'),
+    release_notes: textField(record, 'release_notes'),
+    release_url: textField(record, 'release_url'),
+    assets: normalizeUpdateAssets(record.assets),
+    sources_checked: stringArrayField(record, 'sources_checked'),
+    sources_ok: stringArrayField(record, 'sources_ok'),
+  }
+}
+
+/** GET /api/update/check：查询最新发布版本，错误由 request 统一归一化为 ApiError。 */
+export async function checkUpdate(signal?: AbortSignal): Promise<UpdateCheckResult> {
+  return normalizeUpdateResult(await request<unknown>('/update/check', { signal }))
 }
 
 function normalizeSystemHistory(raw: unknown): SystemHistoryPoint[] {

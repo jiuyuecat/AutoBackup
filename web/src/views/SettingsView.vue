@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { exportConfig, getSettings, importConfig, updateSettings } from '../api/client'
-import type { ConfigImportResult } from '../api/types'
-import { messageOf, refreshTasks } from '../stores/app'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { checkUpdate, exportConfig, getSettings, importConfig, updateSettings } from '../api/client'
+import type { ConfigImportResult, UpdateCheckResult } from '../api/types'
+import { messageOf, refreshTasks, useAppStore } from '../stores/app'
 
 interface SettingsForm {
   host: string
   port: number
   logLevel: string
   incrSealAsync: boolean
+  updatePrerelease: boolean
 }
 
 interface ViewBanner {
@@ -29,6 +30,7 @@ const form = reactive<SettingsForm>({
   port: 8234,
   logLevel: 'info',
   incrSealAsync: true,
+  updatePrerelease: false,
 })
 
 const loading = ref(true)
@@ -43,6 +45,34 @@ const importText = ref('')
 const importError = ref('')
 const importResult = ref<ConfigImportResult | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
+
+const store = useAppStore()
+const updateChecking = ref(false)
+const updateResult = ref<UpdateCheckResult | null>(null)
+const updateError = ref('')
+/** 切换测试版开关后旧检查结果失效，用这条提示要求重新检查。 */
+const updateStaleHint = ref('')
+
+/** 优先用更新接口返回的当前版本；未检查时回落到侧栏使用的 /api/version。 */
+const currentVersionText = computed(
+  () => updateResult.value?.current_version || store.version || '未知',
+)
+
+/**
+ * 测试版开关决定检查更新的过滤条件，切换后旧结果不再可信。
+ * sync 触发是为了在加载/保存回填表单时能用 loading/saving 直接跳过，避免误清空。
+ */
+watch(
+  () => form.updatePrerelease,
+  () => {
+    if (loading.value || saving.value) return
+    if (updateResult.value === null && updateError.value === '') return
+    updateResult.value = null
+    updateError.value = ''
+    updateStaleHint.value = '设置已更改，请重新检查'
+  },
+  { flush: 'sync' },
+)
 
 function parseInteger(value: string | undefined, fallback: number): number {
   const parsed = Number(value)
@@ -62,6 +92,7 @@ function formFromSettings(settings: Record<string, string>): SettingsForm {
     port: parseInteger(settings['web.port'], 8234),
     logLevel: settings['log.level'] ?? 'info',
     incrSealAsync: parseBool(settings['incr.seal_async'], true),
+    updatePrerelease: settings['update.prerelease'] === 'true',
   }
 }
 
@@ -72,6 +103,7 @@ function toPayload(value: SettingsForm): Record<string, string> {
     'web.port': String(value.port),
     'log.level': value.logLevel,
     'incr.seal_async': value.incrSealAsync ? 'true' : 'false',
+    'update.prerelease': value.updatePrerelease ? 'true' : 'false',
   }
 }
 
@@ -237,6 +269,45 @@ function clearImport(): void {
   importError.value = ''
 }
 
+/** 版本号统一展示为 v 前缀；空值给中文兜底。 */
+function displayVersion(version: string): string {
+  const text = version.trim()
+  if (text === '') return '未知版本'
+  return /^v/i.test(text) ? text : `v${text}`
+}
+
+/** 发布时间转为本地时间；无法解析的原始文本原样展示，不隐藏服务端信息。 */
+function formatPublishedAt(value: string): string {
+  const text = value.trim()
+  if (text === '') return ''
+  const date = new Date(text)
+  if (Number.isNaN(date.getTime())) return text
+  return date.toLocaleString('zh-CN', { hour12: false })
+}
+
+async function checkForUpdate(): Promise<void> {
+  if (updateChecking.value) return
+  updateChecking.value = true
+  updateError.value = ''
+  updateResult.value = null
+  updateStaleHint.value = ''
+  // 检查期间若开关被切换，返回的结果对应旧过滤条件，直接丢弃。
+  const requestedPrerelease = form.updatePrerelease
+  try {
+    const result = await checkUpdate()
+    if (form.updatePrerelease !== requestedPrerelease) {
+      updateStaleHint.value = '设置已更改，请重新检查'
+      return
+    }
+    updateResult.value = result
+  } catch (err) {
+    if (form.updatePrerelease !== requestedPrerelease) return
+    updateError.value = messageOf(err)
+  } finally {
+    updateChecking.value = false
+  }
+}
+
 onMounted(() => {
   void load()
 })
@@ -345,6 +416,76 @@ onMounted(() => {
         </div>
       </section>
 
+      <section id="settings-update" class="card settings-card settings-update-card">
+        <div class="card-h settings-update-head">
+          <h2>检查更新</h2>
+          <div class="settings-update-actions">
+            <span class="hint">当前版本 {{ currentVersionText }}</span>
+            <button
+              type="button"
+              class="btn"
+              :disabled="updateChecking"
+              @click="checkForUpdate"
+            >
+              {{ updateChecking ? '检查中…' : '检查更新' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="field settings-update-prerelease">
+          <div class="hint">
+            测试版版本号带 -001、-002 这类后缀，仅用于提前验证；默认关闭，正式版用户无需开启。
+          </div>
+          <label class="check-row" for="settings-update-prerelease">
+            <input
+              id="settings-update-prerelease"
+              v-model="form.updatePrerelease"
+              type="checkbox"
+              :disabled="loading || saving || loadError !== ''"
+            />
+            <span>接收测试版更新</span>
+          </label>
+        </div>
+
+        <div v-if="updateStaleHint" class="hint" role="status">{{ updateStaleHint }}</div>
+
+        <div v-if="updateError" class="field-error" role="alert">
+          检查更新失败：{{ updateError }}
+        </div>
+
+        <div v-else-if="updateResult" class="update-result">
+          <template v-if="updateResult.status === 'update_available'">
+            <p class="update-title">
+              发现新版本 {{ displayVersion(updateResult.latest_version) }}
+            </p>
+            <p v-if="formatPublishedAt(updateResult.published_at) !== ''" class="hint">
+              发布时间：{{ formatPublishedAt(updateResult.published_at) }}
+            </p>
+            <pre
+              v-if="updateResult.release_notes.trim() !== ''"
+              class="update-notes"
+            >{{ updateResult.release_notes }}</pre>
+            <div v-if="updateResult.release_url !== ''" class="update-download">
+              <a
+                class="btn btn-primary"
+                :href="updateResult.release_url"
+                target="_blank"
+                rel="noopener"
+              >
+                前往下载
+              </a>
+            </div>
+          </template>
+          <p v-else-if="updateResult.status === 'up_to_date'" class="update-title">
+            已是最新版本
+          </p>
+          <p v-else-if="updateResult.status === 'no_releases'" class="update-title">
+            暂无发布版本
+          </p>
+          <p v-else class="update-title">开发版本，跳过更新检查</p>
+        </div>
+      </section>
+
       <section id="settings-yaml" class="card settings-card settings-yaml-card">
         <div class="card-h settings-yaml-head">
           <h2>任务配置导入 / 导出</h2>
@@ -445,7 +586,7 @@ onMounted(() => {
   scroll-margin-top: calc(var(--header-h) + 14px);
 }
 
-/* 左列纵向堆叠：Web/端口 → 日志级别 → 增量备份 */
+/* 左列纵向堆叠：Web/端口 → 日志级别 → 增量备份 → 检查更新 */
 #settings-web {
   grid-column: 1;
   grid-row: 1;
@@ -459,6 +600,11 @@ onMounted(() => {
 #settings-incr {
   grid-column: 1;
   grid-row: 3;
+}
+
+#settings-update {
+  grid-column: 1;
+  grid-row: 4;
 }
 
 .settings-card {
@@ -494,9 +640,64 @@ onMounted(() => {
   grid-template-columns: minmax(0, 1fr);
 }
 
+.settings-update-card h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settings-update-head {
+  margin-bottom: 0;
+}
+
+.settings-update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-left: auto;
+}
+
+.update-result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.update-title {
+  margin: 0;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.update-notes {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.update-download {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .settings-yaml-card {
   grid-column: 2;
-  grid-row: 1 / span 3;
+  grid-row: 1 / span 4;
 }
 
 .settings-yaml-head {
@@ -552,16 +753,17 @@ onMounted(() => {
   color: var(--err);
 }
 
-/* 左列三张卡片纵向堆叠后每列可用宽度变小，窄于 1100px 时回到单列更易读 */
+/* 左列四张卡片纵向堆叠后每列可用宽度变小，窄于 1100px 时回到单列更易读 */
 @media (max-width: 1100px) {
   .settings-sections {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  /* 单列时恢复自然流：左列三张按顺序堆叠，yaml 卡片排最后 */
+  /* 单列时恢复自然流：左列四张按顺序堆叠，yaml 卡片排最后 */
   #settings-web,
   #settings-logs,
   #settings-incr,
+  #settings-update,
   .settings-yaml-card {
     grid-column: 1;
     grid-row: auto;

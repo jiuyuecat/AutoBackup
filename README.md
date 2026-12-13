@@ -35,13 +35,13 @@ scripts/build.sh --target=linux_arm64   # Windows: ... -Target linux_arm64
 # 可用目标: win_x64 win_arm64 win_x86 linux_x64 linux_arm64 linux_x86 linux_arm32v7
 ```
 
-所有目标均由构建脚本统一注入版本信息（`-trimpath -ldflags`：`Version` / `Commit` / `BuildDate`），无需手写 `CGO_ENABLED` / `GOOS` / `GOARCH` 命令；Linux ARMv7 目标由脚本设置 `GOARM=7`。
+所有目标均由构建脚本统一注入版本信息（`-trimpath -ldflags`：`Version` / `Commit` / `BuildDate`），无需手写 `CGO_ENABLED` / `GOOS` / `GOARCH` 命令；Linux ARMv7 目标由脚本设置 `GOARM=7`。产物名固定为 `autobackup_{平台}`（如 `autobackup_win_x64.exe`、`autobackup_linux_x64`），不带版本号，方便双击启动与原地覆盖更新；版本信息由内部 `version` 注入，可在 WebUI“关于”页查看。
 
 启动后终端会打印 WebUI 地址，程序不会自动打开浏览器：
 
 ```bash
-./bin/autobackup-v1.2.7_linux_x64 --data-dir=/var/lib/autobackup
-# Windows: bin\autobackup-v1.2.7_win_x64.exe --data-dir="C:\ProgramData\AutoBackup"
+./bin/autobackup_linux_x64 --data-dir=/var/lib/autobackup
+# Windows: bin\autobackup_win_x64.exe --data-dir="C:\ProgramData\AutoBackup"
 ```
 
 打开 `http://127.0.0.1:8234/`，在向导中创建第一个任务。其他参数见 `--help`，安装与服务见 [部署文档](docs/DEPLOYMENT.md)。

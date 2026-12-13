@@ -14,13 +14,13 @@
     服务显示名，默认 AutoBackup。
 
 .PARAMETER ExePath
-    autobackup-v1.2.7_win_x64.exe 的路径（命名格式 autobackup-v{版本}_{平台}.exe）。
+    autobackup_win_x64.exe 的路径（固定名 autobackup_{平台}.exe，不带版本号）。
 
 .PARAMETER DataDir
     数据目录。省略时使用可执行文件所在目录。
 
 .EXAMPLE
-    .\install-service.ps1 -ExePath "C:\Program Files\AutoBackup\autobackup-v1.2.7_win_x64.exe" -DataDir "C:\ProgramData\AutoBackup"
+    .\install-service.ps1 -ExePath "C:\Program Files\AutoBackup\autobackup_win_x64.exe" -DataDir "C:\ProgramData\AutoBackup"
 #>
 [CmdletBinding()]
 param(

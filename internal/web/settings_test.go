@@ -51,9 +51,10 @@ func TestSettingsGetDefaults(t *testing.T) {
 		t.Fatal("ok 应为 true")
 	}
 	want := map[string]string{
-		"web.host":  "::",
-		"web.port":  "8234",
-		"log.level": "info",
+		"web.host":          "::",
+		"web.port":          "8234",
+		"log.level":         "info",
+		"update.prerelease": "false",
 	}
 	for key, value := range want {
 		if body.Settings[key] != value {
@@ -185,6 +186,9 @@ func TestSettingsUpdateRejectsInvalid(t *testing.T) {
 		{"port null", "web.port", nil},
 		{"retired open browser", "web.open_browser", true},
 		{"level invalid", "log.level", "verbose"},
+		{"prerelease invalid", config.SettingUpdatePrerelease, "maybe"},
+		{"prerelease null", config.SettingUpdatePrerelease, nil},
+		{"prerelease number", config.SettingUpdatePrerelease, 1},
 		{"retired mode", "mode", "parallel"},
 		{"retired parallel", "parallel.max", 8},
 		{"retired msg", "msg", "x"},
@@ -278,5 +282,57 @@ func TestSettingsSealAsyncNormalization(t *testing.T) {
 	})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("非法值状态码 = %d，期望 400", rec.Code)
+	}
+}
+
+func TestSettingsUpdatePrereleaseNormalization(t *testing.T) {
+	srv, store := newStoreEnv(t)
+	cases := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"bool true", true, "true"},
+		{"bool false", false, "false"},
+		{"string true", "true", "true"},
+		{"string false", "false", "false"},
+		{"string one", "1", "true"},
+		{"string zero", "0", "false"},
+		{"string uppercase", "TRUE", "true"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doJSONRequest(t, srv, http.MethodPut, "/api/settings", map[string]any{
+				config.SettingUpdatePrerelease: tc.value,
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("状态码 = %d，期望 200，响应 %s", rec.Code, rec.Body.String())
+			}
+			settings, err := store.GetSettings(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := settings[config.SettingUpdatePrerelease]; got != tc.want {
+				t.Fatalf("update.prerelease = %q，期望 %q", got, tc.want)
+			}
+		})
+	}
+
+	// 非法值返回 400 且不落库；错误文案由契约固定。
+	rec := doJSONRequest(t, srv, http.MethodPut, "/api/settings", map[string]any{
+		config.SettingUpdatePrerelease: "maybe",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法值状态码 = %d，期望 400", rec.Code)
+	}
+	var body settingFieldErrorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("解析响应失败: %v", err)
+	}
+	if body.Field != config.SettingUpdatePrerelease {
+		t.Errorf("field = %q，期望 %q", body.Field, config.SettingUpdatePrerelease)
+	}
+	if body.Error != "接收测试版更新必须是布尔值" {
+		t.Errorf("error = %q", body.Error)
 	}
 }

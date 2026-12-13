@@ -241,10 +241,11 @@ CREATE TABLE run_history (
 
 | key | 默认值 | 说明 |
 |---|---|---|
-| `web.host` | `0.0.0.0` | 监听地址（默认所有网卡） |
+| `web.host` | `::` | 监听地址（默认 `::` 双栈同时监听 IPv4 与 IPv6；`0.0.0.0` 仅 IPv4） |
 | `web.port` | `8234` | 端口 |
 | `log.level` | `info` | trace/debug/info/warn/error |
 | `incr.seal_async` | `true` | 增量封卷双缓冲：`true` 后台写入（适合固态盘），`false` 同步封卷等待磁盘（适合机械盘）。`RestartRequired=false`：保存后对下次启动的任务立即生效，运行中的任务沿用启动时快照的模式。 |
+| `update.prerelease` | `false` | 检查更新时是否接收测试版（预发布）版本：`true` 时包含 `vX.Y.Z-001` 这类预发布；`false`（默认）只看正式版。`RestartRequired=false`：保存后下次检查更新立即生效。 |
 
 应用库固定为单 v1 schema（`schema_migrations` 只有 v1）；不读取、不升级旧版本数据库，旧库需重建数据目录。v1 不自动打开浏览器，启动日志输出 WebUI 访问地址。
 
@@ -1014,7 +1015,7 @@ powershell -File scripts/build.ps1 -All -SkipWeb
 
 - 所有目标统一带 `-trimpath -ldflags`；`internal/version` 的 `Version`、`Commit`、`BuildDate` 由脚本通过 ldflags 注入，避免命令副本漏传参数导致产物显示 `dev/none/unknown`。
 - `web/dist` 提交到仓库，保证 `go build` 不依赖 npm。
-- 发布产物：`bin/` 下上述七个平台单文件，命名格式为 `autobackup-v{版本}_{平台}`（版本取 git tag/commit，如 `autobackup-v1.2.7_win_x64.exe`、`autobackup-v1.2.7_linux_arm32v7`），附 `deploy/` 下的 systemd unit 与 Windows 服务安装说明。
+- 发布产物：`bin/` 下上述七个平台单文件，命名为固定名 `autobackup_{平台}`（如 `autobackup_win_x64.exe`、`autobackup_linux_arm32v7`），**不带版本号**，便于双击启动与原地覆盖更新；版本信息由 ldflags 注入 `internal/version`，并在 WebUI“关于”页展示。附 `deploy/` 下的 systemd unit 与 Windows 服务安装说明。
 - 需要新架构时，在构建脚本的目标表中增加一项即可，不改业务代码。
 
 ## 19. 编码约定
