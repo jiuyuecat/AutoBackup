@@ -7,8 +7,9 @@
 - 阶段：**P0–P6 全部完成**
 - 当前版本：**`v1.2.7`（含导出读取优化、暂停/布局/主题/IPv6 等后续修正）**；应用库与索引库均为单 v1 schema，不兼容旧版本数据，旧库需重建数据目录
 - 发布 tag：`v1.2.0`~`v1.2.6`；历史 tag `phase-0` ~ `phase-6` 与 `V1.0` ~ `V1.24`（`v1.2.7` 本次重新推送；v1.2.8 tag 已撤销）
-- 本轮变更（已实现、门禁全绿，含尚未推送部分）：
-  - 最新批次（2026-12-13，本地已提交、待用户确认后推送）：**完整国际化（简体中文 / English）**。新增 `web/src/i18n` 轻量框架（`t`/`locale`/`setLocale`，localStorage 持久化，跟随浏览器语言），696 个 key 拆分到 5 组 `zh-*` / `en-*` 字典分片；全部页面/组件文案抽取为 `t()`；设置页新增语言切换卡片（`#settings-language`）。中英分片 key 集合一致（复核 698 对 698，含本轮新增的 `system.activeRestoreName` / `system.activeExportName`）；残留中文扫描仅剩允许保留项（ApiError 文案、后端中文警告解析正则、注释）。同时修复 `internal/fsutil` 的 `TestStartDetachedStarts` 在 Windows 上因 detached 子进程占用 `t.TempDir()` 导致的偶发清理失败（测试层修复，传入空工作目录）。
+- 本轮变更（含已实现与进行中项，含尚未推送部分）：
+  - **进行中（2026-12-13）：compact 统一化改造**。动机：旧逻辑要攒满 50 个小卷才合并、平时不整理碎片；改为每次增量备份成功后顺手做一次按需 compact，失败只记 warning。规则：候选卷 = 空卷 / 有死块（`wasted > 0`）/ 未封满（磁盘实际大小 < `dblock_size - blocksize`，留一个块容差），已满且干净的卷不碰；候选少于包级常量 `minCompactVolumeCount=2` 时不动；存活块按卷创建时间从老到新混合重打包，尽量写满一卷，末尾零头封成小卷保留，死块直接丢弃；单事务迁移 `volume_id`/删死块/删旧卷，提交后才删旧文件，块 ID/hash/size 不变。取消旧的“全局浪费 ≥25%”阈值与“至少 50 个小卷”门槛及两条互斥路线。状态：**用户测试确认通过，作为测试版 v1.2.9-dev1 发布**（正式版 v1.2.8 之后按标准 SemVer 预发布排序：v1.2.8 < v1.2.9-dev1 < v1.2.9）。
+  - 已完成批次（2026-12-13，v1.2.8 已推送）：**完整国际化（简体中文 / English）**。新增 `web/src/i18n` 轻量框架（`t`/`locale`/`setLocale`，localStorage 持久化，跟随浏览器语言），696 个 key 拆分到 5 组 `zh-*` / `en-*` 字典分片；全部页面/组件文案抽取为 `t()`；设置页新增语言切换卡片（`#settings-language`）。中英分片 key 集合一致（复核 698 对 698，含本轮新增的 `system.activeRestoreName` / `system.activeExportName`）；残留中文扫描仅剩允许保留项（ApiError 文案、后端中文警告解析正则、注释）。同时修复 `internal/fsutil` 的 `TestStartDetachedStarts` 在 Windows 上因 detached 子进程占用 `t.TempDir()` 导致的偶发清理失败（测试层修复，传入空工作目录）。
   - 最新批次：普通恢复「已恢复文件/已跳过/警告」实时化（两个恢复引擎加 OnProgress/OnWarning 回调照搬导出模式，manager 持锁写 job 字段，finish 警告改替换语义）；恢复 ETA 修复（full/incr 两个恢复引擎的 Active 上报补 StartedAt，前端 calculate 不再因 started_at 空串而永远"计算中"）
   - 前一批次：恢复/导出作业暂停/继续（restorejob 门闸+Web API+前端按钮，照抄备份暂停）；设置页布局（左列 Web/日志/增量，右列导入导出）；系统状态页恢复/导出 ETA（复合键缓存）；移除右下角 toast 浮层（仅保留通知面板）；默认深色主题；默认监听改 `::` 双栈（`0.0.0.0` 可退回纯 IPv4）；设置页文案/换行调整
   - v1.2.7 之前发布：导出计数实时化 + 导出读取优化（物理序+批量查询）
@@ -45,7 +46,7 @@
 - 上一轮已发布变更：碎文件备份性能（块预加载零逐块查询、扫描/切块并行、写库批量化+批量查询、流式写卷、六项内存优化约省 700MB+）、ETA 累积平均+文件融合、磁盘速度读写双线图、通知实时推送与中文简化/一键清除、读取被占用文件跳过而非任务失败、前端 vitest 单测；以及单 v1 schema、多运行时间、任务拖动排序、删除旧版本兼容
 - 已验收：Windows 服务真实安装/启动/停止/卸载（UAC 提权，临时服务已卸载）；systemd 用户级 transient 启停与 SIGTERM 优雅退出
 - 待复验：正式 Linux 发行版的 systemd 部署
-- 最近更新：2026-12-13（完整国际化简体中文/English：i18n 框架+5 组分片共 698 key、全页面文案抽取、设置页语言切换；修复 fsutil detached 测试的 Windows 临时目录清理竞态；全项目 gofmt/vet/test、双平台交叉编译、前端 typecheck/vitest(60)/build 全通过；**本地已提交，尚未推送、未移动 tag、未更新 Release**）
+- 最近更新：2026-12-13（compact 统一化改造进行中：单一候选筛选、备份后按需整理，见上方“进行中”条目，待用户测试确认后推送；同日已完成完整国际化简体中文/English：i18n 框架+5 组分片共 698 key、全页面文案抽取、设置页语言切换；修复 fsutil detached 测试的 Windows 临时目录清理竞态）
 
 ### 检查更新 Level 1 + 固定产物名（2026-12-13）
 
@@ -178,7 +179,7 @@
 | 2026-12-08 | 历史日志只读最近 10 文件/2MB/5000 行 | 避免超大日志一次性加载；total/has_more 仅描述该窗口 | 更早日志可后续分段扫描；当前窗口覆盖常规排障 |
 | 2026-12-08 | P5-5 Linux 验收使用 WSL Ubuntu 24.04 | 无独立 Linux 桌面；WSL 用户级 systemd 可用 | Windows 浏览器通过 WSL IP 验证任务/设置/恢复/选择器；正式发行版仍建议复验 |
 | 2026-12-08 | P6 systemd 用用户级 transient service 验收 | sudo 需要密码，未安装系统级 unit；systemd-analyze verify 已通过 | transient 启停、SIGTERM 优雅退出、日志关闭时间通过；Windows 服务安装需管理员测试机 |
-| 2026-12-08 | compact 小卷合并触发未实现（2026-12-11 已补） | P4 最初只实现空卷与 25% 浪费阈值；文档曾注明 v1 范围 | 2026-12-11 按用户要求实现：空卷/25% 浪费优先，否则至少 50 个卷内块原始大小 < `dblockSize/10` 的小卷合并；单事务迁移 `block.volume_id`，提交后才删旧文件 |
+| 2026-12-08 | compact 小卷合并触发未实现（2026-12-11 已补，2026-12-13 再次统一，均为历史） | P4 最初只实现空卷与 25% 浪费阈值；文档曾注明 v1 范围 | 2026-12-11 按用户要求实现：空卷/25% 浪费优先，否则至少 50 个卷内块原始大小 < `dblockSize/10` 的小卷合并；单事务迁移 `block.volume_id`，提交后才删旧文件。**该两条互斥路线已于 2026-12-13 被统一候选筛选取代，见下方 2026-12-13 条目与 DEVELOPMENT 10.3** |
 | 2026-12-08 | 最终验收完成 | `gofmt/vet/test/test -race` 全通过；21 个包 Linux 测试在 WSL 全通过；`scripts/build.sh` 双端构建成功；历史日志页显示 119 条并支持筛选 | 版本注入 `phase-6`；Windows 服务真实安装与正式 Linux 发行版部署留待目标机器复验 |
 | 2026-12-08 | Windows 服务 SCM 端到端验收通过 | UAC 提权运行临时验收脚本：安装 `AutoBackup` 服务→Running→`/api/state` 可访问→Stop 后日志含 `# 关闭时间`→卸载后服务不存在 | 数据目录 `tmp/svc-data` 已清理；未留系统服务；正式 Linux 发行版 systemd 仍建议目标机复验 |
 | 2026-12-08 | WebUI 改为 Duplicati 风格 | 用户要求左侧一列主菜单与 Duplicati 任务展开交互；功能/API 不变 | 全局 sidebar + 可展开任务列表 + About 页；真实浏览器验收首页/向导/恢复/日志/设置/关于 |
@@ -229,7 +230,7 @@
 | 2026-12-11 | 全项目审计与两轮修复 | 用户要求多子代理扫全项目死代码与可优化逻辑，并按审计结果修复；确认不做全量/增量互转 | 5 组子代理只读审计后分两轮修复：安全（同源校验、删除任务精确索引名、严格全量版本名、设置迁移成对判断、错误 400/500 分类）、正确性（repair 缺索引假成功、恢复 0 字节假成功、大小写祖先冲突、任务锁、取消后调度、恢复/修复互斥、Bus 通知接线、清理提交过滤）、性能（索引二级索引、blocklist 引用保护、批量 SQL、进度分母、缓冲复用、avoid 重复哈希、文件列表缓存、CaseInsensitiveFS 缓存）、维护/性能大项（verify→verifytest、repair manifest/哈希与汇总扫描、compact 流式、rebuild 哈希复用、fsutil 平台规范化与 FileID、web/config 校验合并、死代码清理、前端 FullEntryList/轮询/UNC/mock）。全量测试、`-race`、双端构建与前端构建通过 |
 
 | 2026-12-11 | 第三轮：剩余半死代码与怪癖清理 | 用户要求把前面列出的剩余死代码和怪癖都清掉 | 删除 state 的 SetActive/AddWarning/SetCounts/SetMessage 与 scheduler.Pause/Resume（统一 PublishResult/owner API）；盘符检查平台化（Linux 允许 C:foo，Windows 仍拒绝）；前端删除批量 API 封装、AppIcon.title、未使用导出，任务结束摘要接入通知 toast；Web 移除 web.open_browser，文件缓存改用解析后的 fileset ID 避免 version=0 陈旧，CaseInsensitiveFS 缓存按目录粒度；增量包删除 chunk.Chunk、BlockReader.openCount、剩余 Result 统计字段与测试专用类型。全量测试、race、双端构建与前端构建通过 |
-| 2026-12-11 | 小卷合并落地与验收 | 用户询问卷大小变更后的空间浪费与小卷是否会越来越多，确认跨备份共享 dblock 安全后要求实现小卷合并 | compact 新增第三触发：空卷/25% 浪费优先，否则卷内块原始大小 < `dblockSize/10` 且至少 50 个小卷时合并；新增 `index.UpdateBlockVolumes` 在单事务批量迁移 `block.volume_id`，块 hash/size 不变，提交后才删旧文件，失败/取消只清理新卷。真实备份 60 个小卷 + 保留 5 版本：合并为 5 卷，5 个版本逐一恢复逐字节一致，重建索引覆盖全部 66 块并再次恢复一致；app 维护链路锁/DB-磁盘一致性用例通过；HTTP 端到端 60 次备份触发“合并 50 个小卷为 4 个新卷”，合并后恢复 60 个文件逐字节一致。全量测试、race、双端构建与前端构建通过 |
+| 2026-12-11 | 小卷合并落地与验收（历史，已被 2026-12-13 统一路线取代） | 用户询问卷大小变更后的空间浪费与小卷是否会越来越多，确认跨备份共享 dblock 安全后要求实现小卷合并 | compact 新增第三触发：空卷/25% 浪费优先，否则卷内块原始大小 < `dblockSize/10` 且至少 50 个小卷时合并；新增 `index.UpdateBlockVolumes` 在单事务批量迁移 `block.volume_id`，块 hash/size 不变，提交后才删旧文件，失败/取消只清理新卷。真实备份 60 个小卷 + 保留 5 版本：合并为 5 卷，5 个版本逐一恢复逐字节一致，重建索引覆盖全部 66 块并再次恢复一致；app 维护链路锁/DB-磁盘一致性用例通过；HTTP 端到端 60 次备份触发“合并 50 个小卷为 4 个新卷”，合并后恢复 60 个文件逐字节一致。全量测试、race、双端构建与前端构建通过。**注：25% 阈值与“至少 50 个小卷”门槛已废除，现行规则见 DEVELOPMENT 10.3** |
 | 2026-12-11 | 公开 README、多架构产物与通知交互 | 用户要求公开仓库前重写 README（只提一次借鉴 Duplicati 增量逻辑）、清理开发临时目录、增加 arm64/32 位产物，并把通知面板右上角关闭改为每条通知单独关闭 | README 重写为面向使用者；删除 496MB 开发临时目录 `tmp/`；`fsutil` 的 Linux 时间戳换算先转 `int64`，使 linux/386 与 linux/arm 均可编译；平台矩阵扩为 Windows/Linux 的 amd64/arm64/386 加 Linux ARMv7（`GOARM=7`）；通知面板改为逐条关闭并同步未读角标，浏览器截图与逐条关闭交互验收通过 |
 | 2026-12-11 | 通知面板点击外部自动收起 | 用户要求点击主页等其他按钮时通知面板自动缩回 | 通知中心监听面板外 `pointerdown` 与路由变化，点击面板外即收起；面板内逐条关闭与铃铛切换不受影响；浏览器验证点击“主页”后 `aria-expanded=false` 且面板消失 |
 | 2026-12-11 | 重置为单 v1 schema、删除旧版本兼容，版本改为 `v1.2.0` | 用户明确前期尚未部署生产：不再兼容旧版本/旧数据，数据库合并为单个 v1，升级机制后续再说；版本号改为 `v1.2.0`（开发中/待发布） | 应用库与索引库均为单 v1 schema，旧库不自动升级，需重建数据目录后重新备份；删除 v2–v6 迁移历史、设置兼容读取、旧 `.tmp` 目录迁移描述与 `*.corrupt-*` 忽略描述；schedule 支持 `HH:MM` 或逗号分隔多个时间（升序去重、与间隔互斥，`schedule_days` 对所有时间生效），多时刻选最早、补跑只入队一次；新增 `PUT /api/tasks/order` 与主页拖动排序（`sort_order`）；通知面板点击外部收起；`V1.24` 仅保留为历史发布记录，当前状态标为 `v1.2.0` |
@@ -241,6 +242,8 @@
 扫描改两阶段（枚举目录 + worker 池 stat/过滤，结果与串行逐字节一致）；版本提交预编译语句 + 批量插入（filesetentry/blocksetentry/blocklisthash 每批 500 组）；封卷拆同步段（dblock/dindex 落盘）与异步段（recordVolumes 索引事务单 goroutine），buildFileList 前 flush，对拍验证与串行一致；前端 ETA 用 EMA(α=0.2) + 粗粒度（不足 1 分钟“大约 X 秒”、5 秒量化），校验完成后右下角“修复”按钮，警告简化为“跳过 X：中文短因”（原文 hover）；后端 repair 警告同样简化且完整原文只进日志；PublishResult 把完成摘要也作为一条通知入列（去重、可逐条关、可一键清）。全量 gofmt/vet/test、改动包 -race、七平台交叉编译、前端构建、浏览器验收全通过；v1.2.1 待发布 |
 | 2026-12-11 | 批量查询与前端单测 | 用户要求补上 B 未做的批量查询一半，并授权引入前端单测 | `FindFileLookup`/`FindBlockSet` 改为行值 IN 批量查询（每批 500 组），commitFileSet 两阶段预加载（先 blockset 再 filelookup），单条查询计数 24→0，与串行逐字节一致且唯一冲突整体回滚；前端引入 vitest@5（匹配 Vite 8），新增 format/form 纯函数 20 个测试，`npm run test` 纳入门禁。全量 gofmt/vet/test、改动包 -race、前端 test/typecheck/build、七平台交叉编译全通过；v1.2.1 待发布 |
 | 2026-12-12 | ETA 重写、磁盘双线图与内存优化 | 用户反馈 ETA 按瞬时速度跳变太快、源读取图想要读写双线、99 万文件内存涨到 2.68GB 担心泄漏 | 两路只读排查确认无跨任务真泄漏（任务内 O(N) 常驻 + Go GC 头寸）；ETA 改为 Windows 式累积平均（done/elapsed）并融合文件维度取 min(字节ETA,文件ETA)，后端 Active 透出 started_at，系统状态页同步显示剩余时间；系统状态"源读取"改"磁盘速度"并画读取/写入两条线（后端 history 加 write_speed）；内存优化六项：Compare 双指针归并替代两份 Map、去 previousLookups 改 unchangedKeys 批量回查、去 staged/added/changed 三个 map 改二分、对比后清 previous、Entry 去 MetaJSON 现场重建（合计估算省 700MB+）、块索引流式预加载、封卷日志/blockStore.volumes/warnings 上限清理。全量 gofmt/vet/test、改动包 -race、前端 23 单测/typecheck/build、七平台交叉编译全通过；v1.2.1 待发布 |
+| 2026-12-13 | compact 统一为单一候选路线（进行中） | 用户要求两条互斥路线（浪费重写 / 小卷合并）合并为“所有值得处理的卷一次批量打包”：避免小卷要攒到 50 个才合并、平时不整理碎片；每次增量备份成功后顺手做一次按需整理，失败只记 warning | 候选卷 = 空卷 或 有死块（`wasted > 0`）或 未封满（磁盘实际大小 < `dblock_size - blocksize`，留一个块容差）；满且干净的卷不碰；候选少于 `minCompactVolumeCount=2` 不动；存活块按卷创建时间从老到新混合重打包、尽量写满、零头封小卷保留、死块丢弃；单事务改 `volume_id`/删死块/删旧卷，提交后删旧文件，块 ID/hash/size 不变。废除全局 25% 浪费阈值与“至少 50 个小卷”门槛。状态：实现中，待用户测试确认后推送 |
+
 ## 下一步
 
 v1 收尾完成。建议在正式 Linux 发行版按 `deploy/install-linux.md` 部署一次 systemd 服务并观察完整备份/恢复周期；可选遗留项：全量 zip 删除 UI、恢复作业跨页面恢复。

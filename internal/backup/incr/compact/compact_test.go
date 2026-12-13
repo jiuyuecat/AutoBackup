@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io/fs"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
@@ -396,7 +397,7 @@ func TestRunDeletesEmptyVolume(t *testing.T) {
 	empty := env.writeDBlock(t, map[string][]byte{core.HashBase64(blockX): blockX}, nil)
 	blockLive := []byte("yyyy")
 	live := env.writeDBlock(t, map[string][]byte{core.HashBase64(blockLive): blockLive}, nil)
-	env.addBlockSet(t, "live-full", 4, nil, live.blocks[core.HashBase64(blockLive)])
+	liveBS := env.addBlockSet(t, "live-full", 4, nil, live.blocks[core.HashBase64(blockLive)])
 
 	// 该卷在 deletedblock 中的历史记录也应随卷清理。
 	if err := env.db.InsertDeletedBlockIgnore(ctx, &index.DeletedBlock{
@@ -405,15 +406,17 @@ func TestRunDeletesEmptyVolume(t *testing.T) {
 		t.Fatalf("插入测试 deletedblock 失败: %v", err)
 	}
 
+	liveBlockID := live.blocks[core.HashBase64(blockLive)].ID
 	report, err := Run(ctx, env.db, env.task, env.dir, nil, time.Now)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if report.RewrittenVolumes != 0 {
-		t.Fatalf("RewrittenVolumes = %d，期望 0（空卷只删除）", report.RewrittenVolumes)
+	// 空卷只删除；存活卷虽然未封满也参与统一重写，因此 RewrittenVolumes=1。
+	if report.RewrittenVolumes != 1 {
+		t.Fatalf("RewrittenVolumes = %d，期望 1（空卷只删除）", report.RewrittenVolumes)
 	}
-	if report.DeletedVolumes != 2 || report.MovedBlocks != 0 {
-		t.Fatalf("Report = %+v，期望删除 2 个旧卷、迁移 0 块", report)
+	if report.DeletedVolumes != 4 || report.MovedBlocks != 1 {
+		t.Fatalf("Report = %+v，期望删除 4 个旧卷、迁移 1 块", report)
 	}
 	if _, err := env.db.GetVolume(ctx, empty.blockVol.ID); !errors.Is(err, index.ErrNotFound) {
 		t.Fatalf("空卷记录仍存在，err = %v", err)
@@ -431,9 +434,33 @@ func TestRunDeletesEmptyVolume(t *testing.T) {
 			t.Fatalf("空卷文件 %s 仍存在，err = %v", name, err)
 		}
 	}
-	// 无浪费的卷不受影响。
-	if _, err := env.db.GetVolume(ctx, live.blockVol.ID); err != nil {
-		t.Fatalf("存活卷不应被删除: %v", err)
+
+	// 存活块 ID 不变，迁移到新卷后内容可读；旧存活卷已被替换。
+	block, err := env.db.GetBlock(ctx, liveBlockID)
+	if err != nil {
+		t.Fatalf("读取存活块失败: %v", err)
+	}
+	if block.Hash != core.HashBase64(blockLive) || block.Size != int64(len(blockLive)) {
+		t.Fatalf("存活块 = %+v，期望哈希 %s 大小 %d", block, core.HashBase64(blockLive), len(blockLive))
+	}
+	if block.VolumeID == live.blockVol.ID {
+		t.Fatalf("存活块仍指向旧卷 %d，期望迁移到新卷", live.blockVol.ID)
+	}
+	if _, err := env.db.GetVolume(ctx, live.blockVol.ID); !errors.Is(err, index.ErrNotFound) {
+		t.Fatalf("旧存活卷应被替换，err = %v", err)
+	}
+	newVol, err := env.db.GetVolume(ctx, block.VolumeID)
+	if err != nil {
+		t.Fatalf("读取新卷失败: %v", err)
+	}
+	data, err := compactReadVolumeBlock(t, env.dir, newVol.Name, block.Hash)
+	if err != nil || string(data) != string(blockLive) {
+		t.Fatalf("新卷中存活块内容 = %q, %v；期望 %q", data, err, blockLive)
+	}
+	// blockset 仍按原 block ID 解析。
+	entries, err := env.db.ListBlockSetEntries(ctx, liveBS.ID)
+	if err != nil || len(entries) != 1 || entries[0].BlockID != liveBlockID {
+		t.Fatalf("blocksetentry = %+v, %v；期望块 ID %d", entries, err, liveBlockID)
 	}
 	assertNoTempFiles(t, env.dir)
 }
@@ -599,7 +626,9 @@ func TestRunCorruptDBlockReturnsErrorAndKeepsIndex(t *testing.T) {
 	assertNoTempFiles(t, env.dir)
 }
 
-func TestRunNoWasteDoesNothing(t *testing.T) {
+// TestRunSingleUnfilledVolumeDoesNothing 覆盖“候选数 < 2 不合并”：只有一个
+// 未封满卷时，重写它既不能减少卷数，也回收不到空间。
+func TestRunSingleUnfilledVolumeDoesNothing(t *testing.T) {
 	env := newTestEnv(t)
 	block := []byte("aaaa")
 	v1 := env.writeDBlock(t, map[string][]byte{core.HashBase64(block): block}, nil)
@@ -611,7 +640,7 @@ func TestRunNoWasteDoesNothing(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	if report.RewrittenVolumes != 0 || report.DeletedVolumes != 0 {
-		t.Fatalf("无浪费时不应触发 compact，实际 %+v", report)
+		t.Fatalf("候选不足 2 个时不应触发 compact，实际 %+v", report)
 	}
 	if got := listTargetFiles(t, env.dir); strings.Join(got, ",") != strings.Join(before, ",") {
 		t.Fatalf("目标目录文件 = %v，期望 %v", got, before)
@@ -713,8 +742,8 @@ func TestRunStreamsCompressibleVolumes(t *testing.T) {
 	}
 }
 
-// smallVolumeFixture 是一组“一卷一块”的小卷样本，块的原始大小 64 字节，
-// 远小于测试任务的 dblockSize/10（409 字节）。
+// smallVolumeFixture 是一组“一卷一块”的未封满卷样本，块的原始大小 64 字节，
+// 单卷文件远小于测试任务的 dblockSize-blocksize 阈值，因此全部属于候选卷。
 type smallVolumeFixture struct {
 	volumes  []*createdVolume
 	hashes   []string
@@ -807,13 +836,13 @@ func assertRollbackUnchanged(t *testing.T, env *testEnv, fx *smallVolumeFixture,
 	assertNoTempFiles(t, env.dir)
 }
 
-// TestRunMergesSmallVolumes 构造超过阈值的小卷，验证合并后卷数显著减少、
-// 块 ID 与 blocklisthash 引用仍可解析，且 dindex 的 list 条目完整。
+// TestRunMergesSmallVolumes 构造多个未封满卷，验证统一路线把存活块重新打包，
+// 卷数显著减少、块 ID 与 blocklisthash 引用仍可解析，且 dindex 的 list 条目完整。
 func TestRunMergesSmallVolumes(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
 
-	fx := newSmallVolumeFixture(t, env, smallVolumeMinCount+10)
+	fx := newSmallVolumeFixture(t, env, 12)
 	// 额外放一个 blocklist 块，验证合并后仍能按哈希解析到新卷。
 	listData := append(rawHash(fx.contents[fx.hashes[0]]), rawHash(fx.contents[fx.hashes[1]])...)
 	listHash := core.HashBase64(listData)
@@ -945,56 +974,9 @@ func TestRunMergesSmallVolumes(t *testing.T) {
 	assertNoTempFiles(t, env.dir)
 }
 
-// TestRunWasteTriggerTakesPriorityOverMerge 验证同一次 Run 不混用两条路径：
-// 常规浪费触发成立时，即使小卷数量已达阈值，也只走逐卷重写。
-func TestRunWasteTriggerTakesPriorityOverMerge(t *testing.T) {
-	env := newTestEnv(t)
-	ctx := context.Background()
-
-	fx := newSmallVolumeFixture(t, env, smallVolumeMinCount)
-	smallBS := env.addBlockSet(t, "small-full", 64*int64(len(fx.blocks)), nil, fx.blocks...)
-	env.addVersion(t, "task_20261208_000000.dlist.zip", smallBS)
-
-	// 两个各含 100 个死亡块、1 个存活块的卷：总浪费比例远超 25%。
-	var wasteRefs []*index.Block
-	for i := 0; i < 2; i++ {
-		blocks, hashes := compactCompressibleBlocks(byte(8+i), 101)
-		vol := env.writeDBlock(t, blocks, nil)
-		wasteRefs = append(wasteRefs, vol.blocks[hashes[0]])
-	}
-	wasteBS := env.addBlockSet(t, "waste-full", 64, nil, wasteRefs...)
-	env.addVersion(t, "task_20261208_000001.dlist.zip", wasteBS)
-
-	report, err := Run(ctx, env.db, env.task, env.dir, nil, time.Now)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if report.RewrittenVolumes != 2 || report.MovedBlocks != 2 || report.DeletedVolumes != 4 {
-		t.Fatalf("应只走常规重写路径，实际 %+v", report)
-	}
-	// 小卷未被合并：卷记录、块归属与文件内容都保持原样。
-	for i, vol := range fx.volumes {
-		if _, err := env.db.GetVolume(ctx, vol.blockVol.ID); err != nil {
-			t.Fatalf("小卷 %s 不应被合并，err = %v", vol.blockVol.Name, err)
-		}
-		block, err := env.db.GetBlock(ctx, fx.blocks[i].ID)
-		if err != nil {
-			t.Fatalf("读取小卷块 %d 失败: %v", fx.blocks[i].ID, err)
-		}
-		if block.VolumeID != vol.blockVol.ID {
-			t.Fatalf("小卷块 %d 归属卷 = %d，期望 %d", block.ID, block.VolumeID, vol.blockVol.ID)
-		}
-		data, err := compactReadVolumeBlock(t, env.dir, vol.blockVol.Name, fx.hashes[i])
-		if err != nil || string(data) != string(fx.contents[fx.hashes[i]]) {
-			t.Fatalf("小卷块 %s 内容变化: %q, %v", fx.hashes[i], data, err)
-		}
-	}
-	assertNoTempFiles(t, env.dir)
-}
-
 func TestRunMergeCancelRollsBack(t *testing.T) {
 	env := newTestEnv(t)
-	fx := newSmallVolumeFixture(t, env, smallVolumeMinCount)
+	fx := newSmallVolumeFixture(t, env, 12)
 	bs := env.addBlockSet(t, "small-full", 64*int64(len(fx.blocks)), nil, fx.blocks...)
 	env.addVersion(t, "task_20261208_000000.dlist.zip", bs)
 
@@ -1017,7 +999,7 @@ func TestRunMergeCancelRollsBack(t *testing.T) {
 
 func TestRunMergeFailureBeforeCommitKeepsOldVolumes(t *testing.T) {
 	env := newTestEnv(t)
-	fx := newSmallVolumeFixture(t, env, smallVolumeMinCount+1)
+	fx := newSmallVolumeFixture(t, env, 13)
 	bs := env.addBlockSet(t, "small-full", 64*int64(len(fx.blocks)), nil, fx.blocks...)
 	env.addVersion(t, "task_20261208_000000.dlist.zip", bs)
 
@@ -1035,4 +1017,352 @@ func TestRunMergeFailureBeforeCommitKeepsOldVolumes(t *testing.T) {
 		t.Fatalf("期望注入错误，实际 %v", err)
 	}
 	assertRollbackUnchanged(t, env, fx, before, filesBefore)
+}
+
+// compactRandomBlocks 生成 n 个 size 字节的伪随机（不可压缩）块。
+func compactRandomBlocks(seed int64, n, size int) (map[string][]byte, []string) {
+	rng := rand.New(rand.NewSource(seed))
+	contents := make(map[string][]byte, n)
+	hashes := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		data := make([]byte, size)
+		if _, err := rng.Read(data); err != nil {
+			panic(err)
+		}
+		hash := core.HashBase64(data)
+		contents[hash] = data
+		hashes = append(hashes, hash)
+	}
+	return contents, hashes
+}
+
+// volumeFileSize 返回目标目录中卷文件的实际字节数。
+func volumeFileSize(t *testing.T, env *testEnv, name string) int64 {
+	t.Helper()
+	info, err := os.Stat(volume.Path(env.dir, name))
+	if err != nil {
+		t.Fatalf("读取卷 %s 大小失败: %v", name, err)
+	}
+	return info.Size()
+}
+
+// assertStoredBlocksReadable 断言每个哈希都记录在某个新卷中，且内容逐字节一致。
+func assertStoredBlocksReadable(t *testing.T, env *testEnv, contents map[string][]byte) {
+	t.Helper()
+	ctx := context.Background()
+	reader, err := volume.NewBlockReader(env.dir)
+	if err != nil {
+		t.Fatalf("创建块读取器失败: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+	for hash, want := range contents {
+		block, err := env.db.FindBlock(ctx, hash, int64(len(want)))
+		if err != nil {
+			t.Fatalf("块 %s 记录不存在: %v", hash, err)
+		}
+		vol, err := env.db.GetVolume(ctx, block.VolumeID)
+		if err != nil {
+			t.Fatalf("读取块 %s 的卷失败: %v", hash, err)
+		}
+		got, err := reader.ReadBlock(vol.Name, hash)
+		if err != nil {
+			t.Fatalf("从新卷读取块 %s 失败: %v", hash, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("块 %s 内容与合并前不一致", hash)
+		}
+	}
+}
+
+// setLargeVolumeLayout 把测试任务切到 1KiB 块 / 64KiB 卷，便于构造接近满卷的样本。
+func setLargeVolumeLayout(env *testEnv) {
+	env.task.Blocksize = 1024
+	env.task.DblockSize = 64 << 10
+}
+
+// TestSelectCandidatesUnifiedRules 单元测试统一筛选条件与边界：
+// 满且干净不入选；fileSize == limit 视为满、limit-1 视为未满；空卷/含死块必入选。
+func TestSelectCandidatesUnifiedRules(t *testing.T) {
+	const dblockSize int64 = 4096
+	const blocksize int64 = 64
+	limit := dblockSize - blocksize // 4032
+
+	mk := func(id int64, fileSize int64, live, dead int) *volumeStat {
+		stat := &volumeStat{
+			vol:      index.RemoteVolume{ID: id, Name: "v", CreatedAt: "2026-12-08T00:00:00Z"},
+			fileSize: fileSize,
+		}
+		for i := 0; i < live; i++ {
+			stat.live = append(stat.live, index.Block{ID: int64(1000 + i), Hash: "live", Size: blocksize})
+			stat.liveSize += blocksize
+			stat.allSize += blocksize
+		}
+		for i := 0; i < dead; i++ {
+			stat.dead = append(stat.dead, index.Block{ID: int64(2000 + i), Hash: "dead", Size: blocksize})
+			stat.allSize += blocksize
+		}
+		return stat
+	}
+
+	tests := []struct {
+		name string
+		stat *volumeStat
+		want bool
+	}{
+		{"满卷且干净不入选", mk(1, limit, 1, 0), false},
+		{"超过满卷且干净不入选", mk(2, limit+1024, 1, 0), false},
+		{"fileSize=limit-1 未满入选", mk(3, limit-1, 1, 0), true},
+		{"远小于满卷入选", mk(4, limit/2, 1, 0), true},
+		{"满卷但有死块入选", mk(5, limit, 1, 3), true},
+		{"空卷（无存活块）入选", mk(6, limit, 0, 1), true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := selectCandidates([]*volumeStat{tc.stat}, dblockSize, blocksize)
+			if (len(got) == 1) != tc.want {
+				t.Fatalf("入选 = %v，期望 %v", len(got) == 1, tc.want)
+			}
+		})
+	}
+
+	// 候选按 CreatedAt 从老到新稳定排序。
+	older := mk(9, 100, 1, 0)
+	older.vol.CreatedAt = "2026-12-01T00:00:00Z"
+	newer := mk(8, 100, 1, 0)
+	newer.vol.CreatedAt = "2026-12-09T00:00:00Z"
+	got := selectCandidates([]*volumeStat{newer, older}, dblockSize, blocksize)
+	if len(got) != 2 || got[0] != older || got[1] != newer {
+		t.Fatalf("候选顺序 = %v/%v，期望按 CreatedAt 从老到新", got[0].vol.ID, got[1].vol.ID)
+	}
+}
+
+// TestRunMergesUnfilledVolumesIntoFullAndRemainder 覆盖 a：2 个未封满卷的存活块
+// 合计能填满卷，重写后得到 1 个满卷 + 零头，且块内容与哈希不变。
+func TestRunMergesUnfilledVolumesIntoFullAndRemainder(t *testing.T) {
+	env := newTestEnv(t)
+	setLargeVolumeLayout(env)
+	ctx := context.Background()
+	limit := env.task.DblockSize - env.task.Blocksize
+
+	contents1, hashes1 := compactRandomBlocks(1, 30, 1024)
+	contents2, hashes2 := compactRandomBlocks(2, 40, 1024)
+	v1 := env.writeDBlock(t, contents1, nil)
+	v2 := env.writeDBlock(t, contents2, nil)
+	for _, vol := range []*createdVolume{v1, v2} {
+		if size := volumeFileSize(t, env, vol.blockVol.Name); size >= limit {
+			t.Fatalf("构造的源卷应为未满卷，实际 %d >= %d", size, limit)
+		}
+	}
+
+	refs := make([]*index.Block, 0, 70)
+	for _, hash := range hashes1 {
+		refs = append(refs, v1.blocks[hash])
+	}
+	for _, hash := range hashes2 {
+		refs = append(refs, v2.blocks[hash])
+	}
+	bs := env.addBlockSet(t, "unfilled-full", 1024*int64(len(refs)), nil, refs...)
+	env.addVersion(t, "task_20261208_000000.dlist.zip", bs)
+
+	report, err := Run(ctx, env.db, env.task, env.dir, nil, time.Now)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if report.RewrittenVolumes != 2 || report.MovedBlocks != 70 || report.DeletedVolumes != 4 {
+		t.Fatalf("Report = %+v，期望重写 2 卷、迁移 70 块、删除 4 旧卷", report)
+	}
+
+	newVols, err := env.db.ListVolumes(ctx, "blocks")
+	if err != nil {
+		t.Fatalf("读取新卷失败: %v", err)
+	}
+	if len(newVols) != 2 {
+		t.Fatalf("新卷数 = %d，期望 2（1 满卷 + 零头）", len(newVols))
+	}
+	var fullCount, smallCount int
+	for _, vol := range newVols {
+		if volumeFileSize(t, env, vol.Name) >= limit {
+			fullCount++
+		} else {
+			smallCount++
+		}
+	}
+	if fullCount != 1 || smallCount != 1 {
+		t.Fatalf("新卷 = %d 满 / %d 零头，期望 1/1", fullCount, smallCount)
+	}
+
+	merged := make(map[string][]byte, 70)
+	for k, v := range contents1 {
+		merged[k] = v
+	}
+	for k, v := range contents2 {
+		merged[k] = v
+	}
+	assertStoredBlocksReadable(t, env, merged)
+
+	for _, old := range []*index.RemoteVolume{v1.blockVol, v1.indexVol, v2.blockVol, v2.indexVol} {
+		if _, err := env.db.GetVolume(ctx, old.ID); !errors.Is(err, index.ErrNotFound) {
+			t.Fatalf("旧卷 %s 应删除，err = %v", old.Name, err)
+		}
+	}
+	assertNoTempFiles(t, env.dir)
+}
+
+// TestRunRewritesFullVolumesWithDeadBlocks 覆盖 c：两个已满但含死块的卷仍入选，
+// 死块被删除，存活块重新打包且至少产出一个满卷（统一路线回收空间）。
+func TestRunRewritesFullVolumesWithDeadBlocks(t *testing.T) {
+	env := newTestEnv(t)
+	setLargeVolumeLayout(env)
+	ctx := context.Background()
+	limit := env.task.DblockSize - env.task.Blocksize
+
+	contents1, hashes1 := compactRandomBlocks(11, 70, 1024)
+	contents2, hashes2 := compactRandomBlocks(12, 70, 1024)
+	v1 := env.writeDBlock(t, contents1, nil)
+	v2 := env.writeDBlock(t, contents2, nil)
+	for _, vol := range []*createdVolume{v1, v2} {
+		if size := volumeFileSize(t, env, vol.blockVol.Name); size < limit {
+			t.Fatalf("构造的源卷应为满卷，实际 %d < %d", size, limit)
+		}
+	}
+
+	// 每卷只有前 50 块被引用，后 20 块是死块。
+	refs := make([]*index.Block, 0, 100)
+	live := make(map[string][]byte, 100)
+	for _, hash := range hashes1[:50] {
+		refs = append(refs, v1.blocks[hash])
+		live[hash] = contents1[hash]
+	}
+	for _, hash := range hashes2[:50] {
+		refs = append(refs, v2.blocks[hash])
+		live[hash] = contents2[hash]
+	}
+	bs := env.addBlockSet(t, "full-wasted", 1024*int64(len(refs)), nil, refs...)
+	env.addVersion(t, "task_20261208_000000.dlist.zip", bs)
+
+	report, err := Run(ctx, env.db, env.task, env.dir, nil, time.Now)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if report.RewrittenVolumes != 2 || report.MovedBlocks != 100 || report.DeletedVolumes != 4 {
+		t.Fatalf("Report = %+v，期望重写 2 卷、迁移 100 块、删除 4 旧卷", report)
+	}
+
+	for _, hash := range append(hashes1[50:], hashes2[50:]...) {
+		if _, err := env.db.FindBlock(ctx, hash, 1024); !errors.Is(err, index.ErrNotFound) {
+			t.Fatalf("死亡块 %s 应已删除，err = %v", hash, err)
+		}
+	}
+	assertStoredBlocksReadable(t, env, live)
+
+	newVols, err := env.db.ListVolumes(ctx, "blocks")
+	if err != nil {
+		t.Fatalf("读取新卷失败: %v", err)
+	}
+	full := false
+	for _, vol := range newVols {
+		if volumeFileSize(t, env, vol.Name) >= limit {
+			full = true
+		}
+	}
+	if !full {
+		t.Fatalf("重写后未产出满卷：%d 个新卷均小于 %d", len(newVols), limit)
+	}
+	assertNoTempFiles(t, env.dir)
+}
+
+// TestRunLeavesFullCleanVolumeUntouched 覆盖 d：已满且干净的卷（截图中的
+// 523~524MB 卷）不入选；同一次 Run 仍合并其它未满卷。
+func TestRunLeavesFullCleanVolumeUntouched(t *testing.T) {
+	env := newTestEnv(t)
+	setLargeVolumeLayout(env)
+	ctx := context.Background()
+	limit := env.task.DblockSize - env.task.Blocksize
+
+	fullContents, fullHashes := compactRandomBlocks(21, 70, 1024)
+	full := env.writeDBlock(t, fullContents, nil)
+	if size := volumeFileSize(t, env, full.blockVol.Name); size < limit {
+		t.Fatalf("构造的干净卷应为满卷，实际 %d < %d", size, limit)
+	}
+	fullRefs := make([]*index.Block, 0, len(fullHashes))
+	for _, hash := range fullHashes {
+		fullRefs = append(fullRefs, full.blocks[hash])
+	}
+	fullBS := env.addBlockSet(t, "full-clean", 1024*int64(len(fullRefs)), nil, fullRefs...)
+	env.addVersion(t, "task_20261208_000000.dlist.zip", fullBS)
+
+	c1, h1 := compactRandomBlocks(22, 10, 1024)
+	c2, h2 := compactRandomBlocks(23, 10, 1024)
+	v1 := env.writeDBlock(t, c1, nil)
+	v2 := env.writeDBlock(t, c2, nil)
+	var refs []*index.Block
+	for _, hash := range h1 {
+		refs = append(refs, v1.blocks[hash])
+	}
+	for _, hash := range h2 {
+		refs = append(refs, v2.blocks[hash])
+	}
+	bs := env.addBlockSet(t, "unfilled-mix", 1024*int64(len(refs)), nil, refs...)
+	env.addVersion(t, "task_20261208_000001.dlist.zip", bs)
+
+	report, err := Run(ctx, env.db, env.task, env.dir, nil, time.Now)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if report.RewrittenVolumes != 2 || report.DeletedVolumes != 4 {
+		t.Fatalf("Report = %+v，期望只合并 2 个未满卷", report)
+	}
+
+	// 满且干净的卷及其块归属保持不变。
+	if _, err := env.db.GetVolume(ctx, full.blockVol.ID); err != nil {
+		t.Fatalf("满且干净的卷不应被删除: %v", err)
+	}
+	if _, err := os.Stat(volume.Path(env.dir, full.blockVol.Name)); err != nil {
+		t.Fatalf("满且干净的卷文件不应被删除: %v", err)
+	}
+	for _, hash := range fullHashes {
+		block, err := env.db.FindBlock(ctx, hash, 1024)
+		if err != nil {
+			t.Fatalf("读取完整卷的块失败: %v", err)
+		}
+		if block.VolumeID != full.blockVol.ID {
+			t.Fatalf("块 %s 归属卷 = %d，期望保持 %d", hash, block.VolumeID, full.blockVol.ID)
+		}
+	}
+	assertStoredBlocksReadable(t, env, c1)
+	assertStoredBlocksReadable(t, env, c2)
+	assertNoTempFiles(t, env.dir)
+}
+
+// TestRunDeletesMultipleEmptyVolumes 覆盖 e 的批量形态：两个空卷入选，
+// 没有存活块需要重写，因此不产出新卷，只删除旧卷记录与文件。
+func TestRunDeletesMultipleEmptyVolumes(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	v1 := env.writeDBlock(t, map[string][]byte{core.HashBase64([]byte("aaaa")): []byte("aaaa")}, nil)
+	v2 := env.writeDBlock(t, map[string][]byte{core.HashBase64([]byte("bbbb")): []byte("bbbb")}, nil)
+
+	report, err := Run(ctx, env.db, env.task, env.dir, nil, time.Now)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if report.RewrittenVolumes != 0 || report.MovedBlocks != 0 {
+		t.Fatalf("全空卷不应重写任何块，实际 %+v", report)
+	}
+	if report.DeletedVolumes != 4 || report.NewVolumeBytes != 0 {
+		t.Fatalf("Report = %+v，期望删除 4 旧卷、无新卷", report)
+	}
+	for _, old := range []*index.RemoteVolume{v1.blockVol, v1.indexVol, v2.blockVol, v2.indexVol} {
+		if _, err := env.db.GetVolume(ctx, old.ID); !errors.Is(err, index.ErrNotFound) {
+			t.Fatalf("空卷记录 %s 仍存在，err = %v", old.Name, err)
+		}
+		if _, err := os.Stat(volume.Path(env.dir, old.Name)); !os.IsNotExist(err) {
+			t.Fatalf("空卷文件 %s 仍存在，err = %v", old.Name, err)
+		}
+	}
+	if blocks := mustListBlocks(t, env.db); len(blocks) != 0 {
+		t.Fatalf("块记录数 = %d，期望 0", len(blocks))
+	}
+	assertNoTempFiles(t, env.dir)
 }

@@ -90,7 +90,7 @@ internal/
       chunk/               切块、哈希、blocklist
       pipeline.go          增量备份编排
       retention.go         版本删除
-      compact.go           compact
+      compact/             compact（统一候选筛选与批量重打包）
       rebuild.go           从卷重建索引
       reconcile/           启动对账
       verifytest/          仅测试用的卷/索引一致性校验参考实现（生产校验走 repair）
@@ -587,7 +587,7 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
   3. 更新 `run_history` 和 `task_state`。
 - 若无变化：
   - 不创建新版本、不写 dlist；记录 `no_changes`；删除本次产生的临时块卷（如有）。
-- 每次运行结束都执行 `retention`（如配置了保留策略）和按需 `compact`。
+- 每次增量备份成功后都执行 `retention`（如配置了保留策略）和按需 `compact`；两者失败只记 warning。
 
 ### 9.6 失败与取消
 
@@ -618,18 +618,25 @@ zip 条目名 = `base64.RawURLEncoding(SHA256(block))`，条目内容 = 原始�
 
 ### 10.3 compact
 
-触发条件（按优先级，命中前两项时本次不混用小卷合并）：
+执行时机：每次增量备份成功后自动执行一次按需 compact（在 `retention` 之后）。compact 失败只记 warning，不影响已完成的备份与已有版本；任务锁被其他实例占用时跳过。
 
-1. 某个 dblock 的存活块数为 0；
-2. 总浪费空间比例 ≥ `threshold`（默认 25%），且至少 2 个 dblock 有浪费；
-3. 小卷合并：卷内块原始总大小 < `dblock_size/10` 且有存活块的 dblock 至少 50 个。
+候选筛选（统一一条路线，不再有互斥分支）：一个 dblock 入选当且仅当满足任一条件：
 
-执行（浪费重写与小卷合并共用同一顺序）：
+1. **空卷**：存活块数为 0；
+2. **有死块**：存在不再被任何 blockset 引用的块（`wasted > 0`）；
+3. **未封满**：磁盘实际文件大小 < `dblock_size - blocksize`（留一个块的容差，按磁盘实际大小判断，不按索引记录大小）。
 
-1. 读取待处理 dblock 中仍被 `block` 表引用的块，写入新 dblock（按当前 `dblock_size` 封卷，块 hash/size 不变）；小卷合并允许把多个旧卷的块装入同一个新卷。
-2. 写新 dindex；单个事务登记新卷与 `indexblocklink`，用 `UpdateBlockVolumes` 批量迁移 `block.volume_id`，并删除旧卷记录、`deletedblock` 记录。
-3. 事务提交后才删除旧的 dblock/dindex 文件；提交前失败或取消只清理本次新卷，旧卷与索引保持不变。
-4. 全程使用临时文件 + 原子改名；删除旧文件前先释放读句柄，避免 Windows 上文件被占用。
+已满且干净的卷不碰。**满卷判定**：`size >= dblock_size - blocksize` 即算满，不要求精确等于 `dblock_size`（例如 `dblock_size = 512MiB` 时约 511MiB 以上都算满）。
+
+候选数下限：包级常量 `minCompactVolumeCount = 2`（写死，不提供设置）；候选卷不足 2 个时本次不做任何处理。
+
+处理：
+
+1. 所有候选卷的存活块按卷创建时间从老到新混合排序，依次写入新 dblock，按当前 `dblock_size` 装填，尽量写满一卷；末尾装不满的零头单独封成小卷保留（下次备份后仍可能入选）。
+2. 死块直接丢弃，不迁移。
+3. 写新 dindex；单个事务登记新卷与 `indexblocklink`，用 `UpdateBlockVolumes` 批量迁移 `block.volume_id`，并删除死块与旧卷记录。
+4. 事务提交后才删除旧的 dblock/dindex 文件；提交前失败或取消只清理本次写出的新卷，旧卷与索引保持不变。
+5. 块 ID/hash/size 不变；全程使用临时文件 + 原子改名，删除旧文件前先释放读句柄，避免 Windows 上文件被占用。
 
 v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions` + `keep_time`。
 
@@ -717,7 +724,7 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 1. **General**：名称、任务 ID、类型（full/incremental）、启用开关。
 2. **Source Data**：源目录、目录深度、include/exclude 文件正则、exclude_dir 文件夹正则（chip 输入；可从源目录选择文件夹自动生成规则）。
 3. **Destination**：备份目录、压缩级别；增量额外显示块大小、dblock 大小。
-4. **Schedule & Options**：可添加多个运行时间（逐条添加/删除，升序去重）或改用间隔、星期过滤、启用计划；保留策略（full → `auto_delete`、`keep_count`；incremental → `keep_versions`、`keep_time`、compact 阈值）。
+4. **Schedule & Options**：可添加多个运行时间（逐条添加/删除，升序去重）或改用间隔、星期过滤、启用计划；保留策略（full → `auto_delete`、`keep_count`；incremental → `keep_versions`、`keep_time`）。compact 为备份后自动执行的按需整理，不提供阈值设置。
 
 保存前在服务端重新校验全部字段；错误定位到具体步骤并返回字段路径。服务端错误里的 `step` 仍按原始 1–5 编号，前端把计划/选项两步合并映射到向导第 4 步。
 
@@ -953,12 +960,12 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 | ID | 任务 | 交付物 |
 |---|---|---|
 | P4-1 | 保留策略与版本删除 | `internal/backup/incr/retention.go` |
-| P4-2 | compact（浪费计算、重打包、卷替换） | `internal/backup/incr/compact.go` |
+| P4-2 | compact（候选筛选、批量重打包、卷替换） | `internal/backup/incr/compact/` |
 | P4-3 | 版本列表/删除 API 与 UI | `internal/web/`、`web/src/` |
 | P4-4 | 从 dlist+dindex 重建索引 | `internal/backup/incr/rebuild.go` |
 | P4-5 | 删除/compact/重建测试 | `*_test.go` |
 
-**退出条件**：超过 keep_versions/keep_time 的版本被删除；被引用块保留；compact 后浪费空间低于阈值；删除/compact 后旧版本仍可恢复；中断 compact 不损坏数据；索引可从卷重建。
+**退出条件**：超过 keep_versions/keep_time 的版本被删除；被引用块保留；compact 后空卷与死块被清理、满且干净的卷保留、旧版本仍可恢复；中断 compact 不损坏数据；索引可从卷重建。
 
 ### P5 UI 完善
 
