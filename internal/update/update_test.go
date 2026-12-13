@@ -54,10 +54,10 @@ func newChecker(gh, gitee string) Checker {
 func TestUpdateVersionOrdering(t *testing.T) {
 	ordered := []string{
 		"v1.2.7",
-		"v1.2.8-001",
-		"v1.2.8-002",
+		"v1.2.8-dev1",
+		"v1.2.8-dev2",
 		"v1.2.8",
-		"v1.2.9-001",
+		"v1.2.9-dev1",
 		"v1.2.9",
 	}
 	for i := 0; i < len(ordered)-1; i++ {
@@ -92,6 +92,25 @@ func TestUpdateVersionNumericLeadingZeros(t *testing.T) {
 	}
 }
 
+func TestUpdateVersionDevEqualsNumeric(t *testing.T) {
+	// devN 与旧的数字序号等价：dev2 == 002，dev1 < dev2。
+	dev, ok := parseVersion("v1.2.8-dev2")
+	if !ok {
+		t.Fatal("parseVersion(v1.2.8-dev2) 失败")
+	}
+	num, ok := parseVersion("v1.2.8-002")
+	if !ok {
+		t.Fatal("parseVersion(v1.2.8-002) 失败")
+	}
+	if cmp := compareVersion(dev, num); cmp != 0 {
+		t.Errorf("dev2 与 002 应等价，实际 compare=%d", cmp)
+	}
+	dev1, _ := parseVersion("v1.2.8-dev1")
+	if cmp := compareVersion(dev1, dev); cmp >= 0 {
+		t.Errorf("dev1 应小于 dev2，实际 compare=%d", cmp)
+	}
+}
+
 func TestUpdateParseVersion(t *testing.T) {
 	cases := []struct {
 		in   string
@@ -105,6 +124,8 @@ func TestUpdateParseVersion(t *testing.T) {
 		{"v1.2.7+dirty", version{major: 1, minor: 2, patch: 7}, true},
 		{"v1.2.8-001", version{major: 1, minor: 2, patch: 8, prerelease: true, seq: 1}, true},
 		{"v1.2.8-000", version{major: 1, minor: 2, patch: 8, prerelease: true, seq: 0}, true},
+		{"v1.2.8-dev1", version{major: 1, minor: 2, patch: 8, prerelease: true, seq: 1}, true},
+		{"v1.2.8-dev2", version{major: 1, minor: 2, patch: 8, prerelease: true, seq: 2}, true},
 		{"", version{}, false},
 		{"dev", version{}, false},
 		{"unknown", version{}, false},
@@ -112,7 +133,7 @@ func TestUpdateParseVersion(t *testing.T) {
 		{"v1..7", version{}, false},
 		{"v1.2", version{}, false},       // strict 三段
 		{"v2", version{}, false},         // strict 三段
-		{"v1.2.7-rc1", version{}, false}, // 只接受数字序号
+		{"v1.2.7-rc1", version{}, false}, // 只接受数字或 devN 序号
 		{"v1.2.7-dirty", version{}, false},
 		{"v01.2.7", version{}, false}, // 正式段不允许前导零
 		{"v1.2.8-", version{}, false},

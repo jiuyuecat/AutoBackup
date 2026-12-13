@@ -67,6 +67,7 @@
   - 构建脚本改为只输出 gz + checksums（gzip -9 -n 确定性、PowerShell GZipStream）；`.gitignore` 只放行 gz 与 checksums。
   - **已知限制**：服务模式（systemd/Windows 服务）下更新器启动的是普通进程、不回 SCM/unit，建议服务场景用"下载新版本"手动替换；更新器等旧进程上限 90 秒；替换后新程序启动失败无回滚。
   - 全门禁通过：Go 32 包 test、改动包 race、双端交叉编译、前端 typecheck/build/58 测试。端到端验证真实 gz 下载→校验→解压还原完整 ELF。浏览器验收因本机 Chrome 路径问题跳过。
+- **v1.2.8（正式版）**：用户测试通过后发布正式版。决定：测试版命名由 `-001/-002` 改为 **`-dev1/-dev2`**（后续从 dev1 开始），`parseVersion` 兼容两种写法（devN 归一化为序号 N），dev 版排序遵循标准 SemVer（正式版 > dev2 > dev1），旧的数字写法仍兼容。DEVELOPMENT 设置表同步更新。验证 Gitee 上 win gz 下载解压后 `--version` 显示正确版本号。
 
 ## 阶段总览
 

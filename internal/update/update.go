@@ -358,7 +358,7 @@ func parseTime(s string) time.Time {
 // parseVersion 解析 `v?MAJOR.MINOR.PATCH(-SEQ)?`：
 //   - 可选 v/V 前缀；
 //   - 三段数字必须齐全（strict），major/minor/patch 不允许前导零；
-//   - 可选 `-SEQ`，SEQ 为纯数字、允许前导零，按数值保存；
+//   - 可选 `-SEQ`，SEQ 为纯数字（001）或 devN（dev1），按数值保存；
 //   - 构建元数据 `+...` 被忽略。
 //
 // 任何不符合上述格式的输入（包括 rc1、dirty 等字母后缀）都返回 false。
@@ -412,8 +412,19 @@ func parseVersion(s string) (version, bool) {
 	return out, true
 }
 
-// parseSequence 解析纯数字预发布序号，允许前导零（002 == 2）。
+// parseSequence 解析预发布序号，两种写法等价：
+//   - 纯数字：001 / 002（允许前导零，002 == 2）；
+//   - dev 前缀：dev1 / dev2（1 == 1，dev2 > dev1）。
+//
+// 两者都归一化为同一个整数序号，因此 dev1 与 001 视为同序号、排序一致。
 func parseSequence(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	// 兼容旧的纯数字写法与新的 devN 写法。
+	if strings.HasPrefix(strings.ToLower(s), "dev") {
+		s = s[3:]
+	}
 	if s == "" {
 		return 0, false
 	}
