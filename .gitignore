@@ -10,10 +10,8 @@
 *.db-wal
 *.db-shm
 
-# 构建产物
-/bin/
+# 构建产物（bin 随仓库发布，供用户直接下载）
 /dist/
-*.exe
 *.test
 *.out
 coverage.*
