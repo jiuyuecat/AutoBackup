@@ -448,6 +448,8 @@ export interface UpdateCheckResult {
   /** 更新说明，保留原始换行。 */
   release_notes: string
   release_url: string
+  /** GitHub 下载入口（国外）；release_url 为国内 Gitee 入口。 */
+  download_url_github: string
   assets: UpdateAsset[]
   /** 本次实际查询的发布源。 */
   sources_checked: string[]

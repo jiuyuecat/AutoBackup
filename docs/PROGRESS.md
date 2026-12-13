@@ -58,6 +58,7 @@
 - 决定：**两个常用平台产物（win_x64 / linux_x64，共约 28MB）直接随仓库发布**，`.gitignore` 移除 `/bin/` 与 `*.exe` 忽略；用户从仓库 `bin/` 目录下载。Release description 说明在 bin 目录下载。Gitee contents API 已确认两个文件完整入库（size 一致、有 download_url）。
 - 注意：检查更新读到 Gitee Release 的 tag/说明后可提示新版本，“前往下载”跳 Release 页；实际 exe 需用户到仓库 bin/ 目录下载。
 - v1.2.8-002（tag，HEAD=3f75b97）：删除主页“任务列表加载失败”与系统状态页“系统状态刷新失败”两处断连红色横幅（含重试按钮）；重建前端 dist 与 win_x64/linux_x64 产物。合并了用户在 Gitee 网页添加的 LICENSE（commit e5aa405），两端 main/tag 已对齐；全门禁通过（Go 30 包 + 前端 58 测试 + typecheck/build）。
+- v1.2.8-003：检查更新两处体验修正：①“接收测试版更新”开关改为**点击即生效**（单独写 `update.prerelease` 到后端并自动重新检查，无需点“保存设置”）；②下载入口给出**国内 Gitee / GitHub 两个按钮**（`release_url` 指 Gitee bin、`download_url_github` 指 GitHub bin，两边 bin 目录均已由镜像同步）。修正“暂无发布版本”误判：根因是此前只推了 tag 未建对应 Release，检查更新读的是 Release 列表；已用仓库凭证重建 v1.2.8-002 Release。全门禁通过。
 
 ## 阶段总览
 

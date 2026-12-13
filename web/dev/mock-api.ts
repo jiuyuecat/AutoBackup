@@ -1453,6 +1453,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
         published_at: '',
         release_notes: '',
         release_url: '',
+        download_url_github: '',
         assets: [],
         sources_checked: ['github', 'gitee'],
         sources_ok: ['github'],
@@ -1467,7 +1468,8 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       published_at: '2026-12-12T08:00:00Z',
       release_notes:
         '新增：恢复向导支持只恢复选中目录。\n修复：增量任务取消后可能残留临时卷的问题。',
-      release_url: releaseUrl,
+      release_url: 'https://gitee.com/jiuyuecat/AutoBackup/tree/main/bin',
+      download_url_github: 'https://github.com/jiuyuecat/AutoBackup/tree/main/bin',
       assets: [
         {
           name: 'AutoBackup-v1.2.8-001-x64.exe',

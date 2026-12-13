@@ -899,6 +899,7 @@ function normalizeUpdateResult(raw: unknown): UpdateCheckResult {
     published_at: textField(record, 'published_at'),
     release_notes: textField(record, 'release_notes'),
     release_url: textField(record, 'release_url'),
+    download_url_github: textField(record, 'download_url_github'),
     assets: normalizeUpdateAssets(record.assets),
     sources_checked: stringArrayField(record, 'sources_checked'),
     sources_ok: stringArrayField(record, 'sources_ok'),

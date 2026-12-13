@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,6 +68,7 @@ type Result struct {
 	PublishedAt    string   `json:"published_at"`
 	ReleaseNotes   string   `json:"release_notes"`
 	ReleaseURL     string   `json:"release_url"`
+	DownloadGitHub string   `json:"download_url_github"`
 	Assets         []Asset  `json:"assets"`
 	SourcesChecked []string `json:"sources_checked"`
 	SourcesOK      []string `json:"sources_ok"`
@@ -217,6 +217,7 @@ func (c Checker) Check(ctx context.Context, currentVersion string, includePrerel
 	result.PublishedAt = best.published
 	result.ReleaseNotes = best.notes
 	result.ReleaseURL = releaseURL(best)
+	result.DownloadGitHub = downloadURLGitHub
 	result.Assets = best.assets
 	return result, nil
 }
@@ -330,12 +331,16 @@ func betterCandidate(a, current *candidate) bool {
 	return a.publishedAt.After(current.publishedAt)
 }
 
-// releaseURL 优先生成源的 html_url，缺失时回退到 GitHub 的 tag 页面。
-func releaseURL(cand *candidate) string {
-	if strings.TrimSpace(cand.htmlURL) != "" {
-		return cand.htmlURL
-	}
-	return "https://github.com/jiuyuecat/AutoBackup/releases/tag/" + url.PathEscape(cand.tag)
+// 产物随仓库发布在 bin/ 目录（Gitee API 不支持 Release 附件上传），
+// 国内走 Gitee、国外走 GitHub，两边由镜像自动同步。
+const (
+	downloadURL       = "https://gitee.com/jiuyuecat/AutoBackup/tree/main/bin"
+	downloadURLGitHub = "https://github.com/jiuyuecat/AutoBackup/tree/main/bin"
+)
+
+// releaseURL 返回国内（Gitee）下载入口。
+func releaseURL(_ *candidate) string {
+	return downloadURL
 }
 
 func parseTime(s string) time.Time {

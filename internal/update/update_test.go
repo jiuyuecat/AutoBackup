@@ -166,8 +166,8 @@ func TestUpdateCheckPicksHighestFromLists(t *testing.T) {
 	if res.ReleaseNotes != "gitee notes" {
 		t.Errorf("release_notes = %q", res.ReleaseNotes)
 	}
-	if res.ReleaseURL != "https://gitee.com/jiuyuecat/AutoBackup/releases/tag/v1.2.9" {
-		t.Errorf("release_url = %q", res.ReleaseURL)
+	if res.ReleaseURL != downloadURL {
+		t.Errorf("release_url = %q，期望 %q", res.ReleaseURL, downloadURL)
 	}
 	if len(res.Assets) != 1 || res.Assets[0].URL != "https://gitee/gitee.zip" || res.Assets[0].Size != 20 {
 		t.Errorf("assets = %+v", res.Assets)
@@ -294,8 +294,8 @@ func TestUpdateCheckDualSourceTakesHighest(t *testing.T) {
 	if res.LatestVersion != "v1.2.8" {
 		t.Errorf("正式版应高于同版本预发布，latest=%q", res.LatestVersion)
 	}
-	if res.ReleaseURL != "https://github.com/jiuyuecat/AutoBackup/releases/tag/v1.2.8" {
-		t.Errorf("release_url = %q", res.ReleaseURL)
+	if res.ReleaseURL != downloadURL {
+		t.Errorf("release_url = %q，期望 %q", res.ReleaseURL, downloadURL)
 	}
 }
 
@@ -386,8 +386,8 @@ func TestUpdateCheckPartialSourceOK(t *testing.T) {
 	if strings.Join(res.SourcesOK, ",") != "gitee" {
 		t.Errorf("sources_ok = %v，期望仅 gitee", res.SourcesOK)
 	}
-	if res.ReleaseURL != "https://github.com/jiuyuecat/AutoBackup/releases/tag/v2.0.0" {
-		t.Errorf("缺少 html_url 时应回退 GitHub tag 页，实际 %q", res.ReleaseURL)
+	if res.ReleaseURL != downloadURL {
+		t.Errorf("release_url = %q，期望 %q", res.ReleaseURL, downloadURL)
 	}
 }
 

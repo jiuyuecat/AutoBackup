@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { checkUpdate, exportConfig, getSettings, importConfig, updateSettings } from '../api/client'
 import type { ConfigImportResult, UpdateCheckResult } from '../api/types'
 import { messageOf, refreshTasks, useAppStore } from '../stores/app'
@@ -58,21 +58,32 @@ const currentVersionText = computed(
   () => updateResult.value?.current_version || store.version || '未知',
 )
 
-/**
- * 测试版开关决定检查更新的过滤条件，切换后旧结果不再可信。
- * sync 触发是为了在加载/保存回填表单时能用 loading/saving 直接跳过，避免误清空。
- */
-watch(
-  () => form.updatePrerelease,
-  () => {
-    if (loading.value || saving.value) return
-    if (updateResult.value === null && updateError.value === '') return
-    updateResult.value = null
-    updateError.value = ''
-    updateStaleHint.value = '设置已更改，请重新检查'
-  },
-  { flush: 'sync' },
-)
+/** 测试版开关即时保存中，避免加载/回填时误触发。 */
+const prereleaseSaving = ref(false)
+
+/** 测试版开关点击即生效：单独写入后端并立即重新检查，不走“保存设置”。 */
+async function onPrereleaseChange(event: Event): Promise<void> {
+  const enabled = (event.target as HTMLInputElement).checked
+  form.updatePrerelease = enabled
+  updateResult.value = null
+  updateError.value = ''
+  updateStaleHint.value = ''
+  prereleaseSaving.value = true
+  try {
+    const result = await updateSettings({ 'update.prerelease': enabled ? 'true' : 'false' })
+    // 同步基准值，避免该开关出现在“保存设置”的未保存改动里。
+    baseline.value['update.prerelease'] = enabled ? 'true' : 'false'
+    // 保存成功后自动重新检查，用户无需再点检查按钮。
+    await checkForUpdate()
+    if (result.restartRequired) {
+      banner.value = { kind: 'info', text: '接收测试版更新已保存。' }
+    }
+  } catch (err) {
+    updateError.value = `保存测试版设置失败：${messageOf(err)}`
+  } finally {
+    prereleaseSaving.value = false
+  }
+}
 
 function parseInteger(value: string | undefined, fallback: number): number {
   const parsed = Number(value)
@@ -439,9 +450,10 @@ onMounted(() => {
           <label class="check-row" for="settings-update-prerelease">
             <input
               id="settings-update-prerelease"
-              v-model="form.updatePrerelease"
+              :checked="form.updatePrerelease"
               type="checkbox"
-              :disabled="loading || saving || loadError !== ''"
+              :disabled="loading || saving || prereleaseSaving || loadError !== ''"
+              @change="onPrereleaseChange"
             />
             <span>接收测试版更新</span>
           </label>
@@ -465,14 +477,24 @@ onMounted(() => {
               v-if="updateResult.release_notes.trim() !== ''"
               class="update-notes"
             >{{ updateResult.release_notes }}</pre>
-            <div v-if="updateResult.release_url !== ''" class="update-download">
+            <div class="update-download">
               <a
+                v-if="updateResult.release_url !== ''"
                 class="btn btn-primary"
                 :href="updateResult.release_url"
                 target="_blank"
                 rel="noopener"
               >
-                前往下载
+                国内下载（Gitee）
+              </a>
+              <a
+                v-if="updateResult.download_url_github !== ''"
+                class="btn"
+                :href="updateResult.download_url_github"
+                target="_blank"
+                rel="noopener"
+              >
+                GitHub 下载
               </a>
             </div>
           </template>
