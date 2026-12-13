@@ -596,26 +596,6 @@ onMounted(() => {
               class="update-notes"
             >{{ updateResult.release_notes }}</pre>
             <div class="update-download">
-              <a
-                v-if="updateResult.release_url !== ''"
-                class="btn btn-primary"
-                :href="updateResult.release_url"
-                target="_blank"
-                rel="noopener"
-              >
-                国内下载（Gitee）
-              </a>
-              <a
-                v-if="updateResult.download_url_github !== ''"
-                class="btn"
-                :href="updateResult.download_url_github"
-                target="_blank"
-                rel="noopener"
-              >
-                GitHub 下载
-              </a>
-            </div>
-            <div class="update-download">
               <button
                 type="button"
                 class="btn btn-primary"
