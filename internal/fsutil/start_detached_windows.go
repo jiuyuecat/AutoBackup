@@ -17,13 +17,19 @@ import (
 // 整个控制台进程组，因此子进程用 DETACHED_PROCESS（不附加任何控制台）+
 // CREATE_NEW_PROCESS_GROUP（不加入父进程组）启动，只受自己的生命周期约束。
 //
-// 子进程不继承标准句柄：脱离控制台后原句柄已无意义，继承无效句柄反而可能
-// 让启动失败。注意 Windows 的 syscall.StartProcess 强制要求 Files 至少 3 项，
-// 因此用三个 nil 占位表示“不复制任何句柄”。
+// 子进程不继承控制台句柄：脱离控制台后原句柄已无意义，子进程的诊断输出
+// 统一丢弃到 NUL。Windows 的 syscall.StartProcess 强制要求 Files 恰好 3 项，
+// 因此用同一个 NUL 句柄占满 stdin/stdout/stderr。
 func StartDetached(path string, args []string, dir string) error {
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = devNull.Close() }()
+
 	proc, err := os.StartProcess(path, args, &os.ProcAttr{
 		Dir:   dir,
-		Files: make([]*os.File, 3),
+		Files: []*os.File{devNull, devNull, devNull},
 		Sys: &syscall.SysProcAttr{
 			CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP,
 		},

@@ -3,6 +3,7 @@ package app
 import (
 	"bufio"
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -90,7 +91,13 @@ func TestServeHTTPShutdownWithOpenSSE(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- serveHTTP(ctx, logger, webServer, addr) }()
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	// 关闭 keep-alive：默认 Transport 可能为请求预先建立一条不发送请求的
+	// 空闲 TCP 连接，而 net/http 会把 StateNew 连接视为活跃直到满 5 秒
+	// （issue 22682），导致 Shutdown 假性超时，与本测试要验证的 SSE 无关。
+	client := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
 	waitServerReady(t, client, addr)
 
 	resp, err := client.Get("http://" + addr + "/api/events")
@@ -107,16 +114,30 @@ func TestServeHTTPShutdownWithOpenSSE(t *testing.T) {
 
 	start := time.Now()
 	cancel()
+	closeCh := make(chan string, 1)
+	go func() {
+		rest, _ := io.ReadAll(reader)
+		closeCh <- string(rest)
+	}()
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("serveHTTP 返回错误: %v", err)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("有 SSE 连接时关闭超过 3s 仍未完成，CloseSSE 未生效")
+		t.Logf("关闭耗时 %v", time.Since(start))
+	case <-time.After(6 * time.Second):
+		t.Fatalf("有 SSE 连接时关闭超过 6s 仍未完成，CloseSSE 未生效（日志: %v）", sink.all())
 	}
 	if elapsed := time.Since(start); elapsed >= 4*time.Second {
 		t.Errorf("关闭耗时 %v，接近 5s 超时", elapsed)
+	}
+	select {
+	case rest := <-closeCh:
+		if !strings.Contains(rest, "event: close") {
+			t.Errorf("客户端未收到 close 事件，剩余内容=%q", rest)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("关闭后 SSE 连接未结束")
 	}
 
 	if sink.hasWarn("WebUI 关闭超时") {
@@ -144,6 +165,12 @@ func (s *shutdownLogSink) hasWarn(marker string) bool {
 		}
 	}
 	return false
+}
+
+func (s *shutdownLogSink) all() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.logs...)
 }
 
 func waitServerReady(t *testing.T, client *http.Client, addr string) {
