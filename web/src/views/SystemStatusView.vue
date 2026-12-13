@@ -294,7 +294,8 @@ function etaOf(item: ActiveProgress): string {
  * 同一任务的多类作业互不覆盖，因此不再需要对非备份作业显示占位符。
  */
 function etaText(item: ActiveProgress): string {
-  return item.paused ? t('system.paused') : t('system.remaining', { eta: etaOf(item) })
+  // etaOf 返回的文案已含“剩余”前缀（如“剩余 3分50秒”），不要再套一层 system.remaining。
+  return item.paused ? t('system.paused') : etaOf(item)
 }
 
 // 任务结束后清掉共享缓存中的旧值，下次启动从零开始。
@@ -584,7 +585,7 @@ onBeforeUnmount(() => {
               }}
               <span class="sys-active-eta">· {{ etaText(item) }}</span>
             </div>
-            <div class="sys-active-file">
+            <div v-if="item.kind !== 'export'" class="sys-active-file">
               {{ t('system.currentFile', { file: item.current_file || '—' }) }}
             </div>
             <div

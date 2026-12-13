@@ -551,6 +551,42 @@ onMounted(() => {
         <div class="card-h settings-update-head">
           <h2>{{ t('settings.checkUpdate') }}</h2>
           <div class="settings-update-actions">
+            <!-- 测试版开关：移到头部，紧邻检查更新按钮 -->
+            <label class="check-row" for="settings-update-prerelease">
+              <input
+                id="settings-update-prerelease"
+                :checked="form.updatePrerelease"
+                type="checkbox"
+                :disabled="loading || saving || prereleaseSaving || loadError !== ''"
+                @change="onPrereleaseChange"
+              />
+              <span>{{ t('settings.prerelease') }}</span>
+            </label>
+            <!-- 下载源单选：移到头部 -->
+            <div class="update-source-options" role="radiogroup" :aria-label="t('settings.updateSource')">
+              <label class="check-row" for="settings-update-source-gitee">
+                <input
+                  id="settings-update-source-gitee"
+                  v-model="updateSource"
+                  type="radio"
+                  name="update-source"
+                  value="gitee"
+                  :disabled="updateApplying || updateDownloading"
+                />
+                <span>{{ t('settings.gitee') }}</span>
+              </label>
+              <label class="check-row" for="settings-update-source-github">
+                <input
+                  id="settings-update-source-github"
+                  v-model="updateSource"
+                  type="radio"
+                  name="update-source"
+                  value="github"
+                  :disabled="updateApplying || updateDownloading"
+                />
+                <span>{{ t('settings.github') }}</span>
+              </label>
+            </div>
             <span class="hint">{{
               t('settings.currentVersion', { version: currentVersionText })
             }}</span>
@@ -565,52 +601,7 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="field settings-update-prerelease">
-          <div class="hint">
-            {{ t('settings.prereleaseHint') }}
-          </div>
-          <label class="check-row" for="settings-update-prerelease">
-            <input
-              id="settings-update-prerelease"
-              :checked="form.updatePrerelease"
-              type="checkbox"
-              :disabled="loading || saving || prereleaseSaving || loadError !== ''"
-              @change="onPrereleaseChange"
-            />
-            <span>{{ t('settings.prerelease') }}</span>
-          </label>
-        </div>
-
         <div v-if="updateStaleHint" class="hint" role="status">{{ updateStaleHint }}</div>
-
-        <div class="field settings-update-source">
-          <span class="field-label">{{ t('settings.updateSource') }}</span>
-          <div class="update-source-options" role="radiogroup" :aria-label="t('settings.updateSource')">
-            <label class="check-row" for="settings-update-source-gitee">
-              <input
-                id="settings-update-source-gitee"
-                v-model="updateSource"
-                type="radio"
-                name="update-source"
-                value="gitee"
-                :disabled="updateApplying || updateDownloading"
-              />
-              <span>{{ t('settings.gitee') }}</span>
-            </label>
-            <label class="check-row" for="settings-update-source-github">
-              <input
-                id="settings-update-source-github"
-                v-model="updateSource"
-                type="radio"
-                name="update-source"
-                value="github"
-                :disabled="updateApplying || updateDownloading"
-              />
-              <span>{{ t('settings.github') }}</span>
-            </label>
-          </div>
-          <div class="hint">{{ t('settings.updateSourceHint') }}</div>
-        </div>
 
         <div v-if="updateError" class="field-error" role="alert">
           {{ t('settings.checkFailed', { error: updateError }) }}
