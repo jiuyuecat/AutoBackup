@@ -54,7 +54,9 @@
 - 决定：**发布产物名固定不带版本号**（`autobackup_{平台}`，如 `autobackup_win_x64.exe` / `autobackup_linux_x64`），以支持 exe 双击直接启动与原地覆盖更新；版本信息仍由 ldflags 注入 `internal/version`，并在 WebUI“关于”页展示。两个构建脚本与 README/DEVELOPMENT/DEPLOYMENT/deploy 文档/服务安装脚本已改；DEVELOPMENT 设置表同步修正 `web.host` 默认值为 `::` 并补 `update.prerelease`。
 - Level 2（一键下载并自替换）已做只读可行性评估：难度中偏高、约 1–2 人周；风险集中在 Windows 服务重启、Linux 非 root 权限，且需 Release 附带 `checksums.txt`。**暂不实施**，先跑稳 Level 1。
 - 验证：全项目 gofmt/vet/test（30 包）、改动包 race、双平台交叉编译、前端 typecheck/build/58 测试全通过；`bash -n build.sh`、PowerShell 解析检查通过。
-- 注意：Gitee/GitHub 仓库已推送代码与 tag，但两者 Release 均为空，检查更新上线初期显示“暂无发布版本”；需发版时在 Gitee（及 GitHub）建 Release 并上传 7 个固定名资产后才有数据。
+- 发版落地（commit 2e82dfd / 5ef94e6，tag v1.2.8-001）：代码与 tag 已推 Gitee + 自建 Gitea；Gitee Release 已建（id 1445345，标记预发布），**但 Gitee 公开 API 无 Release 附件上传接口**（有效 token 下 `/releases/{id}/assets` 仍返回 HTML 404，列表接口同 token 正常 200，确认非权限/路由存在性问题），且 Gitee→GitHub 同步不带 Release，故 GitHub 侧 Release 为空。
+- 决定：**两个常用平台产物（win_x64 / linux_x64，共约 28MB）直接随仓库发布**，`.gitignore` 移除 `/bin/` 与 `*.exe` 忽略；用户从仓库 `bin/` 目录下载。Release description 说明在 bin 目录下载。Gitee contents API 已确认两个文件完整入库（size 一致、有 download_url）。
+- 注意：检查更新读到 Gitee Release 的 tag/说明后可提示新版本，“前往下载”跳 Release 页；实际 exe 需用户到仓库 bin/ 目录下载。
 
 ## 阶段总览
 
