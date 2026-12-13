@@ -3,6 +3,7 @@ import { ref, watch } from 'vue'
 import type { ActiveProgress, TaskRow } from '../api/types'
 import AppIcon from './AppIcon.vue'
 import type { IconName } from './icons'
+import { t } from '../i18n'
 import { useETA } from '../composables/useETA'
 import {
   formatBytes,
@@ -62,7 +63,7 @@ function pausedOf(row: TaskRow): boolean {
 
 /** 暂停中的任务状态文案覆盖为“已暂停”，色调为 warn。 */
 function displayedStatus(row: TaskRow): { label: string; tone: string } {
-  if (pausedOf(row)) return { label: '已暂停', tone: 'warn' }
+  if (pausedOf(row)) return { label: t('common.paused'), tone: 'warn' }
   const info = statusInfo(row.status)
   return { label: info.label, tone: info.tone }
 }
@@ -105,7 +106,7 @@ const etaCache = useETA()
 
 function etaOf(id: string): string {
   const item = activeOf(id)
-  if (item === undefined) return '计算中'
+  if (item === undefined) return t('common.calculating')
   return etaCache.etaOf(item)
 }
 
@@ -198,14 +199,14 @@ function move(id: string, delta: number): void {
       @drop="onDrop($event, row.id)"
     >
       <div class="task-head">
-        <div class="task-sort" role="group" :aria-label="`调整任务 ${row.name} 的顺序`">
+        <div class="task-sort" role="group" :aria-label="t('common.adjustOrder', { name: row.name })">
           <button
             type="button"
             class="task-drag-handle"
             :draggable="sortable && !busy"
             :disabled="!sortable || busy"
-            :aria-label="`拖动排序任务 ${row.name}，也可用上下方向键移动`"
-            title="拖动排序（也可用上下方向键）"
+            :aria-label="t('common.dragSort', { name: row.name })"
+            :title="t('common.dragSortHint')"
             @dragstart="onDragStart($event, row.id)"
             @dragend="onDragEnd"
             @keydown.up.prevent="move(row.id, -1)"
@@ -241,116 +242,116 @@ function move(id: string, delta: number): void {
               <span class="status-pill" :class="`tone-${displayedStatus(row).tone}`">
                 <span class="status-dot"></span>{{ displayedStatus(row).label }}
               </span>
-              <span v-if="!row.enabled" class="tag tag-muted task-disabled-tag">已禁用</span>
+              <span v-if="!row.enabled" class="tag tag-muted task-disabled-tag">{{ t('common.disabled') }}</span>
             </span>
             <span class="task-meta-line">
               <span class="task-meta-item" :title="row.schedule">
                 <AppIcon name="calendar" :size="13" />
-                {{ row.schedule || '未设置计划' }}
+                {{ row.schedule || t('common.noSchedule') }}
               </span>
               <span class="task-meta-item" :title="row.next_run">
                 <AppIcon name="clock" :size="13" />
-                下次 {{ row.next_run || '—' }}
+                {{ t('common.next') }} {{ row.next_run || '—' }}
               </span>
               <span class="task-meta-item task-meta-last">
-                最近 {{ row.last_run || '从未运行' }}
+                {{ t('common.last') }} {{ row.last_run || t('common.neverRun') }}
               </span>
             </span>
           </span>
         </button>
 
         <div class="task-actions">
-          <div class="task-actions-group" role="group" :aria-label="`${row.name} 任务操作`">
+          <div class="task-actions-group" role="group" :aria-label="t('common.taskActions', { name: row.name })">
             <button
               v-if="canCancel(row)"
               type="button"
               class="task-action"
               :disabled="busy"
-              :aria-label="`${pausedOf(row) ? '继续' : '暂停'}任务 ${row.name}`"
-              :title="pausedOf(row) ? '继续' : '暂停'"
+              :aria-label="pausedOf(row) ? t('common.resumeTask', { name: row.name }) : t('common.pauseTask', { name: row.name })"
+              :title="pausedOf(row) ? t('common.resume') : t('common.pause')"
               @click.stop="emit('pause', row.id, pausedOf(row))"
             >
               <AppIcon :name="pausedOf(row) ? 'play' : 'clock'" :size="13" />
-              <span>{{ pausedOf(row) ? '继续' : '暂停' }}</span>
+              <span>{{ pausedOf(row) ? t('common.resume') : t('common.pause') }}</span>
             </button>
             <button
               v-if="canCancel(row)"
               type="button"
               class="task-action"
               :disabled="busy"
-              :aria-label="`取消运行任务 ${row.name}`"
-              title="取消运行"
+              :aria-label="t('common.cancelRunTask', { name: row.name })"
+              :title="t('common.cancelRun')"
               @click.stop="emit('cancel', row.id)"
             >
               <AppIcon name="stop" :size="13" />
-              <span>取消运行</span>
+              <span>{{ t('common.cancelRun') }}</span>
             </button>
             <button
               v-else
               type="button"
               class="task-action"
               :disabled="busy"
-              :aria-label="`立即运行任务 ${row.name}`"
-              title="立即运行"
+              :aria-label="t('common.runTask', { name: row.name })"
+              :title="t('common.run')"
               @click="emit('run', row.id)"
             >
               <AppIcon name="play" :size="13" />
-              <span>立即运行</span>
+              <span>{{ t('common.run') }}</span>
             </button>
             <button
               type="button"
               class="task-action"
               :disabled="busy"
-              :aria-label="`恢复任务 ${row.name} 的文件`"
-              title="恢复文件"
+              :aria-label="t('common.restoreTaskFiles', { name: row.name })"
+              :title="t('common.restoreFiles')"
               @click="emit('restore', row.id)"
             >
               <AppIcon name="restore" :size="13" />
-              <span>恢复文件</span>
+              <span>{{ t('common.restoreFiles') }}</span>
             </button>
             <button
               type="button"
               class="task-action"
               :disabled="busy"
-              :aria-label="`编辑任务 ${row.name}`"
-              title="编辑任务"
+              :aria-label="t('common.editTaskNamed', { name: row.name })"
+              :title="t('common.editTask')"
               @click="emit('edit', row.id)"
             >
               <AppIcon name="edit" :size="13" />
-              <span>编辑任务</span>
+              <span>{{ t('common.editTask') }}</span>
             </button>
             <button
               type="button"
               class="task-action"
-              :aria-label="`查看任务 ${row.name} 的日志`"
-              title="查看日志"
+              :aria-label="t('common.viewLogsNamed', { name: row.name })"
+              :title="t('common.viewLogs')"
               @click="emit('logs', row.id)"
             >
               <AppIcon name="logs" :size="13" />
-              <span>查看日志</span>
+              <span>{{ t('common.viewLogs') }}</span>
             </button>
             <button
               v-if="row.type === 'incremental'"
               type="button"
               class="task-action"
               :disabled="busy || isActiveStatus(row.status)"
-              :aria-label="`校验与修复任务 ${row.name} 的备份卷`"
-              :title="isActiveStatus(row.status) ? '任务正在备份，暂不能校验修复' : '校验备份卷并修复可恢复的坏卷'"
+              :aria-label="t('common.verifyRepairNamed', { name: row.name })"
+              :title="isActiveStatus(row.status) ? t('common.repairBusyTitle') : t('common.repairTitle')"
               @click="emit('repair', row.id)"
             >
               <AppIcon name="shield" :size="13" />
-              <span>校验修复</span>
+              <span>{{ t('common.verifyRepair') }}</span>
             </button>
             <button
               type="button"
               class="task-action task-action-danger"
               :disabled="busy"
-              :aria-label="`删除任务 ${row.name}`"
-              title="删除任务"
+              :aria-label="t('common.deleteTaskNamed', { name: row.name })"
+              :title="t('common.deleteTask')"
               @click="emit('delete', row)"
             >
               <AppIcon name="trash" :size="13" />
-              <span>删除任务</span>
+              <span>{{ t('common.deleteTask') }}</span>
             </button>
           </div>
 
@@ -359,7 +360,7 @@ function move(id: string, delta: number): void {
             class="task-expand"
             :aria-expanded="isExpanded(row.id)"
             :aria-controls="`task-panel-${row.id}`"
-            :aria-label="isExpanded(row.id) ? `收起任务 ${row.name}` : `展开任务 ${row.name}`"
+            :aria-label="isExpanded(row.id) ? t('common.collapseTask', { name: row.name }) : t('common.expandTask', { name: row.name })"
             @click="toggle(row.id)"
           >
             <AppIcon name="chevron-down" :size="18" class="task-chevron" />
@@ -377,37 +378,37 @@ function move(id: string, delta: number): void {
             :id="`task-panel-${row.id}`"
             class="task-body"
             role="region"
-            :aria-label="`${row.name} 任务详情`"
+            :aria-label="t('common.taskDetailsNamed', { name: row.name })"
           >
         <dl class="task-config">
           <div>
-            <dt>计划</dt>
-            <dd>{{ row.schedule || '未设置' }}</dd>
+            <dt>{{ t('common.schedule') }}</dt>
+            <dd>{{ row.schedule || t('common.notSet') }}</dd>
           </div>
           <div>
-            <dt>下次运行</dt>
+            <dt>{{ t('common.nextRun') }}</dt>
             <dd>{{ row.next_run || '—' }}</dd>
           </div>
           <div>
-            <dt>最近运行</dt>
+            <dt>{{ t('common.lastRun') }}</dt>
             <dd>
-              {{ row.last_run || '从未运行' }}
-              <span v-if="row.last_elapsed" class="task-hint">· 耗时 {{ row.last_elapsed }}</span>
+              {{ row.last_run || t('common.neverRun') }}
+              <span v-if="row.last_elapsed" class="task-hint">{{ t('common.elapsed', { value: row.last_elapsed }) }}</span>
             </dd>
           </div>
           <div>
-            <dt>状态</dt>
+            <dt>{{ t('common.status') }}</dt>
             <dd>
               {{ displayedStatus(row).label }}
-              <span class="task-hint">· {{ row.enabled ? '已启用' : '已禁用' }}</span>
+              <span class="task-hint">· {{ row.enabled ? t('common.enabled') : t('common.disabled') }}</span>
             </dd>
           </div>
           <div class="task-config-wide">
-            <dt>源目录</dt>
+            <dt>{{ t('common.sourceDir') }}</dt>
             <dd class="task-mono">{{ row.source || '—' }}</dd>
           </div>
           <div class="task-config-wide">
-            <dt>备份目标</dt>
+            <dt>{{ t('common.targetPath') }}</dt>
             <dd class="task-mono">{{ row.target_path || '—' }}</dd>
           </div>
         </dl>
@@ -419,8 +420,7 @@ function move(id: string, delta: number): void {
               {{ phaseLabel(activeOf(row.id)?.phase) }}
             </span>
             <span class="task-progress-count">
-              文件 {{ activeOf(row.id)?.files_done ?? 0 }} /
-              {{ activeOf(row.id)?.files_total ?? 0 }}
+              {{ t('common.filesCount', { done: activeOf(row.id)?.files_done ?? 0, total: activeOf(row.id)?.files_total ?? 0 }) }}
             </span>
           </div>
           <div
@@ -439,25 +439,24 @@ function move(id: string, delta: number): void {
               {{ formatBytes(activeOf(row.id)?.bytes_total) }}
             </span>
             <span>
-              读 {{ formatSpeed(activeOf(row.id)?.read_speed) }} · 写
-              {{ formatSpeed(activeOf(row.id)?.write_speed) }}
+              {{ t('common.readWrite', { read: formatSpeed(activeOf(row.id)?.read_speed), write: formatSpeed(activeOf(row.id)?.write_speed) }) }}
             </span>
             <span class="task-progress-eta">{{ etaOf(row.id) }}</span>
           </div>
           <div class="task-progress-file">
-            当前文件：{{ activeOf(row.id)?.current_file || '—' }}
+            {{ t('common.currentFile', { file: activeOf(row.id)?.current_file || '—' }) }}
           </div>
         </div>
         <div v-else-if="isActiveStatus(row.status)" class="task-progress task-progress-waiting">
           <AppIcon name="loader" :size="13" />
-          任务已排队，等待调度器开始…
+          {{ t('common.queuedWaiting') }}
         </div>
           </div>
         </div>
       </div>
     </article>
 
-    <div v-if="rows.length === 0" class="tasklist-empty empty">没有可显示的任务。</div>
+    <div v-if="rows.length === 0" class="tasklist-empty empty">{{ t('common.noTasks') }}</div>
   </div>
 </template>
 

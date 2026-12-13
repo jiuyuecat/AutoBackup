@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import AppIcon from './AppIcon.vue'
+import { t } from '../i18n'
 
 const props = withDefaults(
   defineProps<{
@@ -12,7 +13,7 @@ const props = withDefaults(
   {
     states: () => [],
     disabled: false,
-    ariaLabel: '步骤导航',
+    ariaLabel: '',
   },
 )
 
@@ -36,10 +37,18 @@ function isDone(index: number): boolean {
 function isError(index: number): boolean {
   return stateFor(index) === 'error'
 }
+
+/** 步骤标签的 aria 文案：基句 + 完成/错误后缀，随语言切换实时更新。 */
+function stepAria(index: number, label: string): string {
+  const base = t('common.stepAria', { step: index + 1, label })
+  if (isDone(index)) return base + t('common.stepDoneSuffix')
+  if (isError(index)) return base + t('common.stepErrorSuffix')
+  return base
+}
 </script>
 
 <template>
-  <nav class="step-track-wrap" :aria-label="ariaLabel">
+  <nav class="step-track-wrap" :aria-label="ariaLabel || t('common.stepNav')">
     <ol class="step-track">
       <li
         v-for="(item, index) in steps"
@@ -51,7 +60,7 @@ function isError(index: number): boolean {
           class="step-tab"
           :disabled="disabled"
           :aria-current="current === index ? 'step' : undefined"
-          :aria-label="`第 ${index + 1} 步：${item.label}${isDone(index) ? '（已完成）' : isError(index) ? '（有错误）' : ''}`"
+          :aria-label="stepAria(index, item.label)"
           @click="select(index)"
         >
           <span class="step-circle">

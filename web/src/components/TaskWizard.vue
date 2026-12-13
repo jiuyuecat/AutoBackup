@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { ApiError, createTask, getTask, updateTask } from '../api/client'
 import type { TaskDTO } from '../api/types'
 import { messageOf, refreshTasks, setBanner } from '../stores/app'
+import { t } from '../i18n'
 import StepIndicator from './StepIndicator.vue'
 import StepDestination from './wizard/StepDestination.vue'
 import StepGeneral from './wizard/StepGeneral.vue'
@@ -42,12 +43,13 @@ let disposed = false
 
 const isEdit = computed(() => props.mode === 'edit')
 
-const steps = [
-  { key: 'general', label: '常规' },
-  { key: 'source', label: '数据源' },
-  { key: 'destination', label: '目标' },
-  { key: 'schedule_options', label: '计划与选项' },
-]
+// 步骤标题随语言切换重算。
+const steps = computed(() => [
+  { key: 'general', label: t('wizard.stepGeneral') },
+  { key: 'source', label: t('wizard.stepSource') },
+  { key: 'destination', label: t('wizard.stepDestination') },
+  { key: 'schedule_options', label: t('wizard.stepScheduleOptions') },
+])
 
 const visitedSteps = ref<number[]>([])
 
@@ -61,7 +63,7 @@ const liveErrors = computed<FieldErrors>(() => liveErrorsFor(form, allErrors.val
 const displayErrors = computed<FieldErrors>(() => ({ ...errors.value, ...liveErrors.value }))
 
 const stepStates = computed<('idle' | 'done' | 'error')[]>(() => {
-  return steps.map((_, index) => {
+  return steps.value.map((_, index) => {
     if (Object.keys(errorsForStep(liveErrors.value, index)).length > 0) return 'error'
     if (Object.keys(errorsForStep(allErrors.value, index)).length > 0) return 'idle'
     if (!visitedSteps.value.includes(index)) return 'idle'
@@ -106,7 +108,7 @@ function validateCurrentStep(): boolean {
 function next(): void {
   if (saving.value) return
   if (!validateCurrentStep()) return
-  if (step.value < steps.length - 1) {
+  if (step.value < steps.value.length - 1) {
     step.value += 1
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
@@ -123,7 +125,7 @@ function prev(): void {
 
 function goStep(index: number): void {
   if (saving.value || loading.value) return
-  if (index < 0 || index >= steps.length) return
+  if (index < 0 || index >= steps.value.length) return
   markVisited(step.value)
   step.value = index
   errors.value = {}
@@ -171,7 +173,7 @@ async function load(): Promise<void> {
     const task: TaskDTO = await getTask(props.taskId ?? '')
     Object.assign(form, formFromTask(task))
     sanitizeTypeSpecificFields(form)
-    visitedSteps.value = steps.map((_, index) => index)
+    visitedSteps.value = steps.value.map((_, index) => index)
   } catch (err) {
     loadError.value = messageOf(err)
   } finally {
@@ -180,7 +182,7 @@ async function load(): Promise<void> {
 }
 
 async function handleServerError(err: unknown): Promise<void> {
-  errorText.value = `保存失败：${messageOf(err)}`
+  errorText.value = t('wizard.saveFailed', { msg: messageOf(err) })
   if (!(err instanceof ApiError)) return
   if (err.field !== undefined && err.field !== '') {
     const field = normalizeServerField(err.field)
@@ -188,7 +190,7 @@ async function handleServerError(err: unknown): Promise<void> {
   }
   // 服务端仍按 5 步返回（计划=4、选项=5），合并后统一映射到最后一步。
   if (err.step !== undefined && err.step >= 1) {
-    step.value = Math.min(err.step - 1, steps.length - 1)
+    step.value = Math.min(err.step - 1, steps.value.length - 1)
   } else if (err.field !== undefined && err.field !== '') {
     step.value = stepForField(err.field)
   }
@@ -202,7 +204,7 @@ async function save(): Promise<void> {
   if (saving.value || loading.value) return
   sanitizeTypeSpecificFields(form)
   const result = validateForm(form)
-  visitedSteps.value = steps.map((_, index) => index)
+  visitedSteps.value = steps.value.map((_, index) => index)
   errors.value = result.errors
   if (Object.keys(result.errors).length > 0) {
     step.value = result.firstStep
@@ -219,7 +221,7 @@ async function save(): Promise<void> {
       ? await updateTask(props.taskId ?? '', { ...formToPayload(form), id: props.taskId ?? form.id })
       : await createTask(formToCreatePayload(form))
     if (disposed) return
-    setBanner('success', `任务「${task.name}」已保存`)
+    setBanner('success', t('wizard.saved', { name: task.name }))
     void refreshTasks()
     await router.push('/')
   } catch (err) {
@@ -241,14 +243,14 @@ onBeforeUnmount(() => {
 <template>
   <div class="wizard">
     <div v-if="loading" class="card">
-      <div class="empty">正在加载任务配置…</div>
+      <div class="empty">{{ t('wizard.loadingTask') }}</div>
     </div>
 
     <div v-else-if="loadError" class="card">
-      <div class="inline-banner">加载任务失败：{{ loadError }}</div>
+      <div class="inline-banner">{{ t('wizard.loadFailed', { msg: loadError }) }}</div>
       <div class="wizard-actions">
-        <button type="button" class="btn btn-ghost" @click="cancel">返回任务列表</button>
-        <button type="button" class="btn btn-primary" @click="load">重试</button>
+        <button type="button" class="btn btn-ghost" @click="cancel">{{ t('wizard.backToList') }}</button>
+        <button type="button" class="btn btn-primary" @click="load">{{ t('common.retry') }}</button>
       </div>
     </div>
 
@@ -258,7 +260,7 @@ onBeforeUnmount(() => {
         :current="step"
         :states="stepStates"
         :disabled="saving"
-        aria-label="任务配置步骤"
+        :aria-label="t('wizard.stepsAria')"
         @select="goStep"
       />
 
@@ -273,7 +275,7 @@ onBeforeUnmount(() => {
 
           <div class="wizard-actions">
             <button type="button" class="btn btn-ghost" :disabled="saving" @click="cancel">
-              取消
+              {{ t('common.cancel') }}
             </button>
             <span class="spacer"></span>
             <button
@@ -282,7 +284,7 @@ onBeforeUnmount(() => {
               :disabled="step === 0 || saving"
               @click="prev"
             >
-              上一步
+              {{ t('wizard.previous') }}
             </button>
             <button
               v-if="step < steps.length - 1"
@@ -291,10 +293,10 @@ onBeforeUnmount(() => {
               :disabled="saving"
               @click="next"
             >
-              下一步
+              {{ t('wizard.next') }}
             </button>
             <button v-else type="submit" class="btn btn-primary" :disabled="saving">
-              {{ saving ? '保存中…' : '保存' }}
+              {{ saving ? t('common.saving') : t('common.save') }}
             </button>
           </div>
         </form>

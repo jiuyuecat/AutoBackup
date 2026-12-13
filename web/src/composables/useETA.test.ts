@@ -1,6 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
+import { setLocale } from '../i18n'
 import { createEtaCache } from './useETA'
 import type { ActiveProgress } from '../api/types'
+
+// 断言中文文案，固定 zh-CN，避免受运行环境语言影响。
+beforeEach(() => {
+  setLocale('zh-CN')
+})
 
 const START = '2026-12-12T00:00:00Z'
 const START_MS = Date.parse(START)

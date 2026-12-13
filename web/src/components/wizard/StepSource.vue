@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import FsPicker from '../FsPicker.vue'
 import PatternChips from '../PatternChips.vue'
+import { t } from '../../i18n'
 import type { FieldErrors, TaskForm } from './form'
 
 const props = defineProps<{
@@ -50,7 +51,7 @@ function setExcludeDirs(value: string[]): void {
 function openExcludePicker(): void {
   excludeError.value = ''
   if (props.form.source_path.trim() === '') {
-    excludeError.value = '请先填写源目录。'
+    excludeError.value = t('wizard.sourceRequired')
     return
   }
   excludePickerOpen.value = true
@@ -71,19 +72,19 @@ function applyExcludeDir(path: string): void {
   const source = normalizeFolderPath(props.form.source_path)
   const selected = normalizeFolderPath(path)
   if (source === '' || selected === '') {
-    excludeError.value = '请先填写源目录并选择要排除的文件夹。'
+    excludeError.value = t('wizard.sourceAndDirRequired')
     return
   }
   const windowsPath = /^[A-Za-z]:\//.test(source)
   const sourceCompare = windowsPath ? source.toLowerCase() : source
   const selectedCompare = windowsPath ? selected.toLowerCase() : selected
   if (selectedCompare === sourceCompare) {
-    excludeError.value = '不能排除源目录本身。'
+    excludeError.value = t('wizard.cannotExcludeSource')
     return
   }
   const prefix = source.endsWith('/') ? sourceCompare : `${sourceCompare}/`
   if (!selectedCompare.startsWith(prefix)) {
-    excludeError.value = '只能选择源目录内部的文件夹。'
+    excludeError.value = t('wizard.excludeInsideOnly')
     return
   }
   const relative = selected.slice(source.endsWith('/') ? source.length : source.length + 1)
@@ -98,24 +99,24 @@ function applyExcludeDir(path: string): void {
 <template>
   <div class="step-body">
     <div class="field" :class="{ invalid: errors.source_path }">
-      <label class="field-label" for="field-source_path">需要备份的目录</label>
+      <label class="field-label" for="field-source_path">{{ t('wizard.sourceDir') }}</label>
       <div class="path-input">
         <input
           id="field-source_path"
           v-model="form.source_path"
           type="text"
           class="text-input"
-          placeholder="例如：D:\data 或 /srv/data"
+          :placeholder="t('wizard.sourcePlaceholder')"
           :aria-invalid="Boolean(errors.source_path)"
         />
-        <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
+        <button type="button" class="btn btn-ghost" @click="pickerOpen = true">{{ t('wizard.browse') }}</button>
       </div>
       <div v-if="errors.source_path" class="field-error">{{ errors.source_path }}</div>
     </div>
 
     <div class="form-grid">
       <div class="field" :class="{ invalid: errors.depth }">
-        <label class="field-label" for="field-depth">目录深度（0为不限深度）</label>
+        <label class="field-label" for="field-depth">{{ t('wizard.depth') }}</label>
         <input
           id="field-depth"
           v-model.number="form.depth"
@@ -135,8 +136,8 @@ function applyExcludeDir(path: string): void {
       <PatternChips
         :model-value="form.include"
         input-id="field-filter-include"
-        label="包含规则（include）"
-        placeholder="例如 (?i)\.data$"
+        :label="t('wizard.includeRules')"
+        :placeholder="t('wizard.includePlaceholder')"
         :errors="includeErrors"
         @update:model-value="setInclude"
       />
@@ -144,8 +145,8 @@ function applyExcludeDir(path: string): void {
       <PatternChips
         :model-value="form.exclude"
         input-id="field-filter-exclude"
-        label="排除规则（exclude）"
-        placeholder="例如 (?i)\.tmp$"
+        :label="t('wizard.excludeRules')"
+        :placeholder="t('wizard.excludePlaceholder')"
         :errors="excludeErrors"
         @update:model-value="setExclude"
       />
@@ -153,8 +154,8 @@ function applyExcludeDir(path: string): void {
       <PatternChips
         :model-value="form.exclude_dirs"
         input-id="field-filter-exclude_dir"
-        label="排除文件夹（exclude_dir）"
-        placeholder="例如 ^map$"
+        :label="t('wizard.excludeDirs')"
+        :placeholder="t('wizard.excludeDirPlaceholder')"
         :errors="excludeDirErrors"
         @update:model-value="setExcludeDirs"
       >
@@ -165,7 +166,7 @@ function applyExcludeDir(path: string): void {
             :disabled="form.source_path.trim() === ''"
             @click="openExcludePicker"
           >
-            从目录中选择文件夹
+            {{ t('wizard.pickExcludeDir') }}
           </button>
         </template>
       </PatternChips>
@@ -174,14 +175,14 @@ function applyExcludeDir(path: string): void {
 
     <FsPicker
       :open="pickerOpen"
-      title="选择源目录"
+      :title="t('wizard.pickSourceTitle')"
       :initial-path="form.source_path"
       @select="applySource"
       @close="pickerOpen = false"
     />
     <FsPicker
       :open="excludePickerOpen"
-      title="选择要排除的文件夹"
+      :title="t('wizard.pickExcludeTitle')"
       :initial-path="form.source_path"
       @select="applyExcludeDir"
       @close="excludePickerOpen = false"

@@ -1,5 +1,19 @@
-import { describe, expect, it } from 'vitest'
-import { estimateETA, formatCoarseETA, formatDuration, simplifyWarning } from './format'
+import { beforeEach, describe, expect, it } from 'vitest'
+import { setLocale } from '../i18n'
+import {
+  estimateETA,
+  formatCoarseETA,
+  formatDuration,
+  phaseLabel,
+  simplifyWarning,
+  statusInfo,
+  typeLabel,
+} from './format'
+
+// 这些用例断言中文输出，固定为 zh-CN，避免受浏览器/Node navigator 语言影响。
+beforeEach(() => {
+  setLocale('zh-CN')
+})
 
 describe('formatDuration', () => {
   it('按表驱动规则格式化时长', () => {
@@ -246,5 +260,26 @@ describe('simplifyWarning', () => {
   it('相对路径保留目录层级便于定位', () => {
     const result = simplifyWarning('跳过文件 world/session.lock：读取失败')
     expect(result.text).toBe('跳过 world/session.lock：读取失败')
+  })
+})
+
+describe('切换语言后即时生效', () => {
+  it('statusInfo / typeLabel / phaseLabel 输出英文', () => {
+    setLocale('en')
+    expect(statusInfo('running').label).toBe('Running')
+    expect(statusInfo('no_changes').label).toBe('No changes')
+    expect(typeLabel('incremental')).toBe('Incremental')
+    expect(phaseLabel('cleanup')).toBe('Cleaning unrecorded volumes')
+  })
+
+  it('时长、ETA 与警告短因输出英文', () => {
+    setLocale('en')
+    expect(formatDuration(3661)).toBe('1h 1m')
+    expect(formatCoarseETA(10)).toBe('About 10s')
+    expect(formatCoarseETA(0)).toBe('Almost done')
+    const result = simplifyWarning(
+      '跳过文件 D:\\data\\a.txt：open D:\\data\\a.txt: Access is denied',
+    )
+    expect(result.text).toBe('Skipped a.txt: No read permission')
   })
 })

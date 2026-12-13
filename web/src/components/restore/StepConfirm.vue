@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { RestoreConflict, RestoreJob, RestoreVersion, TaskDTO } from '../../api/types'
+import { t } from '../../i18n'
 import { typeLabel } from '../../utils/format'
 import { conflictLabel, versionMeta, versionTitle } from '../../utils/restore'
 import RestoreJobPanel from './RestoreJobPanel.vue'
@@ -40,9 +41,9 @@ function toggleBrowserDownload(event: Event): void {
 const scopeLabel = computed(() => {
   const version = props.version
   if (version === null) return '—'
-  if (version.kind === 'full') return '整个 zip'
-  if (props.paths.length > 0) return `${props.paths.length} 个路径`
-  return '整版本（未选择具体路径）'
+  if (version.kind === 'full') return t('restore.confirm.fullZip')
+  if (props.paths.length > 0) return t('restore.confirm.pathsCount', { count: props.paths.length })
+  return t('restore.confirm.wholeVersion')
 })
 
 const conflictText = computed(() => conflictLabel(props.conflict))
@@ -52,7 +53,7 @@ const conflictText = computed(() => conflictLabel(props.conflict))
   <div class="step-body">
     <div class="restore-summary">
       <div class="summary-item">
-        <div class="summary-label">任务</div>
+        <div class="summary-label">{{ t('restore.confirm.task') }}</div>
         <div class="summary-value">
           {{ task?.name ?? '—' }}
           <span v-if="task" class="type-pill" :class="`type-${task.type}`">
@@ -61,24 +62,24 @@ const conflictText = computed(() => conflictLabel(props.conflict))
         </div>
       </div>
       <div class="summary-item">
-        <div class="summary-label">版本</div>
+        <div class="summary-label">{{ t('restore.confirm.version') }}</div>
         <div class="summary-value">{{ version ? versionTitle(version) : '—' }}</div>
         <div v-if="version" class="hint">{{ versionMeta(version) }}</div>
       </div>
       <div class="summary-item">
-        <div class="summary-label">恢复范围</div>
+        <div class="summary-label">{{ t('restore.confirm.scope') }}</div>
         <div class="summary-value">{{ scopeLabel }}</div>
         <div v-if="version?.kind === 'incremental' && scope === 'selected'" class="hint">
-          {{ paths.length > 0 ? '按勾选的文件/目录恢复' : 'paths 为空，服务端按整版本处理' }}
+          {{ paths.length > 0 ? t('restore.confirm.selectedNote') : t('restore.confirm.emptyPathsNote') }}
         </div>
       </div>
       <div class="summary-target-row">
         <div class="summary-item">
-          <div class="summary-label">目标目录</div>
+          <div class="summary-label">{{ t('restore.confirm.target') }}</div>
           <div class="summary-value summary-mono">{{ targetDir || '—' }}</div>
         </div>
         <div class="summary-item">
-          <div class="summary-label">冲突策略</div>
+          <div class="summary-label">{{ t('restore.confirm.conflict') }}</div>
           <div class="summary-value">{{ conflictText }}</div>
         </div>
       </div>
@@ -89,7 +90,7 @@ const conflictText = computed(() => conflictLabel(props.conflict))
         <span v-for="path in paths.slice(0, 8)" :key="path" class="chip">
           <span class="chip-text" :title="path">{{ path }}</span>
         </span>
-        <span v-if="paths.length > 8" class="hint">等 {{ paths.length }} 项</span>
+        <span v-if="paths.length > 8" class="hint">{{ t('restore.confirm.morePaths', { count: paths.length }) }}</span>
       </div>
     </div>
 
@@ -100,7 +101,7 @@ const conflictText = computed(() => conflictLabel(props.conflict))
           :checked="exportZip"
           @change="toggleExportZip"
         />
-        <span>导出为 zip 文件</span>
+        <span>{{ t('restore.confirm.exportZip') }}</span>
       </label>
       <label class="check-row">
         <input
@@ -108,12 +109,12 @@ const conflictText = computed(() => conflictLabel(props.conflict))
           :checked="browserDownload"
           @change="toggleBrowserDownload"
         />
-        <span>用浏览器下载</span>
+        <span>{{ t('restore.confirm.browserDownload') }}</span>
       </label>
     </div>
 
     <p v-if="backupBusy && !browserDownload" class="inline-banner" role="alert">
-      有备份正在运行或排队，暂不能开始恢复。
+      {{ t('restore.busy') }}
     </p>
 
     <RestoreJobPanel

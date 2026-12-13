@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { IncrementalVersion, RestoreVersion } from '../../api/types'
+import { t } from '../../i18n'
 import { formatBytes } from '../../utils/format'
 import { versionKeyOf, versionTitle } from '../../utils/restore'
 
@@ -51,32 +52,32 @@ function isDeleting(version: RestoreVersion): boolean {
 <template>
   <div class="step-body">
     <div v-if="error" class="inline-banner" role="alert">
-      版本列表加载失败：{{ error }}
-      <button type="button" class="link-btn" @click="emit('retry')">重试</button>
+      {{ t('restore.versions.loadFailed', { message: error }) }}
+      <button type="button" class="link-btn" @click="emit('retry')">{{ t('restore.retry') }}</button>
     </div>
     <div v-if="actionError" class="inline-banner" role="alert">{{ actionError }}</div>
 
-    <div v-if="loading" class="empty">正在加载版本列表…</div>
+    <div v-if="loading" class="empty">{{ t('restore.versions.loading') }}</div>
     <div v-else-if="!hasVersions" class="empty">
-      该任务还没有可恢复的{{ isFull ? ' zip 备份' : '备份版本' }}。
+      {{ isFull ? t('restore.versions.emptyFull') : t('restore.versions.emptyIncremental') }}
     </div>
 
     <div v-else class="table-wrap">
       <table class="tbl version-table">
         <thead>
           <tr v-if="isFull">
-            <th class="col-check" scope="col">选择</th>
-            <th scope="col">zip 文件</th>
-            <th scope="col">大小</th>
-            <th scope="col">修改时间</th>
+            <th class="col-check" scope="col">{{ t('restore.table.select') }}</th>
+            <th scope="col">{{ t('restore.table.zipFile') }}</th>
+            <th scope="col">{{ t('restore.table.size') }}</th>
+            <th scope="col">{{ t('restore.table.mtime') }}</th>
           </tr>
           <tr v-else>
-            <th class="col-check" scope="col">选择</th>
-            <th scope="col">版本时间</th>
-            <th scope="col">文件数</th>
-            <th scope="col">总大小</th>
-            <th scope="col">来源系统</th>
-            <th v-if="deletable" class="col-action" scope="col">操作</th>
+            <th class="col-check" scope="col">{{ t('restore.table.select') }}</th>
+            <th scope="col">{{ t('restore.table.versionTime') }}</th>
+            <th scope="col">{{ t('restore.table.fileCount') }}</th>
+            <th scope="col">{{ t('restore.table.totalSize') }}</th>
+            <th scope="col">{{ t('restore.table.sourceOs') }}</th>
+            <th v-if="deletable" class="col-action" scope="col">{{ t('restore.table.action') }}</th>
           </tr>
         </thead>
         <tbody>
@@ -99,7 +100,7 @@ function isDeleting(version: RestoreVersion): boolean {
             <template v-if="version.kind === 'full'">
               <td>
                 <span class="version-name">{{ version.name }}</span>
-                <span v-if="index === 0" class="tag tag-latest">最新</span>
+                <span v-if="index === 0" class="tag tag-latest">{{ t('restore.tag.latest') }}</span>
               </td>
               <td class="cell-nowrap">{{ formatBytes(version.size) }}</td>
               <td class="cell-nowrap">{{ version.mtime || '—' }}</td>
@@ -107,24 +108,24 @@ function isDeleting(version: RestoreVersion): boolean {
             <template v-else>
               <td>
                 <span class="version-name">{{ versionTitle(version) }}</span>
-                <span v-if="index === 0" class="tag tag-latest">最新</span>
+                <span v-if="index === 0" class="tag tag-latest">{{ t('restore.tag.latest') }}</span>
               </td>
-              <td class="cell-nowrap">{{ version.file_count }} 个</td>
+              <td class="cell-nowrap">{{ t('restore.versions.fileCount', { count: version.file_count }) }}</td>
               <td class="cell-nowrap">{{ formatBytes(version.total_size) }}</td>
               <td class="cell-nowrap">{{ version.source_os || '—' }}</td>
               <td v-if="deletable" class="col-action">
-                <span v-if="index === 0" title="最新版本不能删除">
-                  <button type="button" class="btn btn-ghost btn-sm" disabled>删除</button>
+                <span v-if="index === 0" :title="t('restore.versions.deleteLatestTitle')">
+                  <button type="button" class="btn btn-ghost btn-sm" disabled>{{ t('restore.versions.delete') }}</button>
                 </span>
                 <button
                   v-else
                   type="button"
                   class="btn btn-danger btn-sm"
                   :disabled="deleteBusy"
-                  :title="deleteBusy ? '正在删除其它版本' : '删除此版本'"
+                  :title="deleteBusy ? t('restore.versions.deleteBusyTitle') : t('restore.versions.deleteThisTitle')"
                   @click.stop="requestDelete(version)"
                 >
-                  {{ isDeleting(version) ? '删除中…' : '删除' }}
+                  {{ isDeleting(version) ? t('restore.versions.deleting') : t('restore.versions.delete') }}
                 </button>
               </td>
             </template>

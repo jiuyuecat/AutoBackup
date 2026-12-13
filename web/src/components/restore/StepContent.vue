@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { FullVersion, IncrementalVersion, RestoreVersion } from '../../api/types'
+import { t } from '../../i18n'
 import { formatBytes } from '../../utils/format'
 import FullEntryList from './FullEntryList.vue'
 import RestoreFileTree from './RestoreFileTree.vue'
@@ -40,7 +41,7 @@ function setScope(value: 'all' | 'selected'): void {
     </template>
 
     <template v-else-if="incrementalVersion !== null">
-      <div class="radio-cards" role="radiogroup" aria-label="恢复范围">
+      <div class="radio-cards" role="radiogroup" :aria-label="t('restore.scope.aria')">
         <label class="radio-card" :class="{ active: scope === 'all' }">
           <input
             type="radio"
@@ -49,7 +50,7 @@ function setScope(value: 'all' | 'selected'): void {
             :checked="scope === 'all'"
             @change="setScope('all')"
           />
-          <span class="radio-title">整版本</span>
+          <span class="radio-title">{{ t('restore.scope.all') }}</span>
         </label>
         <label class="radio-card" :class="{ active: scope === 'selected' }">
           <input
@@ -59,13 +60,17 @@ function setScope(value: 'all' | 'selected'): void {
             :checked="scope === 'selected'"
             @change="setScope('selected')"
           />
-          <span class="radio-title">选择内容</span>
+          <span class="radio-title">{{ t('restore.scope.selected') }}</span>
         </label>
       </div>
 
       <div v-if="scope === 'all'" class="panel-note restore-all-note">
-        将恢复整个版本：{{ incrementalVersion.file_count }} 个文件，
-        共 {{ formatBytes(incrementalVersion.total_size) }}。
+        {{
+          t('restore.scope.allNote', {
+            count: incrementalVersion.file_count,
+            size: formatBytes(incrementalVersion.total_size),
+          })
+        }}
       </div>
 
       <div v-else>
@@ -77,7 +82,7 @@ function setScope(value: 'all' | 'selected'): void {
           @update:selected-paths="emit('update:paths', $event)"
         />
         <div v-if="paths.length === 0" class="panel-note tree-empty-note">
-          尚未选择任何文件或目录；继续时将按“整版本”恢复。
+          {{ t('restore.scope.emptyNote') }}
         </div>
       </div>
     </template>

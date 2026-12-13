@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { IncrementalVersion, RestoreVersion } from '../../api/types'
+import { t } from '../../i18n'
 import StepContent from './StepContent.vue'
 import StepVersion from './StepVersion.vue'
 
@@ -59,7 +60,7 @@ const emit = defineEmits<{
       />
     </template>
     <p v-else-if="versions.length > 0" class="hint version-content-empty">
-      请先选择要恢复的版本。
+      {{ t('restore.versions.selectFirst') }}
     </p>
   </div>
 </template>

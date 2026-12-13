@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive } from 'vue'
 import { listFiles } from '../../api/client'
 import type { RestoreEntryType } from '../../api/types'
+import { t } from '../../i18n'
 import { messageOf } from '../../stores/app'
 import { formatBytes } from '../../utils/format'
 import { formatTimeNs } from '../../utils/restore'
@@ -250,17 +251,17 @@ const rows = computed<TreeRow[]>(() => {
       if (node.type !== 'dir' || !node.expanded) continue
       if (node.children.length > 0) walk(node.children, depth + 1)
       if (node.loading) {
-        result.push({ kind: 'status', node, depth: depth + 1, text: '正在加载…' })
+        result.push({ kind: 'status', node, depth: depth + 1, text: t('restore.status.loading') })
       } else if (node.error !== '') {
         result.push({
           kind: 'status',
           node,
           depth: depth + 1,
-          text: `加载失败：${node.error}`,
+          text: t('restore.status.loadFailed', { message: node.error }),
           action: 'retry',
         })
       } else if (node.children.length === 0) {
-        result.push({ kind: 'status', node, depth: depth + 1, text: '空目录' })
+        result.push({ kind: 'status', node, depth: depth + 1, text: t('restore.status.emptyDir') })
       } else if (hasMore(node)) {
         result.push({ kind: 'status', node, depth: depth + 1, action: 'more' })
       }
@@ -279,7 +280,7 @@ onMounted(() => {
   <div class="restore-tree-block">
     <div class="tree-toolbar">
       <span class="hint">
-        共 {{ root.recordsTotal }} 条记录，已选 {{ selectedPaths.length }} 项
+        {{ t('restore.tree.summary', { records: root.recordsTotal, selected: selectedPaths.length }) }}
       </span>
       <div class="toolbar">
         <button
@@ -288,7 +289,7 @@ onMounted(() => {
           :disabled="root.loading || root.children.length === 0"
           @click="selectAll"
         >
-          选择全部
+          {{ t('restore.tree.selectAll') }}
         </button>
         <button
           v-if="selectedPaths.length > 0"
@@ -296,25 +297,25 @@ onMounted(() => {
           class="link-btn"
           @click="clearSelection"
         >
-          清除选择
+          {{ t('restore.tree.clear') }}
         </button>
       </div>
     </div>
 
     <div v-if="root.error" class="inline-banner" role="alert">
-      文件树加载失败：{{ root.error }}
-      <button type="button" class="link-btn" @click="retryNode(root)">重试</button>
+      {{ t('restore.tree.loadFailed', { message: root.error }) }}
+      <button type="button" class="link-btn" @click="retryNode(root)">{{ t('restore.retry') }}</button>
     </div>
 
-    <div class="restore-tree" role="tree" aria-label="版本文件树">
+    <div class="restore-tree" role="tree" :aria-label="t('restore.tree.aria')">
       <div v-if="root.loading && root.children.length === 0" class="tree-status">
-        正在加载文件树…
+        {{ t('restore.tree.loading') }}
       </div>
       <div
         v-else-if="!root.loading && root.error === '' && root.children.length === 0"
         class="tree-status"
       >
-        该版本没有文件记录。
+        {{ t('restore.tree.empty') }}
       </div>
 
       <template v-for="row in rows" :key="`${row.node.path}:${row.kind}`">
@@ -329,7 +330,7 @@ onMounted(() => {
             v-if="row.node.type === 'dir'"
             type="button"
             class="tree-caret"
-            :aria-label="row.node.expanded ? '折叠目录' : '展开目录'"
+            :aria-label="row.node.expanded ? t('restore.tree.collapse') : t('restore.tree.expand')"
             @click="toggleExpand(row.node)"
           >
             {{ row.node.expanded ? '▾' : '▸' }}
@@ -340,7 +341,7 @@ onMounted(() => {
             type="checkbox"
             class="tree-check"
             :checked="isSelected(row.node.path)"
-            :aria-label="`选择 ${row.node.path}`"
+            :aria-label="t('restore.tree.selectPath', { path: row.node.path })"
             @change="toggleSelect(row.node)"
           />
 
@@ -354,13 +355,13 @@ onMounted(() => {
           </button>
           <span v-else class="tree-name" :title="row.node.path">{{ row.node.name }}</span>
 
-          <span v-if="row.node.type === 'symlink'" class="tag tag-muted">链接</span>
+          <span v-if="row.node.type === 'symlink'" class="tag tag-muted">{{ t('restore.tree.linkTag') }}</span>
           <span class="tree-meta" :title="formatTimeNs(row.node.mtime_ns)">
             {{
               row.node.type === 'dir'
                 ? ''
                 : row.node.type === 'symlink'
-                  ? '符号链接'
+                  ? t('restore.tree.symlink')
                   : formatBytes(row.node.size)
             }}
           </span>
@@ -379,7 +380,7 @@ onMounted(() => {
             class="link-btn"
             @click="retryNode(row.node)"
           >
-            重试
+            {{ t('restore.retry') }}
           </button>
           <button
             v-else-if="row.action === 'more'"
@@ -388,7 +389,7 @@ onMounted(() => {
             :disabled="row.node.loading"
             @click="loadNode(row.node, false)"
           >
-            加载更多（{{ row.node.fetched }} / {{ row.node.total }}）
+            {{ t('restore.tree.loadMore', { fetched: row.node.fetched, total: row.node.total }) }}
           </button>
         </div>
       </template>

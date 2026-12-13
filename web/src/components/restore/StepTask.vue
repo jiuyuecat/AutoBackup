@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { scanRestoreSource } from '../../api/client'
 import type { CustomSourceInfo, TaskDTO } from '../../api/types'
+import { t } from '../../i18n'
 import { messageOf } from '../../stores/app'
 import { statusInfo, typeLabel } from '../../utils/format'
 import FsPicker from '../FsPicker.vue'
@@ -49,7 +50,9 @@ let scanController: AbortController | null = null
 const selected = computed(() => props.tasks.find((task) => task.id === props.modelValue) ?? null)
 const selectedStatus = computed(() => statusInfo(selected.value?.status))
 const sourceKindLabel = computed(() =>
-  source.value?.kind === 'incremental' ? '增量备份' : '全量备份',
+  source.value?.kind === 'incremental'
+    ? t('restore.source.kind.incremental')
+    : t('restore.source.kind.full'),
 )
 const showVersionCount = computed(
   () => !props.versionsLoading && props.versionCount > 0,
@@ -162,7 +165,7 @@ onBeforeUnmount(() => {
       class="radio-cards radio-cards-task-type"
       :class="{ 'is-incremental': mode === 'custom' }"
       role="radiogroup"
-      aria-label="恢复来源"
+      :aria-label="t('restore.source.aria')"
     >
       <span class="task-type-thumb" aria-hidden="true"></span>
       <label class="radio-card" :class="{ active: mode === 'registered' }">
@@ -173,7 +176,7 @@ onBeforeUnmount(() => {
           :checked="mode === 'registered'"
           @change="setMode('registered')"
         />
-        <span class="radio-title">已注册任务</span>
+        <span class="radio-title">{{ t('restore.source.registered') }}</span>
       </label>
       <label class="radio-card" :class="{ active: mode === 'custom' }">
         <input
@@ -183,12 +186,12 @@ onBeforeUnmount(() => {
           :checked="mode === 'custom'"
           @change="setMode('custom')"
         />
-        <span class="radio-title">自定义恢复目录</span>
+        <span class="radio-title">{{ t('restore.source.custom') }}</span>
       </label>
     </div>
 
     <div v-if="mode === 'registered'" class="field">
-      <label class="field-label" for="field-restore-task">选择要恢复的任务</label>
+      <label class="field-label" for="field-restore-task">{{ t('restore.task.selectLabel') }}</label>
       <select
         id="field-restore-task"
         class="text-input"
@@ -196,7 +199,7 @@ onBeforeUnmount(() => {
         :disabled="loading && tasks.length === 0"
         @change="onChange"
       >
-        <option value="">— 请选择任务 —</option>
+        <option value="">{{ t('restore.task.selectPlaceholder') }}</option>
         <option v-for="task in tasks" :key="task.id" :value="task.id">
           {{ task.name }} · {{ typeLabel(task.type) }} · {{ statusInfo(task.status).label }}
         </option>
@@ -204,20 +207,20 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-else class="field">
-      <label class="field-label" for="field-restore-source">备份目录</label>
+      <label class="field-label" for="field-restore-source">{{ t('restore.source.pathLabel') }}</label>
       <div class="restore-source-row">
         <input
           id="field-restore-source"
           type="text"
           class="text-input"
           :value="pathInput"
-          placeholder="例如：D:\backup 或 /srv/backup"
+          :placeholder="t('restore.source.pathPlaceholder')"
           spellcheck="false"
           @input="onPathInput"
           @keydown.enter.prevent="runScan(pathInput)"
         />
         <button type="button" class="btn btn-ghost" @click="pickerOpen = true">
-          选择目录
+          {{ t('restore.source.pick') }}
         </button>
         <button
           type="button"
@@ -225,7 +228,7 @@ onBeforeUnmount(() => {
           :disabled="scanning || pathInput.trim() === ''"
           @click="runScan(pathInput)"
         >
-          {{ scanning ? '扫描中…' : '扫描' }}
+          {{ scanning ? t('restore.source.scanning') : t('restore.source.scan') }}
         </button>
       </div>
       <div v-if="scanError" class="inline-banner restore-scan-error" role="alert">
@@ -240,8 +243,8 @@ onBeforeUnmount(() => {
         <span class="status-pill" :class="`tone-${selectedStatus.tone}`">
           <span class="status-dot"></span>{{ selectedStatus.label }}
         </span>
-        <p>源目录：{{ selected.source_path || '—' }}</p>
-        <p>备份目标：{{ selected.target_path || '—' }}</p>
+        <p>{{ t('restore.source.originLabel', { path: selected.source_path || '—' }) }}</p>
+        <p>{{ t('restore.source.targetLabel', { path: selected.target_path || '—' }) }}</p>
       </div>
       <div
         v-else-if="mode === 'custom' && source !== null"
@@ -250,14 +253,14 @@ onBeforeUnmount(() => {
       >
         <strong>{{ sourceKindLabel }}</strong>
         <span v-if="showVersionCount" class="restore-source-count">
-          · {{ versionCount }} 个版本
+          {{ t('restore.source.versionCount', { count: versionCount }) }}
         </span>
       </div>
     </Transition>
 
     <FsPicker
       :open="pickerOpen"
-      title="选择备份目录"
+      :title="t('restore.source.pickTitle')"
       :initial-path="pathInput"
       @select="onPick"
       @close="pickerOpen = false"

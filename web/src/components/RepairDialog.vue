@@ -27,6 +27,7 @@ import {
   statusInfo,
 } from '../utils/format'
 import { isTerminalJobStatus } from '../utils/restore'
+import { t } from '../i18n'
 import AppIcon from './AppIcon.vue'
 
 const props = defineProps<{
@@ -81,22 +82,22 @@ const isActive = computed(() => {
   return job.value.status === 'queued' || job.value.status === 'running'
 })
 const report = computed<RepairReport | null>(() => job.value?.report ?? null)
-const MODE_LABELS: Record<RepairMode, string> = {
-  verify: '仅校验',
-  repair: '校验并修复',
-  rebuild: '重建索引',
-  cleanup: '清理未记录卷',
+const MODE_KEYS: Record<RepairMode, string> = {
+  verify: 'repair.verifyOnly',
+  repair: 'repair.verifyAndRepair',
+  rebuild: 'repair.rebuildIndex',
+  cleanup: 'repair.modeCleanup',
 }
 const currentMode = computed<RepairMode>(
   () => report.value?.mode ?? job.value?.mode ?? 'repair',
 )
-const modeLabel = computed(() => MODE_LABELS[currentMode.value])
+const modeLabel = computed(() => t(MODE_KEYS[currentMode.value]))
 const isOrphanJob = computed(
   () => job.value?.mode === 'rebuild' || job.value?.mode === 'cleanup',
 )
 const jobPhaseText = computed(() => {
-  if (job.value?.mode === 'rebuild') return '重建索引'
-  if (job.value?.mode === 'cleanup') return '清理未记录卷'
+  if (job.value?.mode === 'rebuild') return t('repair.rebuildIndex')
+  if (job.value?.mode === 'cleanup') return t('repair.modeCleanup')
   return phaseLabel(job.value?.phase)
 })
 const rebuildReport = computed(() => job.value?.rebuild ?? null)
@@ -170,10 +171,14 @@ const summaryLine = computed(() => {
   if (current === null) return ''
   const checked = report.value?.volumes_checked ?? current.volumes_checked
   const repaired = report.value?.repaired_metadata.length ?? 0
-  let line =
-    `本轮共校验 ${formatCount(checked)} 个卷，发现 ${formatCount(summary.value.badVolumes)} 个坏卷`
-  if (repaired > 0) line += `，已修复 ${formatCount(repaired)} 项`
-  return line
+  const params = {
+    checked: formatCount(checked),
+    bad: formatCount(summary.value.badVolumes),
+  }
+  if (repaired > 0) {
+    return t('repair.summaryLineRepaired', { ...params, repaired: formatCount(repaired) })
+  }
+  return t('repair.summaryLine', params)
 })
 
 const affectedFiles = computed(() =>
@@ -346,7 +351,7 @@ async function repairAfterVerify(): Promise<void> {
     applyStartedJob(started)
   } catch (err) {
     if (mySession !== session || !props.open) return
-    error.value = `启动修复失败：${messageOf(err)}`
+    error.value = t('repair.startRepairFailed', { msg: messageOf(err) })
   } finally {
     if (mySession === session) starting.value = false
   }
@@ -405,7 +410,7 @@ async function loadOrphans(): Promise<void> {
   } catch (err) {
     if (mySession !== session || !props.open || props.taskId !== taskId) return
     orphans.value = null
-    orphansError.value = `未记录卷分析失败：${messageOf(err)}`
+    orphansError.value = t('repair.orphansFailed', { msg: messageOf(err) })
   } finally {
     if (mySession === session) orphansLoading.value = false
   }
@@ -475,10 +480,10 @@ async function pollJob(mySession: number, generation: number): Promise<void> {
     if (err instanceof ApiError && err.status === 404) {
       stopPolling()
       lost.value = true
-      error.value = `校验作业不存在或已过期：${messageOf(err)}`
+      error.value = t('repair.jobGone', { msg: messageOf(err) })
       return
     }
-    error.value = `获取校验进度失败：${messageOf(err)}`
+    error.value = t('repair.pollFailed', { msg: messageOf(err) })
     schedulePoll(RETRY_INTERVAL_MS)
   }
 }
@@ -496,7 +501,7 @@ async function begin(mode: VerifyMode): Promise<void> {
     applyStartedJob(started)
   } catch (err) {
     if (mySession !== session || !props.open) return
-    error.value = `启动校验失败：${messageOf(err)}`
+    error.value = t('repair.startVerifyFailed', { msg: messageOf(err) })
   } finally {
     if (mySession === session) starting.value = false
   }
@@ -515,7 +520,7 @@ async function beginRebuild(): Promise<void> {
     applyStartedJob(started)
   } catch (err) {
     if (mySession !== session || !props.open) return
-    error.value = `启动索引重建失败：${messageOf(err)}`
+    error.value = t('repair.startRebuildFailed', { msg: messageOf(err) })
   } finally {
     if (mySession === session) starting.value = false
   }
@@ -561,7 +566,7 @@ async function beginCleanup(
   } catch (err) {
     if (mySession !== session || !props.open) return
     lastCleanupMode.value = null
-    error.value = `启动清理失败：${messageOf(err)}`
+    error.value = t('repair.startCleanupFailed', { msg: messageOf(err) })
   } finally {
     if (mySession === session) starting.value = false
   }
@@ -606,9 +611,9 @@ async function cancelJob(): Promise<void> {
     if (err instanceof ApiError && err.status === 404) {
       stopPolling()
       lost.value = true
-      error.value = `校验作业不存在或已过期：${messageOf(err)}`
+      error.value = t('repair.jobGone', { msg: messageOf(err) })
     } else {
-      error.value = `取消校验失败：${messageOf(err)}`
+      error.value = t('repair.cancelFailed', { msg: messageOf(err) })
       // 取消失败后作业仍在运行，恢复进度轮询。
       schedulePoll(POLL_INTERVAL_MS)
     }
@@ -683,7 +688,7 @@ onBeforeUnmount(() => {
               <AppIcon name="shield" :size="18" />
             </span>
             <div class="repair-head-copy">
-              <h3 id="repair-dialog-title" class="modal-title">校验与修复</h3>
+              <h3 id="repair-dialog-title" class="modal-title">{{ t('repair.title') }}</h3>
             </div>
             <span v-if="job" class="status-pill" :class="`tone-${status.tone}`">
               <span class="status-dot"></span>{{ status.label }}
@@ -703,7 +708,7 @@ onBeforeUnmount(() => {
                 :disabled="starting || orphansLoading"
                 @click="loadOrphans"
               >
-                {{ orphansLoading ? '分析中…' : '重试分析' }}
+                {{ orphansLoading ? t('repair.analyzing') : t('repair.retryAnalyze') }}
               </button>
               <button
                 type="button"
@@ -711,7 +716,7 @@ onBeforeUnmount(() => {
                 :disabled="starting"
                 @click="beginRebuild"
               >
-                重建索引
+                {{ t('repair.rebuildIndex') }}
               </button>
             </div>
 
@@ -727,7 +732,7 @@ onBeforeUnmount(() => {
                   <AppIcon name="search" :size="20" />
                 </span>
                 <span class="repair-option-copy">
-                  <span class="repair-option-title">仅校验</span>
+                  <span class="repair-option-title">{{ t('repair.verifyOnly') }}</span>
                 </span>
               </button>
 
@@ -742,8 +747,8 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="repair-option-copy">
                   <span class="repair-option-title">
-                    校验并修复
-                    <span class="repair-recommend">推荐</span>
+                    {{ t('repair.verifyAndRepair') }}
+                    <span class="repair-recommend">{{ t('repair.recommended') }}</span>
                   </span>
                 </span>
               </button>
@@ -751,11 +756,11 @@ onBeforeUnmount(() => {
 
             <p v-if="starting" class="hint repair-starting">
               <AppIcon name="loader" :size="13" />
-              正在启动校验作业…
+              {{ t('repair.startingVerify') }}
             </p>
 
             <p v-if="orphansLoading" class="hint repair-orphans-loading">
-              正在分析未记录卷…
+              {{ t('repair.analyzingOrphans') }}
             </p>
 
             <section
@@ -763,7 +768,7 @@ onBeforeUnmount(() => {
               class="repair-orphans"
             >
               <h4 class="repair-orphans-title">
-                未记录的卷（{{ formatCount(orphanItems.length) }}）
+                {{ t('repair.orphanVolumes', { count: formatCount(orphanItems.length) }) }}
               </h4>
               <ul class="repair-orphan-list">
                 <li
@@ -786,15 +791,19 @@ onBeforeUnmount(() => {
                 v-if="orphanItems.length > ORPHAN_DISPLAY_LIMIT"
                 class="hint repair-orphans-hint"
               >
-                仅显示前 {{ ORPHAN_DISPLAY_LIMIT }} 条，共
-                {{ formatCount(orphanItems.length) }} 条。
+                {{
+                  t('repair.showingFirstItems', {
+                    limit: ORPHAN_DISPLAY_LIMIT,
+                    total: formatCount(orphanItems.length),
+                  })
+                }}
                 <button type="button" class="link-btn" @click="showAllOrphans = !showAllOrphans">
-                  {{ showAllOrphans ? '收起' : '显示全部' }}
+                  {{ showAllOrphans ? t('repair.collapse') : t('repair.showAll') }}
                 </button>
               </p>
 
               <p v-if="orphanHasDlist" class="hint repair-orphans-hint">
-                包含未记录的版本清单，删除后该版本将无法恢复
+                {{ t('repair.orphanDlistHint') }}
               </p>
 
               <div class="repair-orphan-actions">
@@ -805,7 +814,7 @@ onBeforeUnmount(() => {
                   :disabled="starting"
                   @click="beginRebuild"
                 >
-                  尝试重建
+                  {{ t('repair.tryRebuild') }}
                 </button>
                 <button
                   type="button"
@@ -813,7 +822,7 @@ onBeforeUnmount(() => {
                   :disabled="starting"
                   @click="beginCleanup('quarantine', 'items')"
                 >
-                  仅移动到隔离目录
+                  {{ t('repair.moveToQuarantine') }}
                 </button>
                 <button
                   type="button"
@@ -821,14 +830,14 @@ onBeforeUnmount(() => {
                   :disabled="starting"
                   @click="requestDeleteGroup('items')"
                 >
-                  {{ deleteConfirmGroup === 'items' ? '确认删除？' : '删除' }}
+                  {{ deleteConfirmGroup === 'items' ? t('repair.confirmDelete') : t('common.delete') }}
                 </button>
               </div>
             </section>
 
             <section v-if="otherFiles.length > 0" class="repair-orphans">
               <h4 class="repair-orphans-title">
-                其他文件（{{ formatCount(otherFiles.length) }}）
+                {{ t('repair.otherFiles', { count: formatCount(otherFiles.length) }) }}
               </h4>
               <ul class="repair-orphan-list">
                 <li
@@ -850,15 +859,19 @@ onBeforeUnmount(() => {
               </ul>
 
               <p v-if="otherFiles.length > ORPHAN_DISPLAY_LIMIT" class="hint repair-orphans-hint">
-                仅显示前 {{ ORPHAN_DISPLAY_LIMIT }} 条，共
-                {{ formatCount(otherFiles.length) }} 条。
+                {{
+                  t('repair.showingFirstItems', {
+                    limit: ORPHAN_DISPLAY_LIMIT,
+                    total: formatCount(otherFiles.length),
+                  })
+                }}
                 <button type="button" class="link-btn" @click="showAllOrphans = !showAllOrphans">
-                  {{ showAllOrphans ? '收起' : '显示全部' }}
+                  {{ showAllOrphans ? t('repair.collapse') : t('repair.showAll') }}
                 </button>
               </p>
 
               <p class="hint repair-orphans-hint">
-                这些文件不属于当前任务的有效卷，可能属于其他任务或手工放入，删除后不可恢复
+                {{ t('repair.otherFilesHint') }}
               </p>
 
               <div class="repair-orphan-actions">
@@ -868,7 +881,7 @@ onBeforeUnmount(() => {
                   :disabled="starting"
                   @click="beginCleanup('quarantine', 'others')"
                 >
-                  仅移动到隔离目录
+                  {{ t('repair.moveToQuarantine') }}
                 </button>
                 <button
                   type="button"
@@ -876,14 +889,14 @@ onBeforeUnmount(() => {
                   :disabled="starting"
                   @click="requestDeleteGroup('others')"
                 >
-                  {{ deleteConfirmGroup === 'others' ? '确认删除？' : '删除' }}
+                  {{ deleteConfirmGroup === 'others' ? t('repair.confirmDelete') : t('common.delete') }}
                 </button>
               </div>
             </section>
 
             <div class="modal-actions">
               <button type="button" class="btn btn-ghost" :disabled="starting" @click="close">
-                取消
+                {{ t('common.cancel') }}
               </button>
             </div>
           </template>
@@ -912,33 +925,41 @@ onBeforeUnmount(() => {
                 v-else
                 class="progress-track repair-progress-indeterminate"
                 role="progressbar"
-                :aria-valuetext="isOrphanJob ? '作业进行中' : '校验进行中'"
+                :aria-valuetext="isOrphanJob ? t('repair.progressJob') : t('repair.progressVerify')"
               >
                 <div class="progress-fill"></div>
               </div>
 
               <div v-if="!isOrphanJob" class="repair-running-stats">
                 <span>
-                  卷 {{ formatCount(job.volumes_checked) }} /
-                  {{ job.volumes_total > 0 ? formatCount(job.volumes_total) : '—' }}
+                  {{
+                    t('repair.volumes', {
+                      done: formatCount(job.volumes_checked),
+                      total: job.volumes_total > 0 ? formatCount(job.volumes_total) : '—',
+                    })
+                  }}
                 </span>
                 <span>
-                  块 {{ formatCount(job.blocks_checked) }} /
-                  {{ job.blocks_total > 0 ? formatCount(job.blocks_total) : '—' }}
+                  {{
+                    t('repair.blocks', {
+                      done: formatCount(job.blocks_checked),
+                      total: job.blocks_total > 0 ? formatCount(job.blocks_total) : '—',
+                    })
+                  }}
                 </span>
-                <span>已恢复块 {{ formatCount(job.blocks_recovered) }}</span>
+                <span>{{ t('repair.recoveredBlocks', { count: formatCount(job.blocks_recovered) }) }}</span>
                 <span v-if="job.warnings.length > 0" class="repair-running-warn">
-                  警告 {{ formatCount(job.warnings.length) }} 条
+                  {{ t('repair.warningsCount', { count: formatCount(job.warnings.length) }) }}
                 </span>
               </div>
 
               <div v-if="!isOrphanJob && job.bad_volumes > 0" class="repair-bad-hint">
                 <AppIcon name="alert" :size="13" />
-                已发现 {{ formatCount(job.bad_volumes) }} 个坏卷
+                {{ t('repair.badVolumesFound', { count: formatCount(job.bad_volumes) }) }}
               </div>
 
               <div v-if="!isOrphanJob" class="repair-current">
-                当前卷：
+                {{ t('repair.currentVolume') }}
                 <span class="repair-mono">{{ job.current_volume || '—' }}</span>
               </div>
             </div>
@@ -947,47 +968,56 @@ onBeforeUnmount(() => {
               <template v-if="isOrphanJob">
                 <p v-if="job.status === 'error'" class="repair-message repair-message-err">
                   <AppIcon name="x-circle" :size="16" />
-                  {{ job.error || '作业失败。' }}
+                  {{ job.error || t('repair.jobFailed') }}
                 </p>
                 <p v-else-if="job.status === 'cancelled'" class="repair-message">
-                  作业已取消。
+                  {{ t('repair.jobCancelled') }}
                 </p>
                 <template v-else-if="job.status === 'done'">
                   <template v-if="job.mode === 'rebuild'">
                     <p v-if="rebuildReport" class="repair-message repair-message-ok">
                       <AppIcon name="check-circle" :size="16" />
-                      索引重建完成 — 恢复
-                      {{ formatCount(rebuildReport.versions) }} 个版本、{{
-                        formatCount(rebuildReport.files)
+                      {{
+                        t('repair.rebuildDone', {
+                          versions: formatCount(rebuildReport.versions),
+                          files: formatCount(rebuildReport.files),
+                        })
                       }}
-                      个文件
                     </p>
                     <p v-else class="repair-message repair-message-ok">
                       <AppIcon name="check-circle" :size="16" />
-                      索引重建完成。
+                      {{ t('repair.rebuildDoneSimple') }}
                     </p>
                     <p v-if="rebuildReport?.index_backup" class="hint repair-backup-path">
-                      旧索引已备份：
+                      {{ t('repair.oldIndexBackup') }}
                       <span class="repair-mono">{{ rebuildReport.index_backup }}</span>
                     </p>
                   </template>
                   <template v-else>
                     <p v-if="cleanupReport === null" class="repair-message repair-message-ok">
                       <AppIcon name="check-circle" :size="16" />
-                      清理完成。
+                      {{ t('repair.cleanupDone') }}
                     </p>
                     <p
                       v-else-if="cleanupIsDelete"
                       class="repair-message repair-message-ok"
                     >
                       <AppIcon name="check-circle" :size="16" />
-                      已删除 {{ formatCount(cleanupReport.deleted) }} 个文件（共
-                      {{ formatCount(cleanupTotal) }}）
+                      {{
+                        t('repair.deletedCount', {
+                          deleted: formatCount(cleanupReport.deleted),
+                          total: formatCount(cleanupTotal),
+                        })
+                      }}
                     </p>
                     <p v-else class="repair-message repair-message-ok">
                       <AppIcon name="check-circle" :size="16" />
-                      已隔离 {{ formatCount(cleanupReport.quarantined) }} 个文件（共
-                      {{ formatCount(cleanupTotal) }}）到
+                      {{
+                        t('repair.quarantinedCount', {
+                          quarantined: formatCount(cleanupReport.quarantined),
+                          total: formatCount(cleanupTotal),
+                        })
+                      }}
                       <span class="repair-mono">
                         {{ cleanupReport.quarantine_dir || '—' }}
                       </span>
@@ -998,7 +1028,7 @@ onBeforeUnmount(() => {
                       class="repair-section"
                     >
                       <h4 class="repair-section-title">
-                        跳过（{{ formatCount(cleanupReport.skipped.length) }}）
+                        {{ t('repair.skipped', { count: formatCount(cleanupReport.skipped.length) }) }}
                       </h4>
                       <ul class="repair-file-list">
                         <li
@@ -1014,7 +1044,7 @@ onBeforeUnmount(() => {
 
                   <section v-if="orphanJobWarnings.length > 0" class="repair-section">
                     <h4 class="repair-section-title repair-section-title-warn">
-                      警告（{{ formatCount(orphanJobWarnings.length) }}）
+                      {{ t('repair.warningsTitle', { count: formatCount(orphanJobWarnings.length) }) }}
                     </h4>
                     <ul class="warning-list">
                       <li
@@ -1026,7 +1056,7 @@ onBeforeUnmount(() => {
                       </li>
                     </ul>
                     <p v-if="orphanJobWarnings.length > MAX_REPORT_ITEMS" class="hint">
-                      仅显示前 {{ MAX_REPORT_ITEMS }} 条警告。
+                      {{ t('repair.showingFirstWarnings', { limit: MAX_REPORT_ITEMS }) }}
                     </p>
                   </section>
                 </template>
@@ -1034,7 +1064,7 @@ onBeforeUnmount(() => {
 
               <template v-else>
                 <p v-if="job.status === 'cancelled'" class="repair-message">
-                  作业已取消，以下为已完成的检查结果。
+                  {{ t('repair.cancelledPartial') }}
                 </p>
                 <p
                   v-if="job.status !== 'error'"
@@ -1055,25 +1085,25 @@ onBeforeUnmount(() => {
                     >
                       {{ formatCount(summary.badVolumes) }}
                     </span>
-                    <span class="repair-stat-label">坏卷</span>
+                    <span class="repair-stat-label">{{ t('repair.statBadVolumes') }}</span>
                   </div>
                   <div class="repair-stat">
                     <span class="repair-stat-num">
                       {{ formatCount(summary.affectedFiles) }}
                     </span>
-                    <span class="repair-stat-label">受影响文件</span>
+                    <span class="repair-stat-label">{{ t('repair.statAffectedFiles') }}</span>
                   </div>
                   <div class="repair-stat">
                     <span class="repair-stat-num">
                       {{ formatCount(summary.affectedVersions) }}
                     </span>
-                    <span class="repair-stat-label">受影响版本</span>
+                    <span class="repair-stat-label">{{ t('repair.statAffectedVersions') }}</span>
                   </div>
                   <div class="repair-stat">
                     <span class="repair-stat-num">
                       {{ formatCount(summary.recoveredBlocks) }}
                     </span>
-                    <span class="repair-stat-label">已恢复块</span>
+                    <span class="repair-stat-label">{{ t('repair.statRecoveredBlocks') }}</span>
                   </div>
                   <div class="repair-stat">
                     <span
@@ -1082,13 +1112,13 @@ onBeforeUnmount(() => {
                     >
                       {{ formatCount(summary.unrecoveredBlocks) }}
                     </span>
-                    <span class="repair-stat-label">未恢复块</span>
+                    <span class="repair-stat-label">{{ t('repair.statUnrecoveredBlocks') }}</span>
                   </div>
                 </div>
 
               <template v-if="report">
                 <section v-if="report.bad_volumes.length > 0" class="repair-section">
-                  <h4 class="repair-section-title">坏卷明细</h4>
+                  <h4 class="repair-section-title">{{ t('repair.badVolumeDetail') }}</h4>
                   <ul class="repair-bad-list">
                     <li v-for="(volume, index) in badVolumes" :key="index">
                       <div class="repair-bad-head">
@@ -1100,21 +1130,29 @@ onBeforeUnmount(() => {
                           {{ volume.type }}
                         </span>
                         <span class="hint">
-                          块 {{ formatCount(volume.blocks) }} · 影响文件
-                          {{ formatCount(volume.affected_files) }}
+                          {{
+                            t('repair.volumeBlocks', {
+                              blocks: formatCount(volume.blocks),
+                              files: formatCount(volume.affected_files),
+                            })
+                          }}
                         </span>
                       </div>
                     </li>
                   </ul>
                   <p v-if="badVolumesTruncated" class="hint">
-                    仅显示前 {{ MAX_BAD_VOLUMES }} 个坏卷，共
-                    {{ formatCount(summary.badVolumes) }} 个。
+                    {{
+                      t('repair.showingFirstBadVolumes', {
+                        limit: MAX_BAD_VOLUMES,
+                        total: formatCount(summary.badVolumes),
+                      })
+                    }}
                   </p>
                 </section>
 
                 <section v-if="report.affected_versions.length > 0" class="repair-section">
                   <h4 class="repair-section-title">
-                    受影响版本（{{ formatCount(report.affected_versions.length) }}）
+                    {{ t('repair.affectedVersions', { count: formatCount(report.affected_versions.length) }) }}
                   </h4>
                   <div class="repair-chips">
                     <span
@@ -1129,7 +1167,7 @@ onBeforeUnmount(() => {
 
                 <section v-if="report.affected_files.length > 0" class="repair-section">
                   <h4 class="repair-section-title">
-                    受影响文件（{{ formatCount(summary.affectedFiles) }}）
+                    {{ t('repair.affectedFiles', { count: formatCount(summary.affectedFiles) }) }}
                   </h4>
                   <ul class="repair-file-tree">
                     <li
@@ -1168,8 +1206,12 @@ onBeforeUnmount(() => {
                     </li>
                   </ul>
                   <p v-if="affectedFilesTruncated" class="hint">
-                    仅显示前 {{ MAX_AFFECTED_FILES }} 条，共
-                    {{ formatCount(summary.affectedFiles) }} 条。
+                    {{
+                      t('repair.showingFirstItems', {
+                        limit: MAX_AFFECTED_FILES,
+                        total: formatCount(summary.affectedFiles),
+                      })
+                    }}
                   </p>
                 </section>
 
@@ -1178,7 +1220,7 @@ onBeforeUnmount(() => {
                   class="repair-section"
                 >
                   <h4 class="repair-section-title repair-section-title-err">
-                    不可恢复文件（{{ formatCount(report.unrecoverable_files.length) }}）
+                    {{ t('repair.unrecoverableFiles', { count: formatCount(report.unrecoverable_files.length) }) }}
                   </h4>
                   <ul class="repair-file-list repair-file-list-err">
                     <li
@@ -1190,14 +1232,18 @@ onBeforeUnmount(() => {
                     </li>
                   </ul>
                   <p v-if="unrecoverableFilesTruncated" class="hint">
-                    仅显示前 {{ MAX_UNRECOVERABLE_FILES }} 条，共
-                    {{ formatCount(report.unrecoverable_files.length) }} 条。
+                    {{
+                      t('repair.showingFirstItems', {
+                        limit: MAX_UNRECOVERABLE_FILES,
+                        total: formatCount(report.unrecoverable_files.length),
+                      })
+                    }}
                   </p>
                 </section>
 
                 <section v-if="report.warnings.length > 0" class="repair-section">
                   <h4 class="repair-section-title repair-section-title-warn">
-                    警告（{{ formatCount(report.warnings.length) }}）
+                    {{ t('repair.warningsTitle', { count: formatCount(report.warnings.length) }) }}
                   </h4>
                   <ul class="warning-list">
                     <li
@@ -1209,26 +1255,26 @@ onBeforeUnmount(() => {
                     </li>
                   </ul>
                   <p v-if="reportWarnings.length < report.warnings.length" class="hint">
-                    仅显示前 {{ MAX_REPORT_ITEMS }} 条警告。
+                    {{ t('repair.showingFirstWarnings', { limit: MAX_REPORT_ITEMS }) }}
                   </p>
                 </section>
 
                 <section v-if="report.errors.length > 0" class="repair-section">
                   <h4 class="repair-section-title repair-section-title-err">
-                    错误（{{ formatCount(report.errors.length) }}）
+                    {{ t('repair.errorsTitle', { count: formatCount(report.errors.length) }) }}
                   </h4>
                   <ul class="repair-error-list">
                     <li v-for="(item, index) in reportErrors" :key="index">{{ item }}</li>
                   </ul>
                   <p v-if="reportErrors.length < report.errors.length" class="hint">
-                    仅显示前 {{ MAX_REPORT_ITEMS }} 条错误。
+                    {{ t('repair.showingFirstErrors', { limit: MAX_REPORT_ITEMS }) }}
                   </p>
                 </section>
               </template>
               <template v-else>
                 <section v-if="job.warnings.length > 0" class="repair-section">
                   <h4 class="repair-section-title repair-section-title-warn">
-                    警告（{{ formatCount(job.warnings.length) }}）
+                    {{ t('repair.warningsTitle', { count: formatCount(job.warnings.length) }) }}
                   </h4>
                   <ul class="warning-list">
                     <li
@@ -1240,11 +1286,11 @@ onBeforeUnmount(() => {
                     </li>
                   </ul>
                   <p v-if="jobWarnings.length < job.warnings.length" class="hint">
-                    仅显示前 {{ MAX_REPORT_ITEMS }} 条警告。
+                    {{ t('repair.showingFirstWarnings', { limit: MAX_REPORT_ITEMS }) }}
                   </p>
                 </section>
                 <p v-if="job.status === 'done'" class="hint">
-                  服务端未返回详细报告。
+                  {{ t('repair.noReport') }}
                 </p>
               </template>
               </template>
@@ -1258,7 +1304,7 @@ onBeforeUnmount(() => {
                 :disabled="canceling"
                 @click="cancelJob"
               >
-                {{ canceling ? '取消中…' : '取消作业' }}
+                {{ canceling ? t('repair.canceling') : t('repair.cancelJob') }}
               </button>
               <button
                 type="button"
@@ -1266,7 +1312,7 @@ onBeforeUnmount(() => {
                 :class="canRepairAfterVerify ? 'btn-ghost' : 'btn-primary'"
                 @click="close"
               >
-                关闭
+                {{ t('common.close') }}
               </button>
               <button
                 v-if="canRepairAfterVerify"
@@ -1275,7 +1321,7 @@ onBeforeUnmount(() => {
                 :disabled="starting"
                 @click="repairAfterVerify"
               >
-                {{ starting ? '启动中…' : '修复' }}
+                {{ starting ? t('repair.starting') : t('repair.repair') }}
               </button>
             </div>
           </template>

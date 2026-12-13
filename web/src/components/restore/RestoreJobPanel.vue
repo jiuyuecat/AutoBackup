@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { RestoreJob } from '../../api/types'
+import { locale, t } from '../../i18n'
 import { formatBytes, progressPercent, statusInfo } from '../../utils/format'
 
 const props = defineProps<{
@@ -26,7 +27,7 @@ function timeLabel(value: string): string {
   if (value === '') return '—'
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return value
-  return date.toLocaleString('zh-CN', { hour12: false })
+  return date.toLocaleString(locale.value === 'zh-CN' ? 'zh-CN' : 'en-US', { hour12: false })
 }
 </script>
 
@@ -34,23 +35,23 @@ function timeLabel(value: string): string {
   <section class="restore-job-card" aria-labelledby="restore-job-title">
     <div class="card-h">
       <div class="card-title-group">
-        <h2 id="restore-job-title">{{ job?.export_zip ? '导出进度' : '恢复进度' }}</h2>
+        <h2 id="restore-job-title">{{ job?.export_zip ? t('restore.job.exportProgress') : t('restore.job.restoreProgress') }}</h2>
       </div>
       <span v-if="job" class="status-pill" :class="`tone-${status.tone}`">
-        <span class="status-dot"></span>阶段：{{ status.label }}
+        <span class="status-dot"></span>{{ t('restore.job.phase', { label: status.label }) }}
       </span>
     </div>
 
     <div v-if="error" class="inline-banner" role="alert">{{ error }}</div>
 
     <div v-if="job === null && pending" class="empty">
-      恢复任务已提交，正在获取进度…
+      {{ t('restore.job.pending') }}
     </div>
-    <div v-else-if="job === null" class="empty">尚未开始恢复或导出。</div>
+    <div v-else-if="job === null" class="empty">{{ t('restore.job.idle') }}</div>
 
     <template v-else>
       <div class="active-stats">
-        <span>文件 {{ job.files_done }} / {{ job.files_total }}</span>
+        <span>{{ t('restore.job.files', { done: job.files_done, total: job.files_total }) }}</span>
         <span>
           {{ formatBytes(job.bytes_done) }} / {{ formatBytes(job.bytes_total) }} ·
           {{ percent.toFixed(1) }}%
@@ -67,24 +68,24 @@ function timeLabel(value: string): string {
       </div>
 
       <div v-if="job.export_zip" class="active-file">
-        输出文件：{{ job.output_path || '—' }}
+        {{ t('restore.job.outputFile', { path: job.output_path || '—' }) }}
       </div>
-      <div v-else class="active-file">当前文件：{{ job.current_file || '—' }}</div>
+      <div v-else class="active-file">{{ t('restore.job.currentFile', { path: job.current_file || '—' }) }}</div>
 
       <div class="restore-result">
         <div class="result-item">
           <div class="result-num">{{ job.export_zip ? job.exported : job.restored }}</div>
-          <div class="result-label">{{ job.export_zip ? '已导出文件' : '已恢复文件' }}</div>
+          <div class="result-label">{{ job.export_zip ? t('restore.job.exportedFiles') : t('restore.job.restoredFiles') }}</div>
         </div>
         <div v-if="!job.export_zip" class="result-item">
           <div class="result-num">{{ job.skipped }}</div>
-          <div class="result-label">已跳过</div>
+          <div class="result-label">{{ t('restore.job.skipped') }}</div>
         </div>
         <div class="result-item">
           <div class="result-num" :class="{ 'result-warn': warningCount > 0 }">
             {{ warningCount }}
           </div>
-          <div class="result-label">警告</div>
+          <div class="result-label">{{ t('restore.job.warnings') }}</div>
         </div>
       </div>
 
@@ -93,25 +94,30 @@ function timeLabel(value: string): string {
         class="inline-banner restore-error"
         role="alert"
       >
-        {{ job.export_zip ? '导出失败' : '恢复失败' }}：{{ job.error }}
+        {{
+          t('restore.job.failed', {
+            kind: job.export_zip ? t('restore.job.exportFailed') : t('restore.job.restoreFailed'),
+            message: job.error,
+          })
+        }}
       </div>
       <p v-else-if="job.error" class="hint restore-times">{{ job.error }}</p>
 
       <div v-if="job.warnings.length > 0" class="restore-warnings">
-        <h3 class="restore-warnings-title">警告明细</h3>
+        <h3 class="restore-warnings-title">{{ t('restore.job.warningDetails') }}</h3>
         <ul class="warning-list">
           <li v-for="(warning, index) in job.warnings" :key="index">{{ warning }}</li>
         </ul>
         <p v-if="warningCount > job.warnings.length" class="hint">
-          另有 {{ warningCount - job.warnings.length }} 条警告未返回明细。
+          {{ t('restore.job.moreWarnings', { count: warningCount - job.warnings.length }) }}
         </p>
       </div>
       <p v-else-if="warningCount > 0" class="hint">
-        服务端报告 {{ warningCount }} 条警告，但没有返回明细。
+        {{ t('restore.job.warningsNoDetails', { count: warningCount }) }}
       </p>
 
       <p class="hint restore-times">
-        开始：{{ timeLabel(job.started_at) }} · 结束：{{ timeLabel(job.finished_at) }}
+        {{ t('restore.job.times', { start: timeLabel(job.started_at), end: timeLabel(job.finished_at) }) }}
       </p>
     </template>
   </section>

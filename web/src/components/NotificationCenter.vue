@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppIcon from './AppIcon.vue'
 import { useAppStore } from '../stores/app'
+import { t } from '../i18n'
 import type { NoticeLevel } from '../api/types'
 
 const store = useAppStore()
@@ -145,25 +146,25 @@ onBeforeUnmount(() => {
         id="notification-panel"
         class="notification-panel"
         role="dialog"
-        aria-label="通知"
+        :aria-label="t('common.notice')"
       >
       <header class="notification-head">
         <div class="notification-title">
           <AppIcon name="bell" :size="15" />
-          <span>通知</span>
+          <span>{{ t('common.notice') }}</span>
         </div>
         <div class="notification-head-right">
           <button
             type="button"
             class="notification-clear"
-            title="清除所有通知"
-            aria-label="清除所有通知"
+            :title="t('common.clearAllNotices')"
+            :aria-label="t('common.clearAllNotices')"
             :disabled="clearing || visibleNotices.length === 0"
             @click="clearAll"
-          >清除</button>
-          <span class="notification-count count-info">通知 {{ infoCount }}</span>
-          <span class="notification-count count-error">错误 {{ errorCount }}</span>
-          <span class="notification-count count-warning">警告 {{ warnCount }}</span>
+          >{{ t('common.clear') }}</button>
+          <span class="notification-count count-info">{{ t('common.noticeCount', { count: infoCount }) }}</span>
+          <span class="notification-count count-error">{{ t('common.errorCount', { count: errorCount }) }}</span>
+          <span class="notification-count count-warning">{{ t('common.warningCount', { count: warnCount }) }}</span>
         </div>
       </header>
 
@@ -179,14 +180,14 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="notification-item-close"
-            title="关闭此通知"
-            aria-label="关闭此通知"
+            :title="t('common.closeNotice')"
+            :aria-label="t('common.closeNotice')"
             @click="dismissNotice(item.text)"
           >
             <AppIcon name="close" :size="12" />
           </button>
         </li>
-        <li v-if="visibleNotices.length === 0" class="notification-empty">没有更多的通知</li>
+        <li v-if="visibleNotices.length === 0" class="notification-empty">{{ t('common.noMoreNotices') }}</li>
       </ul>
       </section>
     </Transition>
@@ -195,8 +196,8 @@ onBeforeUnmount(() => {
       <RouterLink
         to="/system"
         class="notification-button"
-        title="系统状态"
-        aria-label="系统状态"
+        :title="t('nav.system')"
+        :aria-label="t('nav.system')"
       >
         <AppIcon name="pulse" :size="18" />
       </RouterLink>
@@ -205,8 +206,8 @@ onBeforeUnmount(() => {
         type="button"
         class="notification-button notification-bell"
         :class="{ active: open }"
-        title="通知"
-        aria-label="通知"
+        :title="t('common.notice')"
+        :aria-label="t('common.notice')"
         :aria-expanded="open"
         aria-controls="notification-panel"
         @click="toggle"

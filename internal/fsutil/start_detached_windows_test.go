@@ -29,7 +29,9 @@ func TestStartDetachedStarts(t *testing.T) {
 	}
 
 	args := []string{cmdPath, "/c", "exit", "0"}
-	if err := StartDetached(cmdPath, args, t.TempDir()); err != nil {
+	// 工作目录传空串（继承当前目录）：detached 子进程在退出前会持有 cwd，
+	// 若用 t.TempDir()，测试结束的 RemoveAll 会因目录被占用而偶发失败。
+	if err := StartDetached(cmdPath, args, ""); err != nil {
 		t.Fatalf("启动 detached 进程失败: %v", err)
 	}
 }

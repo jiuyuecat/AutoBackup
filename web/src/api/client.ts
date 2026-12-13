@@ -40,6 +40,7 @@ import type {
   UpdateSource,
   UpdateStatus,
 } from './types'
+import { t } from '../i18n'
 
 /**
  * ApiError 把 HTTP 状态码与服务端的 field/step 一起保留，向导据此跳到
@@ -174,8 +175,8 @@ export function activeKindOf(item: Pick<ActiveProgress, 'kind'>): ActiveKind {
  * 多种运行作业。base 为空时由调用方传入兜底文本。
  */
 export function activeDisplayName(kind: ActiveKind, base: string): string {
-  if (kind === 'restore') return `恢复 · ${base}`
-  if (kind === 'export') return `导出 · ${base}`
+  if (kind === 'restore') return t('system.activeRestoreName', { name: base })
+  if (kind === 'export') return t('system.activeExportName', { name: base })
   return base
 }
 

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import type { RestoreConflict } from '../../api/types'
+import { t } from '../../i18n'
 import AppIcon from '../AppIcon.vue'
 import FsPicker from '../FsPicker.vue'
 
@@ -30,11 +31,23 @@ function useOriginalPath(): void {
   emit('update:modelValue', source)
 }
 
-const conflictOptions: { value: RestoreConflict; title: string; desc: string }[] = [
-  { value: 'overwrite', title: '覆盖', desc: '目标目录已有同名文件时直接替换。' },
-  { value: 'skip', title: '跳过', desc: '保留已有文件，同名项跳过并计入报告。' },
-  { value: 'rename', title: '重命名', desc: '为新恢复的文件生成不冲突的名称。' },
-]
+const conflictOptions = computed<{ value: RestoreConflict; title: string; desc: string }[]>(() => [
+  {
+    value: 'overwrite',
+    title: t('restore.conflict.overwriteTitle'),
+    desc: t('restore.conflict.overwriteDesc'),
+  },
+  {
+    value: 'skip',
+    title: t('restore.conflict.skipTitle'),
+    desc: t('restore.conflict.skipDesc'),
+  },
+  {
+    value: 'rename',
+    title: t('restore.conflict.renameTitle'),
+    desc: t('restore.conflict.renameDesc'),
+  },
+])
 
 function onInput(event: Event): void {
   const target = event.target
@@ -45,10 +58,10 @@ function onInput(event: Event): void {
 <template>
   <div class="step-body">
     <div class="field" :class="{ invalid: error }">
-      <span class="field-label">恢复路径映射</span>
+      <span class="field-label">{{ t('restore.target.mapLabel') }}</span>
       <div class="path-map">
         <div class="path-map-side">
-          <span class="path-map-label">备份路径</span>
+          <span class="path-map-label">{{ t('restore.target.backupPath') }}</span>
           <div class="path-map-source" :title="sourcePath.trim()">
             <span class="path-map-source-text">{{ sourcePath.trim() || '—' }}</span>
           </div>
@@ -56,15 +69,15 @@ function onInput(event: Event): void {
         <AppIcon class="path-map-arrow" name="arrow-left" :size="18" />
         <div class="path-map-side">
           <div class="path-map-head">
-            <label class="path-map-label" for="field-restore-target">新路径</label>
+            <label class="path-map-label" for="field-restore-target">{{ t('restore.target.newPath') }}</label>
             <button
               type="button"
               class="link-btn"
               :disabled="originalPath.trim() === ''"
-              title="把恢复目标设为备份时文件的原始目录"
+              :title="t('restore.target.useOriginalTitle')"
               @click="useOriginalPath"
             >
-              使用原路径
+              {{ t('restore.target.useOriginal') }}
             </button>
           </div>
           <div class="path-input">
@@ -73,11 +86,11 @@ function onInput(event: Event): void {
               type="text"
               class="text-input"
               :value="modelValue"
-              placeholder="例如：D:\restore 或 /srv/restore"
+              :placeholder="t('restore.target.placeholder')"
               :aria-invalid="Boolean(error)"
               @input="onInput"
             />
-            <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
+            <button type="button" class="btn btn-ghost" @click="pickerOpen = true">{{ t('restore.target.browse') }}</button>
           </div>
         </div>
       </div>
@@ -85,8 +98,8 @@ function onInput(event: Event): void {
     </div>
 
     <div class="field">
-      <span class="field-label">冲突处理策略</span>
-      <div class="radio-cards radio-cards-3" role="radiogroup" aria-label="冲突处理策略">
+      <span class="field-label">{{ t('restore.target.conflictLabel') }}</span>
+      <div class="radio-cards radio-cards-3" role="radiogroup" :aria-label="t('restore.target.conflictLabel')">
         <label
           v-for="option in conflictOptions"
           :key="option.value"
@@ -108,7 +121,7 @@ function onInput(event: Event): void {
 
     <FsPicker
       :open="pickerOpen"
-      title="选择恢复目标目录"
+      :title="t('restore.target.pickTitle')"
       :initial-path="modelValue"
       @select="applyTarget"
       @close="pickerOpen = false"

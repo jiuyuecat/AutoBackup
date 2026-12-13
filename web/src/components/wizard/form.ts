@@ -1,3 +1,4 @@
+import { t } from '../../i18n'
 import type { TaskDTO, TaskPayload, TaskType } from '../../api/types'
 import { patternError } from '../../utils/pattern'
 
@@ -294,49 +295,49 @@ export function validateForm(form: TaskForm): ValidationResult {
   const errors: FieldErrors = {}
 
   if (form.name.trim() === '') {
-    errors.name = '请输入任务名称'
+    errors.name = t('wizard.errNameRequired')
   }
   if (form.id.trim() === '') {
-    errors.id = '请输入任务 ID'
+    errors.id = t('wizard.errIdRequired')
   } else if (!TASK_ID_PATTERN.test(form.id.trim())) {
-    errors.id = '任务 ID 只能包含字母、数字、下划线、点和短横线，长度 1-64'
+    errors.id = t('wizard.errIdFormat')
   }
   if (form.type !== 'full' && form.type !== 'incremental') {
-    errors.type = '请选择任务类型'
+    errors.type = t('wizard.errTypeRequired')
   }
 
   if (form.target_path.trim() === '') {
-    errors.target_path = '请输入目标目录'
+    errors.target_path = t('wizard.errTargetRequired')
   } else if (!isAbsolutePath(form.target_path)) {
-    errors.target_path = '目标目录必须是绝对路径，例如 D:\\backup 或 /var/backups'
+    errors.target_path = t('wizard.errTargetAbsolute')
   }
 
   const compression = Number(form.compression_level)
   if (!Number.isInteger(compression) || compression < 1 || compression > 9) {
-    errors.compression_level = '压缩级别必须是 1-9 的整数'
+    errors.compression_level = t('wizard.errCompression')
   }
 
   // 块大小/数据卷只在增量任务的第二步展示，full 任务不生成可见错误。
   if (form.type === 'incremental') {
     const blocksize = Number(form.blocksize_mb)
     if (!Number.isFinite(blocksize) || blocksize <= 0) {
-      errors.blocksize = '块大小必须大于 0'
+      errors.blocksize = t('wizard.errBlocksize')
     }
     const dblock = Number(form.dblock_mb)
     if (!Number.isFinite(dblock) || dblock <= 0) {
-      errors.dblock_size = '数据卷大小必须大于 0'
+      errors.dblock_size = t('wizard.errDblock')
     }
   }
 
   if (form.source_path.trim() === '') {
-    errors.source_path = '请输入源目录'
+    errors.source_path = t('wizard.errSourceRequired')
   } else if (!isAbsolutePath(form.source_path)) {
-    errors.source_path = '源目录必须是绝对路径，例如 L:\\mc\\dfk 或 /srv/data'
+    errors.source_path = t('wizard.errSourceAbsolute')
   }
 
   const depth = Number(form.depth)
   if (!Number.isInteger(depth) || depth < 0) {
-    errors.depth = '目录深度必须是大于等于 0 的整数'
+    errors.depth = t('wizard.errDepth')
   }
 
   validatePatterns(form.include, 'include', errors)
@@ -345,20 +346,20 @@ export function validateForm(form: TaskForm): ValidationResult {
 
   if (form.schedule_mode === 'fixed') {
     if (form.schedule_times.length === 0) {
-      errors.schedule = '请至少添加一个运行时间'
+      errors.schedule = t('wizard.errScheduleRequired')
     } else if (form.schedule_times.some((time) => !isValidClockTime(time))) {
-      errors.schedule = '固定时间格式应为 HH:MM，例如 02:00'
+      errors.schedule = t('wizard.errScheduleFormat')
     }
     if (form.days.length === 0) {
-      errors.schedule_days = '至少选择一个星期'
+      errors.schedule_days = t('wizard.errDaysRequired')
     }
   } else {
     const interval = Number(form.interval_value)
     if (!Number.isInteger(interval) || interval <= 0) {
-      errors.schedule = '间隔必须是大于 0 的整数'
+      errors.schedule = t('wizard.errInterval')
     }
     if (!['m', 'h', 'd'].includes(form.interval_unit)) {
-      errors.schedule = '间隔单位必须是分钟、小时或天'
+      errors.schedule = t('wizard.errIntervalUnit')
     }
   }
 
@@ -366,16 +367,16 @@ export function validateForm(form: TaskForm): ValidationResult {
   if (form.type === 'full') {
     const keepCount = Number(form.keep_count)
     if (!Number.isInteger(keepCount) || keepCount < 0) {
-      errors.keep_count = '保留份数必须是大于等于 0 的整数'
+      errors.keep_count = t('wizard.errKeepCount')
     }
   } else {
     const keepVersions = Number(form.keep_versions)
     if (!Number.isInteger(keepVersions) || keepVersions < 0) {
-      errors.keep_versions = '保留版本数必须是大于等于 0 的整数'
+      errors.keep_versions = t('wizard.errKeepVersions')
     }
     const keepTime = form.keep_time.trim()
     if (keepTime !== '' && !KEEP_TIME_PATTERN.test(keepTime)) {
-      errors.keep_time = '保留时间格式应为 Nm、Nh 或 Nd，例如 30d'
+      errors.keep_time = t('wizard.errKeepTime')
     }
   }
 

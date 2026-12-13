@@ -1,4 +1,5 @@
 import type { ActiveProgress } from '../api/types'
+import { t } from '../i18n'
 import { estimateETA, formatCoarseETA } from '../utils/format'
 
 /**
@@ -49,7 +50,7 @@ export function createEtaCache(now: () => number = Date.now): EtaCache {
   function etaOf(item: ActiveProgress, nowMs?: number): string {
     // 暂停期间后端不再推进 bytes_done，elapsed 继续增长会把 ETA 误算成“即将完成”。
     // 直接冻结文案，且不改动缓存状态，继续后沿用同一 started_at 正常重算。
-    if (item.paused) return '已暂停'
+    if (item.paused) return t('fmt.eta.paused')
 
     const seconds = estimateETA(
       item.started_at,
@@ -67,7 +68,7 @@ export function createEtaCache(now: () => number = Date.now): EtaCache {
     }
     if (seconds !== null) state.seconds = seconds
     // started_at 缺失（旧后端/mock）或 elapsed 太短时返回“计算中”，不报错。
-    if (state.seconds === null) return '计算中'
+    if (state.seconds === null) return t('fmt.eta.calculating')
     return formatCoarseETA(state.seconds)
   }
 

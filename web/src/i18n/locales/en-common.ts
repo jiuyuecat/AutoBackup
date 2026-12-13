@@ -1,0 +1,186 @@
+// English strings slice (maintained by the matching task)
+export const enCommon: Record<string, string> = {
+  // Page titles (header)
+  'common.pageTasks': 'Backup tasks',
+  'common.pageNewTask': 'New backup',
+  'common.pageEditTask': 'Edit backup',
+  'common.pageEditTaskWithId': 'Edit backup · {id}',
+  'common.pageRestore': 'Restore files',
+  'common.pageLogs': 'Logs',
+  'common.pageSettings': 'Settings',
+  'common.pageSystem': 'System status',
+
+  // Header connection state and running status
+  'common.connSse': 'SSE connected',
+  'common.connPoll': 'Polling mode',
+  'common.connReconnecting': 'Reconnecting',
+  'common.connConnecting': 'Connecting…',
+  'common.liveStatus': 'Live status connection',
+  'common.listSeparator': ', ',
+  'common.runningTitle': 'Running: {names}',
+  'common.tasksRunning': 'tasks running',
+  'common.openNav': 'Open navigation menu',
+
+  // Sidebar
+  'common.themeToLight': 'Switch to light theme',
+  'common.themeToDark': 'Switch to dark theme',
+  'common.globalNav': 'Global navigation',
+  'common.mainMenu': 'Main menu',
+  'common.closeNav': 'Close navigation',
+  'common.version': 'Version',
+  'common.reading': 'Loading…',
+
+  // Banner and dialogs
+  'common.closeBanner': 'Dismiss notice',
+  'common.processing': 'Processing…',
+
+  // Notification center
+  'common.notice': 'Notifications',
+  'common.clear': 'Clear',
+  'common.clearAllNotices': 'Clear all notifications',
+  'common.noticeCount': 'Notices {count}',
+  'common.errorCount': 'Errors {count}',
+  'common.warningCount': 'Warnings {count}',
+  'common.closeNotice': 'Dismiss this notification',
+  'common.noMoreNotices': 'No more notifications',
+
+  // Reconnect
+  'common.reconnecting': 'Reconnecting...',
+  'common.reconnectLost':
+    'Connection to the server was lost; reconnecting automatically. The page will resume once the connection is restored.',
+
+  // Status chart
+  'common.now': 'now',
+
+  // Task list
+  'common.paused': 'Paused',
+  'common.calculating': 'Calculating',
+  'common.adjustOrder': 'Adjust the order of task {name}',
+  'common.dragSort': 'Drag to reorder task {name}, or use the up/down arrow keys',
+  'common.dragSortHint': 'Drag to reorder (or use arrow keys)',
+  'common.disabled': 'Disabled',
+  'common.enabled': 'Enabled',
+  'common.noSchedule': 'No schedule',
+  'common.notSet': 'Not set',
+  'common.next': 'Next',
+  'common.last': 'Last',
+  'common.neverRun': 'Never run',
+  'common.taskActions': 'Actions for task {name}',
+  'common.resume': 'Resume',
+  'common.pause': 'Pause',
+  'common.resumeTask': 'Resume task {name}',
+  'common.pauseTask': 'Pause task {name}',
+  'common.cancelRun': 'Cancel run',
+  'common.cancelRunTask': 'Cancel running task {name}',
+  'common.runTask': 'Run task {name} now',
+  'common.restoreFiles': 'Restore files',
+  'common.restoreTaskFiles': 'Restore files for task {name}',
+  'common.editTask': 'Edit task',
+  'common.editTaskNamed': 'Edit task {name}',
+  'common.viewLogs': 'View logs',
+  'common.viewLogsNamed': 'View logs for task {name}',
+  'common.verifyRepair': 'Verify & repair',
+  'common.verifyRepairNamed': 'Verify and repair backup volumes for task {name}',
+  'common.repairBusyTitle': 'Task is backing up; verification is unavailable',
+  'common.repairTitle': 'Verify backup volumes and repair recoverable ones',
+  'common.deleteTask': 'Delete task',
+  'common.deleteTaskNamed': 'Delete task {name}',
+  'common.expandTask': 'Expand task {name}',
+  'common.collapseTask': 'Collapse task {name}',
+  'common.taskDetailsNamed': 'Details for task {name}',
+  'common.schedule': 'Schedule',
+  'common.nextRun': 'Next run',
+  'common.lastRun': 'Last run',
+  'common.status': 'Status',
+  'common.sourceDir': 'Source directory',
+  'common.targetPath': 'Backup target',
+  'common.elapsed': '· took {value}',
+  'common.filesCount': 'Files {done} / {total}',
+  'common.readWrite': 'Read {read} · Write {write}',
+  'common.currentFile': 'Current file: {file}',
+  'common.queuedWaiting': 'Task queued, waiting for the scheduler…',
+  'common.noTasks': 'No tasks to display.',
+
+  // Step indicator
+  'common.stepNav': 'Step navigation',
+  'common.stepAria': 'Step {step}: {label}',
+  'common.stepDoneSuffix': ' (completed)',
+  'common.stepErrorSuffix': ' (has errors)',
+
+  // Pattern chips
+  'common.patternPlaceholder': 'Type a regular expression and press Enter to add',
+  'common.add': 'Add',
+  'common.addRule': 'Add {label} rule',
+  'common.removeRule': 'Remove rule {pattern}',
+  'common.errorItem': 'Item {index}: {message}',
+
+  // Directory picker
+  'common.selectDir': 'Select directory',
+  'common.rootsLabel': 'Drives and roots',
+  'common.noRoots': 'No roots available',
+  'common.parentDir': 'Parent directory',
+  'common.pathPlaceholder': 'Enter a directory path, e.g. D:\\data',
+  'common.dirPath': 'Directory path',
+  'common.subdirList': 'Subdirectory list',
+  'common.chooseRoot': 'Select a drive or root',
+  'common.noSubdirs': 'No subdirectories in this directory',
+  'common.selectCurrentDir': 'Select current directory',
+  'common.openFailed': 'Cannot open {path}: {message}',
+
+  // Shared formatting module (utils/format.ts, composables/useETA.ts)
+  'fmt.status.idle': 'Idle',
+  'fmt.status.queued': 'Queued',
+  'fmt.status.running': 'Running',
+  'fmt.status.done': 'Done',
+  'fmt.status.no_changes': 'No changes',
+  'fmt.status.cancelled': 'Cancelled',
+  'fmt.status.error': 'Error',
+
+  'fmt.type.full': 'Full',
+  'fmt.type.incremental': 'Incremental',
+
+  'fmt.phase.scanning': 'Scanning',
+  'fmt.phase.compressing': 'Compressing',
+  'fmt.phase.processing': 'Processing',
+  'fmt.phase.finalizing': 'Finalizing',
+  'fmt.phase.queued': 'Queued',
+  'fmt.phase.waiting': 'Waiting',
+  'fmt.phase.restoring': 'Restoring',
+  'fmt.phase.exporting': 'Exporting',
+  'fmt.phase.verify': 'Verifying',
+  'fmt.phase.repair': 'Repairing',
+  'fmt.phase.rebuild': 'Rebuilding index',
+  'fmt.phase.cleanup': 'Cleaning unrecorded volumes',
+  'fmt.phase.done': 'Done',
+  'fmt.phase.cancelled': 'Cancelled',
+  'fmt.phase.error': 'Error',
+
+  'fmt.duration.hours': '{hours}h',
+  'fmt.duration.hoursMinutes': '{hours}h {minutes}m',
+  'fmt.duration.minutesSeconds': '{minutes}m {seconds}s',
+  'fmt.duration.seconds': '{seconds}s',
+
+  'fmt.eta.calculating': 'Calculating',
+  'fmt.eta.soon': 'Almost done',
+  'fmt.eta.paused': 'Paused',
+  'fmt.eta.aboutSeconds': 'About {seconds}s',
+  'fmt.eta.remainingHours': '{hours}h remaining',
+  'fmt.eta.remainingHoursMinutes': '{hours}h {minutes}m remaining',
+  'fmt.eta.remainingMinutesSeconds': '{minutes}m {seconds}s remaining',
+
+  'fmt.cause.locked': 'File is locked by another program',
+  'fmt.cause.denied': 'No read permission',
+  'fmt.cause.notFound': 'File not found',
+  'fmt.cause.readFailed': 'Read failed',
+  'fmt.warning.skip': 'Skipped {name}: {cause}',
+
+  // Misc (stores/app.ts, utils/pattern.ts)
+  'misc.versionLoading': 'Loading…',
+  'misc.operationFailed': 'Operation failed. Please try again.',
+  'misc.patternRequired': 'Pattern cannot be empty',
+
+  // Log panel
+  'log.empty': 'No logs yet',
+  'log.resumeScroll': 'Resume scrolling',
+  'log.pauseScroll': 'Pause scrolling',
+}

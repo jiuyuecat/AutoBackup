@@ -1,4 +1,7 @@
-// 展示层的纯函数：状态、类型、阶段的中文映射与字节格式化。
+// 展示层的纯函数：状态、类型、阶段的展示映射与字节格式化。
+// 文案全部走 i18n，且必须在调用时取 t()，否则模块加载时求值一次、切换语言不生效。
+
+import { t } from '../i18n'
 
 export type StatusTone = 'ok' | 'warn' | 'err' | 'running' | 'idle'
 
@@ -8,21 +11,24 @@ export interface StatusInfo {
 }
 
 // 只收录服务端实际输出的状态；未知值按错误展示，不再静默当作空闲或运行中。
-const STATUS_MAP: Record<string, StatusInfo> = {
-  idle: { label: '空闲', tone: 'idle' },
-  queued: { label: '排队中', tone: 'warn' },
-  running: { label: '运行中', tone: 'running' },
-  done: { label: '完成', tone: 'ok' },
-  no_changes: { label: '无变化', tone: 'idle' },
-  cancelled: { label: '已取消', tone: 'warn' },
-  error: { label: '错误', tone: 'err' },
+// 这里只保留语气（与语言无关），label 在调用时翻译。
+const STATUS_TONES: Record<string, StatusTone> = {
+  idle: 'idle',
+  queued: 'warn',
+  running: 'running',
+  done: 'ok',
+  no_changes: 'idle',
+  cancelled: 'warn',
+  error: 'err',
 }
 
 const ACTIVE_STATUS = new Set(['queued', 'running'])
 
 export function statusInfo(status: string | null | undefined): StatusInfo {
   const key = String(status ?? '').toLowerCase()
-  return STATUS_MAP[key] ?? { label: '错误', tone: 'err' }
+  const tone = STATUS_TONES[key]
+  if (tone === undefined) return { label: t('fmt.status.error'), tone: 'err' }
+  return { label: t(`fmt.status.${key}`), tone }
 }
 
 export function isActiveStatus(status: string | null | undefined): boolean {
@@ -30,33 +36,34 @@ export function isActiveStatus(status: string | null | undefined): boolean {
 }
 
 export function typeLabel(type: string | null | undefined): string {
-  if (type === 'full') return '全量'
-  if (type === 'incremental') return '增量'
+  if (type === 'full') return t('fmt.type.full')
+  if (type === 'incremental') return t('fmt.type.incremental')
   return type ? String(type) : '—'
 }
 
 // 备份进度、恢复作业与校验作业实际输出的阶段；其他值原样展示。
-const PHASE_MAP: Record<string, string> = {
-  scanning: '扫描',
-  compressing: '压缩',
-  processing: '处理',
-  finalizing: '收尾',
-  queued: '排队',
-  waiting: '等待中',
-  restoring: '恢复',
-  exporting: '导出中',
-  verify: '校验',
-  repair: '修复',
-  rebuild: '重建索引',
-  cleanup: '清理未记录卷',
-  done: '完成',
-  cancelled: '已取消',
-  error: '错误',
-}
+const PHASES = new Set([
+  'scanning',
+  'compressing',
+  'processing',
+  'finalizing',
+  'queued',
+  'waiting',
+  'restoring',
+  'exporting',
+  'verify',
+  'repair',
+  'rebuild',
+  'cleanup',
+  'done',
+  'cancelled',
+  'error',
+])
 
 export function phaseLabel(phase: string | null | undefined): string {
   const key = String(phase ?? '').toLowerCase()
-  return PHASE_MAP[key] ?? (phase ? String(phase) : '—')
+  if (PHASES.has(key)) return t(`fmt.phase.${key}`)
+  return phase ? String(phase) : '—'
 }
 
 export function formatBytes(value: number | null | undefined): string {
@@ -78,7 +85,7 @@ export function formatSpeed(value: number | null | undefined): string {
 }
 
 /**
- * 把秒数格式化为中文时长：不足 1 分钟显示秒，否则显示“分秒”，
+ * 把秒数格式化为时长：不足 1 分钟显示秒，否则显示“分秒”，
  * 超过 1 小时显示“小时分”。向上取整避免剩余时间被低估到 0。
  */
 export function formatDuration(value: number | null | undefined): string {
@@ -88,9 +95,13 @@ export function formatDuration(value: number | null | undefined): string {
   const hours = Math.floor(seconds / 3600)
   const minutes = Math.floor((seconds % 3600) / 60)
   const secs = seconds % 60
-  if (hours > 0) return minutes > 0 ? `${hours}小时${minutes}分` : `${hours}小时`
-  if (minutes > 0) return `${minutes}分${secs}秒`
-  return `${secs}秒`
+  if (hours > 0) {
+    return minutes > 0
+      ? t('fmt.duration.hoursMinutes', { hours, minutes })
+      : t('fmt.duration.hours', { hours })
+  }
+  if (minutes > 0) return t('fmt.duration.minutesSeconds', { minutes, seconds: secs })
+  return t('fmt.duration.seconds', { seconds: secs })
 }
 
 /**
@@ -100,14 +111,18 @@ export function formatDuration(value: number | null | undefined): string {
  */
 export function formatCoarseETA(seconds: number | null | undefined): string {
   const value = Number(seconds)
-  if (!Number.isFinite(value) || value <= 0) return '即将完成'
+  if (!Number.isFinite(value) || value <= 0) return t('fmt.eta.soon')
   const rounded = Math.ceil(value / 5) * 5
-  if (rounded < 60) return `大约 ${rounded} 秒`
+  if (rounded < 60) return t('fmt.eta.aboutSeconds', { seconds: rounded })
   const hours = Math.floor(rounded / 3600)
   const minutes = Math.floor((rounded % 3600) / 60)
   const secs = rounded % 60
-  if (hours > 0) return minutes > 0 ? `剩余 ${hours}小时${minutes}分` : `剩余 ${hours}小时`
-  return `剩余 ${minutes}分${secs}秒`
+  if (hours > 0) {
+    return minutes > 0
+      ? t('fmt.eta.remainingHoursMinutes', { hours, minutes })
+      : t('fmt.eta.remainingHours', { hours })
+  }
+  return t('fmt.eta.remainingMinutesSeconds', { minutes, seconds: secs })
 }
 
 /** ETA 的最短观察窗口：不足 3 秒的累计平均样本太少，刚启动时给出一个离谱数字。 */
@@ -178,38 +193,40 @@ export function formatETA(
   const total = Number(bytesTotal)
   const rate = Number(speed)
   if (!Number.isFinite(done) || !Number.isFinite(total) || !Number.isFinite(rate)) {
-    return '计算中'
+    return t('fmt.eta.calculating')
   }
-  if (total <= 0 || rate <= 0) return '计算中'
+  if (total <= 0 || rate <= 0) return t('fmt.eta.calculating')
   const remaining = total - done
-  if (remaining <= 0) return '即将完成'
+  if (remaining <= 0) return t('fmt.eta.soon')
   return formatCoarseETA(remaining / rate)
 }
 
-// ---- 校验/修复警告的中文短因（语义对齐 internal/fsutil.SkipCauseText） ----
+// ---- 校验/修复警告的短因（语义对齐 internal/fsutil.SkipCauseText） ----
+// 原始 warning 由后端输出中文（“读取源文件 ... 失败”等），解析规则保持中文匹配；
+// 只把最终展示的短因与“跳过”格式走 i18n。
 
 export interface WarningDisplay {
-  /** 展示文本：能识别为 IO 错误时为“相对文件名：中文短因”，否则保持原文。 */
+  /** 展示文本：能识别为 IO 错误时为“相对文件名：短因”，否则保持原文。 */
   text: string
   /** 完整原文，保留在 hover title 里便于排障。 */
   original: string
   simplified: boolean
 }
 
-const IO_CAUSES: Array<{ pattern: RegExp; cause: string }> = [
+const IO_CAUSES: Array<{ pattern: RegExp; causeKey: string }> = [
   {
     pattern:
       /The process cannot access the file because another process has locked a portion of the file|ERROR_SHARING_VIOLATION|ERROR_LOCK_VIOLATION/i,
-    cause: '文件被其他程序占用',
+    causeKey: 'fmt.cause.locked',
   },
   {
     pattern: /Access is denied|ERROR_ACCESS_DENIED|permission denied/i,
-    cause: '没有读取权限',
+    causeKey: 'fmt.cause.denied',
   },
   {
     pattern:
       /The system cannot find the file specified|ERROR_FILE_NOT_FOUND|no such file or directory/i,
-    cause: '文件不存在',
+    causeKey: 'fmt.cause.notFound',
   },
 ]
 
@@ -219,9 +236,9 @@ const ZH_CAUSES = ['文件被其他程序占用', '没有读取权限', '文件�
 
 function skipCauseOf(text: string): string {
   for (const item of IO_CAUSES) {
-    if (item.pattern.test(text)) return item.cause
+    if (item.pattern.test(text)) return t(item.causeKey)
   }
-  return '读取失败'
+  return t('fmt.cause.readFailed')
 }
 
 /** 业务警告（例如“仅校验模式：没有修改任何卷或索引库”）不含 IO 特征，保持原文。 */
@@ -294,7 +311,7 @@ export function simplifyWarning(raw: string | null | undefined): WarningDisplay 
   const cause = skipCauseOf(errPart)
   // 与后端 fsutil.WarningText 语义一致：跳过类警告保留“跳过”前缀，
   // 用户能一眼看出这是一个被跳过的文件而不是普通说明。
-  const text = name === '' ? cause : `跳过 ${name}：${cause}`
+  const text = name === '' ? cause : t('fmt.warning.skip', { name, cause })
   return { text, original, simplified: text !== original }
 }
 

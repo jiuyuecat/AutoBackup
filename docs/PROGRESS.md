@@ -8,6 +8,7 @@
 - 当前版本：**`v1.2.7`（含导出读取优化、暂停/布局/主题/IPv6 等后续修正）**；应用库与索引库均为单 v1 schema，不兼容旧版本数据，旧库需重建数据目录
 - 发布 tag：`v1.2.0`~`v1.2.6`；历史 tag `phase-0` ~ `phase-6` 与 `V1.0` ~ `V1.24`（`v1.2.7` 本次重新推送；v1.2.8 tag 已撤销）
 - 本轮变更（已实现、门禁全绿，含尚未推送部分）：
+  - 最新批次（2026-12-13，本地已提交、待用户确认后推送）：**完整国际化（简体中文 / English）**。新增 `web/src/i18n` 轻量框架（`t`/`locale`/`setLocale`，localStorage 持久化，跟随浏览器语言），696 个 key 拆分到 5 组 `zh-*` / `en-*` 字典分片；全部页面/组件文案抽取为 `t()`；设置页新增语言切换卡片（`#settings-language`）。中英分片 key 集合一致（复核 698 对 698，含本轮新增的 `system.activeRestoreName` / `system.activeExportName`）；残留中文扫描仅剩允许保留项（ApiError 文案、后端中文警告解析正则、注释）。同时修复 `internal/fsutil` 的 `TestStartDetachedStarts` 在 Windows 上因 detached 子进程占用 `t.TempDir()` 导致的偶发清理失败（测试层修复，传入空工作目录）。
   - 最新批次：普通恢复「已恢复文件/已跳过/警告」实时化（两个恢复引擎加 OnProgress/OnWarning 回调照搬导出模式，manager 持锁写 job 字段，finish 警告改替换语义）；恢复 ETA 修复（full/incr 两个恢复引擎的 Active 上报补 StartedAt，前端 calculate 不再因 started_at 空串而永远"计算中"）
   - 前一批次：恢复/导出作业暂停/继续（restorejob 门闸+Web API+前端按钮，照抄备份暂停）；设置页布局（左列 Web/日志/增量，右列导入导出）；系统状态页恢复/导出 ETA（复合键缓存）；移除右下角 toast 浮层（仅保留通知面板）；默认深色主题；默认监听改 `::` 双栈（`0.0.0.0` 可退回纯 IPv4）；设置页文案/换行调整
   - v1.2.7 之前发布：导出计数实时化 + 导出读取优化（物理序+批量查询）
@@ -44,7 +45,7 @@
 - 上一轮已发布变更：碎文件备份性能（块预加载零逐块查询、扫描/切块并行、写库批量化+批量查询、流式写卷、六项内存优化约省 700MB+）、ETA 累积平均+文件融合、磁盘速度读写双线图、通知实时推送与中文简化/一键清除、读取被占用文件跳过而非任务失败、前端 vitest 单测；以及单 v1 schema、多运行时间、任务拖动排序、删除旧版本兼容
 - 已验收：Windows 服务真实安装/启动/停止/卸载（UAC 提权，临时服务已卸载）；systemd 用户级 transient 启停与 SIGTERM 优雅退出
 - 待复验：正式 Linux 发行版的 systemd 部署
-- 最近更新：2026-12-12（新增封卷双缓冲+开关、任务暂停/继续、ETA 改 max、磁盘卡片对齐、校验进度/去重/结果复用/并行化，以及审查后修复批次：暂停竞态/幽灵Active/verify计划加固/块大小校验/compact批量/全量节流/meta_json省内存；全项目 gofmt/vet/test(28包)、改动包 race、双平台交叉编译、前端 typecheck/build/23 测试全通过，浏览器验收通过；尚未提交推送）
+- 最近更新：2026-12-13（完整国际化简体中文/English：i18n 框架+5 组分片共 698 key、全页面文案抽取、设置页语言切换；修复 fsutil detached 测试的 Windows 临时目录清理竞态；全项目 gofmt/vet/test、双平台交叉编译、前端 typecheck/vitest(60)/build 全通过；**本地已提交，尚未推送、未移动 tag、未更新 Release**）
 
 ### 检查更新 Level 1 + 固定产物名（2026-12-13）
 

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import FsPicker from '../FsPicker.vue'
+import { t } from '../../i18n'
 import type { FieldErrors, TaskForm } from './form'
 
 const props = defineProps<{
@@ -15,40 +16,40 @@ function applyTarget(path: string): void {
   pickerOpen.value = false
 }
 
-const compressionOptions = [
-  { value: 1, label: '1 · 最快，压缩率最低' },
+const compressionOptions = computed(() => [
+  { value: 1, label: t('wizard.compressionFastest') },
   { value: 2, label: '2' },
   { value: 3, label: '3' },
   { value: 4, label: '4' },
   { value: 5, label: '5' },
-  { value: 6, label: '6 · 默认' },
+  { value: 6, label: t('wizard.compressionDefault') },
   { value: 7, label: '7' },
   { value: 8, label: '8' },
-  { value: 9, label: '9 · 最慢，压缩率最高' },
-]
+  { value: 9, label: t('wizard.compressionSlowest') },
+])
 </script>
 
 <template>
   <div class="step-body">
     <div class="field" :class="{ invalid: errors.target_path }">
-      <label class="field-label" for="field-target_path">备份目标目录</label>
+      <label class="field-label" for="field-target_path">{{ t('wizard.targetDir') }}</label>
       <div class="path-input">
         <input
           id="field-target_path"
           v-model="form.target_path"
           type="text"
           class="text-input"
-          placeholder="例如：D:\backup 或 /var/backups/autobackup"
+          :placeholder="t('wizard.targetPlaceholder')"
           :aria-invalid="Boolean(errors.target_path)"
         />
-        <button type="button" class="btn btn-ghost" @click="pickerOpen = true">浏览…</button>
+        <button type="button" class="btn btn-ghost" @click="pickerOpen = true">{{ t('wizard.browse') }}</button>
       </div>
       <div v-if="errors.target_path" class="field-error">{{ errors.target_path }}</div>
     </div>
 
     <div class="form-grid">
       <div class="field" :class="{ invalid: errors.compression_level }">
-        <label class="field-label" for="field-compression_level">压缩级别</label>
+        <label class="field-label" for="field-compression_level">{{ t('wizard.compression') }}</label>
         <select
           id="field-compression_level"
           v-model.number="form.compression_level"
@@ -67,7 +68,7 @@ const compressionOptions = [
 
     <div v-if="form.type === 'incremental'" class="form-grid">
       <div class="field" :class="{ invalid: errors.blocksize }">
-        <label class="field-label" for="field-blocksize">块大小（MiB）</label>
+        <label class="field-label" for="field-blocksize">{{ t('wizard.blocksize') }}</label>
         <input
           id="field-blocksize"
           v-model.number="form.blocksize_mb"
@@ -81,7 +82,7 @@ const compressionOptions = [
       </div>
 
       <div class="field" :class="{ invalid: errors.dblock_size }">
-        <label class="field-label" for="field-dblock_size">数据卷大小（MiB）</label>
+        <label class="field-label" for="field-dblock_size">{{ t('wizard.dblockSize') }}</label>
         <input
           id="field-dblock_size"
           v-model.number="form.dblock_mb"
@@ -97,7 +98,7 @@ const compressionOptions = [
 
     <FsPicker
       :open="pickerOpen"
-      title="选择备份目标目录"
+      :title="t('wizard.pickTargetTitle')"
       :initial-path="form.target_path"
       @select="applyTarget"
       @close="pickerOpen = false"

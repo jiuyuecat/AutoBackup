@@ -16,6 +16,7 @@ import {
   resumeTask,
 } from '../api/client'
 import type { ActiveProgress, SystemHistoryPoint, SystemStatus } from '../api/types'
+import { locale, t } from '../i18n'
 import { useETA } from '../composables/useETA'
 import {
   messageOf,
@@ -147,12 +148,12 @@ function pointsOf(pick: (sample: HistorySample) => number | null): ChartPoint[] 
 
 const cpuSeries = computed<ChartSeries[]>(() => [
   {
-    label: '系统总计',
+    label: t('system.systemTotal'),
     color: 'var(--muted)',
     points: pointsOf((sample) => sample.machineCpu),
   },
   {
-    label: '服务进程',
+    label: t('system.process'),
     color: 'var(--accent)',
     fill: true,
     points: pointsOf((sample) => sample.processCpu),
@@ -161,13 +162,13 @@ const cpuSeries = computed<ChartSeries[]>(() => [
 
 const memorySeries = computed<ChartSeries[]>(() => [
   {
-    label: '进程内存',
+    label: t('system.processMemory'),
     color: 'var(--ok)',
     fill: true,
     points: pointsOf((sample) => sample.processMemory),
   },
   {
-    label: 'Go 堆',
+    label: t('system.goHeap'),
     color: 'var(--muted)',
     points: pointsOf((sample) => sample.heapAlloc),
   },
@@ -175,13 +176,13 @@ const memorySeries = computed<ChartSeries[]>(() => [
 
 const diskSeries = computed<ChartSeries[]>(() => [
   {
-    label: '读取',
+    label: t('system.read'),
     color: 'var(--warn)',
     fill: false,
     points: pointsOf((sample) => sample.readSpeed),
   },
   {
-    label: '写入',
+    label: t('system.write'),
     color: 'var(--accent)',
     fill: false,
     points: pointsOf((sample) => sample.writeSpeed),
@@ -190,13 +191,13 @@ const diskSeries = computed<ChartSeries[]>(() => [
 
 const networkSeries = computed<ChartSeries[]>(() => [
   {
-    label: '下载',
+    label: t('system.download'),
     color: 'var(--accent)',
     fill: true,
     points: pointsOf((sample) => sample.networkRx),
   },
   {
-    label: '上传',
+    label: t('system.upload'),
     color: 'var(--warn)',
     fill: true,
     points: pointsOf((sample) => sample.networkTx),
@@ -208,28 +209,28 @@ const stats = computed<StatCard[]>(() => {
   return [
     {
       key: 'active',
-      label: '运行中任务',
+      label: t('system.statActive'),
       value: current?.active_tasks ?? store.snapshot.active.length,
       icon: 'play',
       tone: 'running',
     },
     {
       key: 'total',
-      label: '任务总数',
+      label: t('system.statTotal'),
       value: current?.tasks_total ?? store.snapshot.tasks.length,
       icon: 'archive',
       tone: 'idle',
     },
     {
       key: 'warnings',
-      label: '警告',
+      label: t('common.warning'),
       value: current?.warnings ?? store.snapshot.warning_count,
       icon: 'alert',
       tone: 'warn',
     },
     {
       key: 'errors',
-      label: '错误',
+      label: t('common.error'),
       value: current?.errors ?? store.snapshot.error_count,
       icon: 'x-circle',
       tone: 'err',
@@ -241,40 +242,40 @@ const serverGroups = computed<ServerGroup[]>(() => {
   const current = status.value
   return [
     {
-      title: '程序',
+      title: t('system.program'),
       rows: [
-        { label: '版本', value: current?.version || '—' },
-        { label: '启动时间', value: current ? formatStartedAt(current.started_at) : '—' },
-        { label: '运行时长', value: current ? formatUptime(current.uptime_seconds) : '—' },
-        { label: '数据目录', value: current?.data_dir || '—', mono: true },
-        { label: '监听地址', value: current?.listen || '—', mono: true },
-        { label: '构建', value: 'Go · Vue 3 · SQLite' },
+        { label: t('system.version'), value: current?.version || '—' },
+        { label: t('system.startedAt'), value: current ? formatStartedAt(current.started_at) : '—' },
+        { label: t('system.uptime'), value: current ? formatUptime(current.uptime_seconds) : '—' },
+        { label: t('system.dataDir'), value: current?.data_dir || '—', mono: true },
+        { label: t('system.listen'), value: current?.listen || '—', mono: true },
+        { label: t('system.build'), value: 'Go · Vue 3 · SQLite' },
       ],
     },
     {
-      title: '运行时',
+      title: t('system.runtime'),
       rows: [
-        { label: 'Go 版本', value: current?.go_version || '—', mono: true },
+        { label: t('system.goVersion'), value: current?.go_version || '—', mono: true },
         {
-          label: '平台',
+          label: t('system.platform'),
           value: current ? `${current.os || '—'} / ${current.arch || '—'}` : '—',
         },
-        { label: 'CPU 核心数', value: current ? String(current.num_cpu) : '—' },
+        { label: t('system.cpuCores'), value: current ? String(current.num_cpu) : '—' },
         { label: 'Goroutine', value: current ? String(current.goroutines) : '—' },
         {
-          label: '堆内存',
+          label: t('system.heapMemory'),
           value: current
             ? `${formatBytes(current.heap_alloc)} / ${formatBytes(current.heap_sys)}`
             : '—',
         },
-        { label: '系统内存', value: current ? formatBytes(current.sys) : '—' },
+        { label: t('system.sysMemory'), value: current ? formatBytes(current.sys) : '—' },
       ],
     },
   ]
 })
 
 function nameOf(taskId: string): string {
-  return taskNames.value.get(taskId) ?? (taskId || '未知任务')
+  return taskNames.value.get(taskId) ?? (taskId || t('system.unknownTask'))
 }
 
 function percentOf(item: ActiveProgress): number {
@@ -293,7 +294,7 @@ function etaOf(item: ActiveProgress): string {
  * 同一任务的多类作业互不覆盖，因此不再需要对非备份作业显示占位符。
  */
 function etaText(item: ActiveProgress): string {
-  return item.paused ? '已暂停' : `剩余 ${etaOf(item)}`
+  return item.paused ? t('system.paused') : t('system.remaining', { eta: etaOf(item) })
 }
 
 // 任务结束后清掉共享缓存中的旧值，下次启动从零开始。
@@ -329,7 +330,7 @@ async function togglePause(item: ActiveProgress): Promise<void> {
   if (busy.value) return
   const kind = activeKindOf(item)
   if (kind !== 'backup' && item.job_id === '') {
-    setBanner('error', '该作业缺少编号，无法暂停或继续，请刷新后重试。')
+    setBanner('error', t('system.missingJobPause'))
     return
   }
   busy.value = true
@@ -348,10 +349,17 @@ async function togglePause(item: ActiveProgress): Promise<void> {
     }
     setBanner(
       item.paused ? 'success' : 'warning',
-      `「${label}」已${item.paused ? '继续' : '暂停'}`,
+      item.paused
+        ? t('system.actionResumed', { name: label })
+        : t('system.actionPaused', { name: label }),
     )
   } catch (err) {
-    setBanner('error', `${item.paused ? '继续' : '暂停'}失败：${messageOf(err)}`)
+    setBanner(
+      'error',
+      item.paused
+        ? t('system.resumeFailed', { error: messageOf(err) })
+        : t('system.pauseFailed', { error: messageOf(err) }),
+    )
   } finally {
     busy.value = false
   }
@@ -363,7 +371,7 @@ async function cancelActive(item: ActiveProgress): Promise<void> {
   if (busy.value) return
   const kind = activeKindOf(item)
   if (kind !== 'backup' && item.job_id === '') {
-    setBanner('error', '该作业缺少编号，无法结束，请刷新后重试。')
+    setBanner('error', t('system.missingJobStop'))
     return
   }
   busy.value = true
@@ -373,9 +381,9 @@ async function cancelActive(item: ActiveProgress): Promise<void> {
     } else {
       await cancelRestore(item.job_id ?? '')
     }
-    setBanner('warning', `「${titleOf(item)}」已请求结束`)
+    setBanner('warning', t('system.stopRequested', { name: titleOf(item) }))
   } catch (err) {
-    setBanner('error', `结束任务失败：${messageOf(err)}`)
+    setBanner('error', t('system.stopFailed', { error: messageOf(err) }))
   } finally {
     busy.value = false
   }
@@ -399,10 +407,10 @@ function formatUptime(seconds: number): string {
   const minutes = Math.floor((total % 3600) / 60)
   const rest = total % 60
   const parts: string[] = []
-  if (days > 0) parts.push(`${days} 天`)
-  if (days > 0 || hours > 0) parts.push(`${hours} 小时`)
-  if (days > 0 || hours > 0 || minutes > 0) parts.push(`${minutes} 分`)
-  parts.push(`${rest} 秒`)
+  if (days > 0) parts.push(t('system.uptimeDays', { count: days }))
+  if (days > 0 || hours > 0) parts.push(t('system.uptimeHours', { count: hours }))
+  if (days > 0 || hours > 0 || minutes > 0) parts.push(t('system.uptimeMinutes', { count: minutes }))
+  parts.push(t('system.uptimeSeconds', { count: rest }))
   return parts.join(' ')
 }
 
@@ -410,7 +418,7 @@ function formatStartedAt(value: string): string {
   if (value === '') return '—'
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return value
-  return date.toLocaleString('zh-CN', { hour12: false })
+  return date.toLocaleString(locale.value, { hour12: false })
 }
 
 function historyPointOf(point: SystemHistoryPoint): HistorySample {
@@ -514,7 +522,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="system-page">
-    <section class="sys-stats" aria-label="系统状态概览">
+    <section class="sys-stats" :aria-label="t('system.overview')">
       <article
         v-for="stat in stats"
         :key="stat.key"
@@ -537,10 +545,10 @@ onBeforeUnmount(() => {
     <div class="sys-grid">
       <section class="card" aria-labelledby="sys-active-title">
         <div class="card-h">
-          <h2 id="sys-active-title">运行中的任务</h2>
-          <span class="hint">{{ activeTasks.length }} 个任务执行中</span>
+          <h2 id="sys-active-title">{{ t('system.activeTasksTitle') }}</h2>
+          <span class="hint">{{ t('system.activeCount', { count: activeTasks.length }) }}</span>
         </div>
-        <div v-if="activeTasks.length === 0" class="empty">当前没有运行中的任务</div>
+        <div v-if="activeTasks.length === 0" class="empty">{{ t('system.noActiveTasks') }}</div>
         <div v-else class="sys-active-list">
           <article
             v-for="item in activeTasks"
@@ -552,7 +560,7 @@ onBeforeUnmount(() => {
               <span class="sys-active-phase">{{ phaseLabel(item.phase) }}</span>
             </div>
             <div class="sys-active-stats">
-              <span>文件 {{ filesDone(item) }} / {{ filesTotal(item) }}</span>
+              <span>{{ t('system.files') }} {{ filesDone(item) }} / {{ filesTotal(item) }}</span>
               <span>
                 {{ formatBytes(item.bytes_done) }} / {{ formatBytes(item.bytes_total) }} ·
                 {{ percentOf(item).toFixed(1) }}%
@@ -568,45 +576,60 @@ onBeforeUnmount(() => {
               <div class="sys-progress-fill" :style="{ width: `${percentOf(item)}%` }"></div>
             </div>
             <div class="sys-active-speed">
-              读 {{ formatSpeed(item.read_speed) }} · 写 {{ formatSpeed(item.write_speed) }}
+              {{
+                t('system.readWrite', {
+                  read: formatSpeed(item.read_speed),
+                  write: formatSpeed(item.write_speed),
+                })
+              }}
               <span class="sys-active-eta">· {{ etaText(item) }}</span>
             </div>
-            <div class="sys-active-file">当前文件：{{ item.current_file || '—' }}</div>
-            <div class="sys-active-actions" role="group" :aria-label="`${titleOf(item)} 操作`">
+            <div class="sys-active-file">
+              {{ t('system.currentFile', { file: item.current_file || '—' }) }}
+            </div>
+            <div
+              class="sys-active-actions"
+              role="group"
+              :aria-label="t('system.actionsLabel', { name: titleOf(item) })"
+            >
               <button
                 type="button"
                 class="task-action"
                 :disabled="busy || (!isBackup(item) && item.job_id === '')"
-                :aria-label="`${item.paused ? '继续' : '暂停'} ${titleOf(item)}`"
-                :title="item.paused ? '继续' : '暂停'"
+                :aria-label="`${item.paused ? t('system.resume') : t('system.pause')} ${titleOf(item)}`"
+                :title="item.paused ? t('system.resume') : t('system.pause')"
                 @click.stop="togglePause(item)"
               >
                 <AppIcon :name="item.paused ? 'play' : 'clock'" :size="13" />
-                <span>{{ item.paused ? '继续' : '暂停' }}</span>
+                <span>{{ item.paused ? t('system.resume') : t('system.pause') }}</span>
               </button>
               <button
                 v-if="isBackup(item)"
                 type="button"
                 class="task-action"
                 :disabled="busy"
-                :aria-label="`结束任务 ${nameOf(item.task_id)}`"
-                title="结束任务"
+                :aria-label="t('system.stopTaskLabel', { name: nameOf(item.task_id) })"
+                :title="t('system.stopTask')"
                 @click.stop="cancelActive(item)"
               >
                 <AppIcon name="stop" :size="13" />
-                <span>结束任务</span>
+                <span>{{ t('system.stopTask') }}</span>
               </button>
               <button
                 v-else
                 type="button"
                 class="task-action"
                 :disabled="busy || item.job_id === ''"
-                :aria-label="`结束${activeKindOf(item) === 'restore' ? '恢复' : '导出'}作业 ${titleOf(item)}`"
-                :title="item.job_id === '' ? '作业缺少编号，无法结束' : '结束任务'"
+                :aria-label="
+                  activeKindOf(item) === 'restore'
+                    ? t('system.stopRestoreJob', { name: titleOf(item) })
+                    : t('system.stopExportJob', { name: titleOf(item) })
+                "
+                :title="item.job_id === '' ? t('system.missingJobTitle') : t('system.stopTask')"
                 @click.stop="cancelActive(item)"
               >
                 <AppIcon name="stop" :size="13" />
-                <span>结束任务</span>
+                <span>{{ t('system.stopTask') }}</span>
               </button>
             </div>
           </article>
@@ -615,10 +638,10 @@ onBeforeUnmount(() => {
 
       <section class="card" aria-labelledby="sys-queue-title">
         <div class="card-h">
-          <h2 id="sys-queue-title">任务队列</h2>
-          <span class="hint">{{ queue.length }} 个任务</span>
+          <h2 id="sys-queue-title">{{ t('system.queueTitle') }}</h2>
+          <span class="hint">{{ t('system.queueCount', { count: queue.length }) }}</span>
         </div>
-        <div v-if="queue.length === 0" class="empty">任务队列为空</div>
+        <div v-if="queue.length === 0" class="empty">{{ t('system.queueEmpty') }}</div>
         <ul v-else class="sys-queue">
           <li v-for="task in queue" :key="task.id" class="sys-queue-row">
             <span class="sys-queue-main">
@@ -628,27 +651,29 @@ onBeforeUnmount(() => {
             <span class="sys-status" :class="`tone-${statusInfo(task.status).tone}`">
               {{ statusInfo(task.status).label }}
             </span>
-            <span class="sys-queue-next">下次运行：{{ task.next_run || '—' }}</span>
+            <span class="sys-queue-next">{{
+              t('system.nextRun', { time: task.next_run || '—' })
+            }}</span>
           </li>
         </ul>
       </section>
     </div>
 
-    <section class="sys-hw-grid" aria-label="硬件占用">
+    <section class="sys-hw-grid" :aria-label="t('system.hardwareUsage')">
       <article class="card sys-hw-card">
         <div class="sys-hw-head">
           <h2><AppIcon name="pulse" :size="15" /> CPU</h2>
-          <span class="hint">{{ status?.num_cpu ?? 0 }} 核</span>
+          <span class="hint">{{ t('system.cores', { count: status?.num_cpu ?? 0 }) }}</span>
         </div>
         <div class="sys-hw-metrics">
           <span class="sys-metric">
             <span class="sys-dot dot-accent"></span>
-            <span>服务进程</span>
+            <span>{{ t('system.process') }}</span>
             <strong>{{ formatPercent(status?.process_cpu_usage ?? 0) }}</strong>
           </span>
           <span class="sys-metric">
             <span class="sys-dot dot-muted"></span>
-            <span>系统总计</span>
+            <span>{{ t('system.systemTotal') }}</span>
             <strong>{{ formatPercent(status?.cpu_usage ?? 0) }}</strong>
           </span>
         </div>
@@ -663,20 +688,24 @@ onBeforeUnmount(() => {
 
       <article class="card sys-hw-card">
         <div class="sys-hw-head">
-          <h2><AppIcon name="database" :size="15" /> 内存</h2>
+          <h2><AppIcon name="database" :size="15" /> {{ t('system.memory') }}</h2>
           <span class="hint">
-            {{ status && status.memory_total > 0 ? `${formatBytes(status.memory_total)} 已安装` : '—' }}
+            {{
+              status && status.memory_total > 0
+                ? t('system.installed', { size: formatBytes(status.memory_total) })
+                : '—'
+            }}
           </span>
         </div>
         <div class="sys-hw-metrics">
           <span class="sys-metric">
             <span class="sys-dot dot-success"></span>
-            <span>进程内存</span>
+            <span>{{ t('system.processMemory') }}</span>
             <strong>{{ formatBytes(status?.process_memory ?? 0) }}</strong>
           </span>
           <span class="sys-metric">
             <span class="sys-dot dot-muted"></span>
-            <span>可用</span>
+            <span>{{ t('system.available') }}</span>
             <strong>{{ status && status.memory_available > 0 ? formatBytes(status.memory_available) : '—' }}</strong>
           </span>
         </div>
@@ -691,18 +720,18 @@ onBeforeUnmount(() => {
 
       <article class="card sys-hw-card">
         <div class="sys-hw-head">
-          <h2><AppIcon name="server" :size="15" /> 网络</h2>
-          <span class="hint">全部网卡合计</span>
+          <h2><AppIcon name="server" :size="15" /> {{ t('system.network') }}</h2>
+          <span class="hint">{{ t('system.allNics') }}</span>
         </div>
         <div class="sys-hw-metrics">
           <span class="sys-metric">
             <span class="sys-dot dot-accent"></span>
-            <span>下载</span>
+            <span>{{ t('system.download') }}</span>
             <strong>{{ formatSpeed(status?.network_rx_speed ?? 0) }}</strong>
           </span>
           <span class="sys-metric">
             <span class="sys-dot dot-warn"></span>
-            <span>上传</span>
+            <span>{{ t('system.upload') }}</span>
             <strong>{{ formatSpeed(status?.network_tx_speed ?? 0) }}</strong>
           </span>
         </div>
@@ -719,8 +748,8 @@ onBeforeUnmount(() => {
     <div class="sys-server-grid">
       <section class="card sys-server-card" aria-labelledby="sys-server-title">
       <div class="card-h">
-        <h2 id="sys-server-title">服务器信息</h2>
-        <span class="hint">程序路径与运行时</span>
+        <h2 id="sys-server-title">{{ t('system.serverInfo') }}</h2>
+        <span class="hint">{{ t('system.serverInfoHint') }}</span>
       </div>
       <div class="sys-server-groups">
         <section v-for="group in serverGroups" :key="group.title" class="sys-server-group">
@@ -737,24 +766,32 @@ onBeforeUnmount(() => {
 
       <article class="card sys-hw-card sys-read-card">
         <div class="sys-hw-head">
-          <h2><AppIcon name="pulse" :size="15" /> 磁盘速度</h2>
-          <span class="hint">当前备份任务</span>
+          <h2><AppIcon name="pulse" :size="15" /> {{ t('system.diskSpeed') }}</h2>
+          <span class="hint">{{ t('system.currentBackupTasks') }}</span>
         </div>
         <div class="sys-hw-metrics">
           <span class="sys-metric">
             <span class="sys-dot dot-warn"></span>
-            <span>读取</span>
+            <span>{{ t('system.read') }}</span>
             <strong>
-              当前 {{ formatSpeed(latestSample?.readSpeed ?? currentReadSpeed) }} ·
-              平均 {{ formatSpeed(averageRead) }}
+              {{
+                t('system.currentAverage', {
+                  current: formatSpeed(latestSample?.readSpeed ?? currentReadSpeed),
+                  average: formatSpeed(averageRead),
+                })
+              }}
             </strong>
           </span>
           <span class="sys-metric">
             <span class="sys-dot dot-accent"></span>
-            <span>写入</span>
+            <span>{{ t('system.write') }}</span>
             <strong>
-              当前 {{ formatSpeed(latestSample?.writeSpeed ?? currentWriteSpeed) }} ·
-              平均 {{ formatSpeed(averageWrite) }}
+              {{
+                t('system.currentAverage', {
+                  current: formatSpeed(latestSample?.writeSpeed ?? currentWriteSpeed),
+                  average: formatSpeed(averageWrite),
+                })
+              }}
             </strong>
           </span>
         </div>

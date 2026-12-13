@@ -7,6 +7,7 @@ import BannerView from './components/Banner.vue'
 import NotificationCenter from './components/NotificationCenter.vue'
 import ReconnectDialog from './components/ReconnectDialog.vue'
 import { fetchVersion } from './api/client'
+import { t } from './i18n'
 import {
   clearBanner,
   startLiveUpdates,
@@ -25,16 +26,18 @@ interface PageMeta {
 
 const pageMeta = computed<PageMeta>(() => {
   const path = route.path
-  if (path === '/') return { title: '备份任务' }
-  if (path === '/tasks/new') return { title: '新建备份' }
+  if (path === '/') return { title: t('common.pageTasks') }
+  if (path === '/tasks/new') return { title: t('common.pageNewTask') }
   if (/^\/tasks\/[^/]+\/edit$/.test(path)) {
     const id = typeof route.params.id === 'string' ? route.params.id : ''
-    return { title: id === '' ? '编辑备份' : `编辑备份 · ${id}` }
+    return {
+      title: id === '' ? t('common.pageEditTask') : t('common.pageEditTaskWithId', { id }),
+    }
   }
-  if (path.startsWith('/restore')) return { title: '恢复文件' }
-  if (path.startsWith('/logs')) return { title: '日志' }
-  if (path.startsWith('/settings')) return { title: '设置' }
-  if (path.startsWith('/system')) return { title: '系统状态' }
+  if (path.startsWith('/restore')) return { title: t('common.pageRestore') }
+  if (path.startsWith('/logs')) return { title: t('common.pageLogs') }
+  if (path.startsWith('/settings')) return { title: t('common.pageSettings') }
+  if (path.startsWith('/system')) return { title: t('common.pageSystem') }
   return { title: 'AutoBackup' }
 })
 
@@ -45,18 +48,20 @@ const isViewportPage = computed(
 const connection = computed(() => {
   switch (store.connection) {
     case 'sse':
-      return { label: 'SSE 已连接', cls: 'badge-ok' }
+      return { label: t('common.connSse'), cls: 'badge-ok' }
     case 'poll':
-      return { label: '轮询模式', cls: 'badge-warn' }
+      return { label: t('common.connPoll'), cls: 'badge-warn' }
     case 'offline':
-      return { label: '正在重连', cls: 'badge-bad' }
+      return { label: t('common.connReconnecting'), cls: 'badge-bad' }
     default:
-      return { label: '连接中…', cls: 'badge-idle' }
+      return { label: t('common.connConnecting'), cls: 'badge-idle' }
   }
 })
 
 const running = computed(() => store.snapshot.active)
-const runningNames = computed(() => running.value.map((item) => item.task_id).join('、'))
+const runningNames = computed(() =>
+  running.value.map((item) => item.task_id).join(t('common.listSeparator')),
+)
 
 function closeMenu(): void {
   menuOpen.value = false
@@ -76,9 +81,9 @@ onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   try {
     const value = await fetchVersion()
-    store.version = value || '未知'
+    store.version = value || t('common.unknown')
   } catch {
-    store.version = '未知'
+    store.version = t('common.unknown')
   }
 })
 
@@ -99,7 +104,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="menu-toggle"
-          aria-label="打开导航菜单"
+          :aria-label="t('common.openNav')"
           :aria-expanded="menuOpen"
           aria-controls="app-sidebar"
           @click="menuOpen = true"
@@ -116,11 +121,11 @@ onBeforeUnmount(() => {
         <div
           v-if="running.length > 0"
           class="header-running"
-          :title="`正在运行：${runningNames}`"
+          :title="t('common.runningTitle', { names: runningNames })"
           role="status"
         >
           <AppIcon name="loader" :size="15" />
-          <span><strong>{{ running.length }}</strong> 个任务运行中</span>
+          <span><strong>{{ running.length }}</strong> {{ t('common.tasksRunning') }}</span>
         </div>
 
         <div id="app-header-actions" class="header-actions"></div>
@@ -130,7 +135,7 @@ onBeforeUnmount(() => {
           :class="connection.cls"
           role="status"
           aria-live="polite"
-          title="实时状态连接"
+          :title="t('common.liveStatus')"
         >
           <span class="connection-dot"></span>
           <span class="connection-label">{{ connection.label }}</span>

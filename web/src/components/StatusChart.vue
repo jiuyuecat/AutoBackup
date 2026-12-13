@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { t } from '../i18n'
 
 interface ChartPoint {
   time: number
@@ -74,7 +75,7 @@ const xTicks = computed(() => {
     const ago = fraction * props.windowMs
     const label =
       fraction === 0
-        ? 'now'
+        ? t('common.now')
         : minutes <= 1
           ? `-${Math.round(ago / 1000)}s`
           : `-${Math.round(ago / 60000)}m`

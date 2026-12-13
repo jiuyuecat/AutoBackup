@@ -710,6 +710,8 @@ v1 不实现 `retention-policy` 的复杂时间框架，只支持 `keep_versions
 
 主页任务卡片支持多个任务同时展开，展开/收起使用高度过渡；页面切换、向导/恢复步骤切换、确认弹窗、通知面板和按钮使用轻量过渡动画，不改变任何操作语义。
 
+**国际化**：全部界面文案支持简体中文 / English，由 `web/src/i18n` 轻量实现（`t(key, params)`、`locale`、`setLocale`，无第三方依赖）；语言偏好存 `localStorage`（键 `autobackup-locale`），首次访问跟随浏览器语言（`zh*` → 简体中文，其余 → English）。字典按模块拆分到 `web/src/i18n/locales/` 的 `zh-*` / `en-*` 分片，key 采用 `模块.名称`，中英分片 key 集合必须一一对应。设置页提供语言切换卡片（`#settings-language`）。后端日志、任务名、路径等用户数据不翻译。
+
 ### 14.2 任务向导（4 步）
 
 1. **General**：名称、任务 ID、类型（full/incremental）、启用开关。

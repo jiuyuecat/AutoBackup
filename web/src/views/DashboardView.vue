@@ -14,6 +14,7 @@ import {
   runTask as apiRunTask,
 } from '../api/client'
 import type { TaskRow } from '../api/types'
+import { t } from '../i18n'
 import {
   messageOf,
   refreshState,
@@ -109,9 +110,9 @@ async function handleRun(id: string): Promise<void> {
   await withBusy(async () => {
     try {
       await apiRunTask(id)
-      setBanner('success', `任务「${nameOf(id)}」已开始运行`)
+      setBanner('success', t('dashboard.runStarted', { name: nameOf(id) }))
     } catch (err) {
-      setBanner('error', `运行任务失败：${messageOf(err)}`)
+      setBanner('error', t('dashboard.runFailed', { error: messageOf(err) }))
     }
     await Promise.allSettled([refreshState(), refreshTasks()])
   })
@@ -121,9 +122,9 @@ async function handleCancel(id: string): Promise<void> {
   await withBusy(async () => {
     try {
       await apiCancelTask(id)
-      setBanner('warning', `任务「${nameOf(id)}」已请求取消`)
+      setBanner('warning', t('dashboard.cancelRequested', { name: nameOf(id) }))
     } catch (err) {
-      setBanner('error', `取消任务失败：${messageOf(err)}`)
+      setBanner('error', t('dashboard.cancelFailed', { error: messageOf(err) }))
     }
     await Promise.allSettled([refreshState(), refreshTasks()])
   })
@@ -135,13 +136,19 @@ async function handlePause(id: string, paused: boolean): Promise<void> {
     try {
       if (paused) {
         await apiResumeTask(id)
-        setBanner('success', `任务「${name}」已继续`)
+        setBanner('success', t('dashboard.resumed', { name }))
       } else {
         await apiPauseTask(id)
-        setBanner('warning', `任务「${name}」已暂停`)
+        setBanner('warning', t('dashboard.paused', { name }))
       }
     } catch (err) {
-      setBanner('error', `${paused ? '继续' : '暂停'}任务失败：${messageOf(err)}`)
+      setBanner(
+        'error',
+        t('dashboard.toggleFailed', {
+          action: paused ? t('dashboard.resume') : t('dashboard.pause'),
+          error: messageOf(err),
+        }),
+      )
     }
     await Promise.allSettled([refreshState(), refreshTasks()])
   })
@@ -153,7 +160,7 @@ async function handleReorder(ids: string[]): Promise<void> {
       await apiReorderTasks(ids)
       await refreshTasks()
     } catch (err) {
-      setBanner('error', `保存任务顺序失败：${messageOf(err)}`)
+      setBanner('error', t('dashboard.reorderFailed', { error: messageOf(err) }))
     }
   })
 }
@@ -176,19 +183,22 @@ async function confirmDelete(): Promise<void> {
         const details = result.warnings.slice(0, 3)
         const extra =
           result.warnings.length > details.length
-            ? `（共 ${result.warnings.length} 条，显示前 ${details.length} 条）`
+            ? t('dashboard.warningExtra', {
+                total: result.warnings.length,
+                shown: details.length,
+              })
             : ''
         setBanner(
           'warning',
-          `任务「${row.name}」已删除，但部分数据处理失败${extra}`,
+          t('dashboard.deletedWithWarnings', { name: row.name, extra }),
           details,
         )
       } else {
-        setBanner('success', `任务「${row.name}」已删除`)
+        setBanner('success', t('dashboard.deleted', { name: row.name }))
       }
     } catch (err) {
       pendingDelete.value = null
-      setBanner('error', `删除任务失败：${messageOf(err)}`)
+      setBanner('error', t('dashboard.deleteFailed', { error: messageOf(err) }))
     }
     await refreshTasks()
   })
@@ -203,11 +213,11 @@ async function confirmDelete(): Promise<void> {
           <AppIcon name="database" :size="24" />
         </span>
         <span class="action-copy">
-          <span class="action-title">备份</span>
-          <span class="action-desc">在您选择的目的地确保您的数据安全。</span>
+          <span class="action-title">{{ t('dashboard.backup') }}</span>
+          <span class="action-desc">{{ t('dashboard.backupDesc') }}</span>
         </span>
         <span class="action-btn" aria-hidden="true">
-          创建
+          {{ t('dashboard.create') }}
           <AppIcon name="plus" :size="14" />
         </span>
       </button>
@@ -217,26 +227,28 @@ async function confirmDelete(): Promise<void> {
           <AppIcon name="restore" :size="24" />
         </span>
         <span class="action-copy">
-          <span class="action-title">恢复</span>
-          <span class="action-desc">从任何备份集恢复文件。</span>
+          <span class="action-title">{{ t('dashboard.restore') }}</span>
+          <span class="action-desc">{{ t('dashboard.restoreDesc') }}</span>
         </span>
         <span class="action-btn" aria-hidden="true">
-          开始
+          {{ t('dashboard.start') }}
           <AppIcon name="arrow-left" :size="14" class="action-arrow" />
         </span>
       </button>
     </div>
 
     <div class="backups-head">
-      <h2 id="backups-title" class="backups-title">我的备份</h2>
+      <h2 id="backups-title" class="backups-title">{{ t('dashboard.myBackups') }}</h2>
       <span class="spacer"></span>
-      <span class="hint backups-count">{{ rows.length }} 个任务</span>
+      <span class="hint backups-count">{{
+        t('dashboard.taskCount', { count: rows.length })
+      }}</span>
       <button
         type="button"
         class="btn btn-ghost backups-refresh"
         :disabled="store.tasksLoading"
-        aria-label="刷新任务列表"
-        title="刷新任务列表"
+        :aria-label="t('dashboard.refreshTasks')"
+        :title="t('dashboard.refreshTasks')"
         @click="refreshAll"
       >
         <AppIcon name="refresh" :size="15" :class="{ 'icon-busy': store.tasksLoading }" />
@@ -247,15 +259,15 @@ async function confirmDelete(): Promise<void> {
       <div v-if="rows.length === 0 && store.tasksLoading" class="card backups-empty">
         <div class="empty-state">
           <span class="empty-icon"><AppIcon name="loader" :size="26" /></span>
-          <h3>正在加载任务…</h3>
+          <h3>{{ t('dashboard.loadingTasks') }}</h3>
         </div>
       </div>
 
       <div v-else-if="rows.length === 0" class="card backups-empty">
         <div class="empty-state">
-          <h3>未找到备份</h3>
+          <h3>{{ t('dashboard.emptyTitle') }}</h3>
           <button type="button" class="btn btn-primary empty-create" @click="openNew">
-            点击立即创建一个备份
+            {{ t('dashboard.emptyCreate') }}
             <AppIcon name="plus" :size="24" />
           </button>
         </div>
@@ -281,9 +293,9 @@ async function confirmDelete(): Promise<void> {
 
     <ConfirmDialog
       :open="pendingDelete !== null"
-      title="删除任务"
-      :message="`确定删除任务「${pendingDelete?.name ?? ''}」吗？任务配置会从数据库中移除；不勾选删除数据时，备份文件夹与索引库都会保留，便于以后恢复。`"
-      confirm-text="删除"
+      :title="t('dashboard.deleteTitle')"
+      :message="t('dashboard.deleteMessage', { name: pendingDelete?.name ?? '' })"
+      :confirm-text="t('common.delete')"
       danger
       :busy="busy"
       @cancel="pendingDelete = null"
@@ -292,7 +304,7 @@ async function confirmDelete(): Promise<void> {
       <div class="delete-options">
         <label class="check-row">
           <input v-model="deleteData" type="checkbox" />
-          <span>同时删除备份数据（整个备份文件夹）</span>
+          <span>{{ t('dashboard.deleteDataLabel') }}</span>
         </label>
       </div>
     </ConfirmDialog>

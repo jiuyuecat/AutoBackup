@@ -26,6 +26,7 @@ import StepConfirm from '../components/restore/StepConfirm.vue'
 import StepTarget from '../components/restore/StepTarget.vue'
 import StepTask from '../components/restore/StepTask.vue'
 import StepVersionContent from '../components/restore/StepVersionContent.vue'
+import { t } from '../i18n'
 import { messageOf, setBanner, useAppStore } from '../stores/app'
 import { isActiveStatus } from '../utils/format'
 import {
@@ -35,12 +36,12 @@ import {
   versionTitle,
 } from '../utils/restore'
 
-const steps = [
-  { key: 'task', label: '任务' },
-  { key: 'version', label: '版本与内容' },
-  { key: 'target', label: '目标' },
-  { key: 'run', label: '执行' },
-]
+const steps = computed(() => [
+  { key: 'task', label: t('restore.step.task') },
+  { key: 'version', label: t('restore.step.version') },
+  { key: 'target', label: t('restore.step.target') },
+  { key: 'run', label: t('restore.step.run') },
+])
 
 const route = useRoute()
 const store = useAppStore()
@@ -101,7 +102,7 @@ const selectedTask = computed<TaskDTO | null>(() => {
     // 自定义来源没有任务配置，合成一个只读展示对象供确认页使用。
     return {
       id,
-      name: '自定义目录',
+      name: t('restore.customSourceName'),
       type: source.kind,
       enabled: true,
       source_path: '',
@@ -165,10 +166,12 @@ const backupBusy = computed(
     store.snapshot.active.some((item) => BACKUP_PHASES.has(item.phase)),
 )
 const startButtonLabel = computed(() => {
-  if (submitting.value) return browserDownload.value ? '下载中…' : '提交中…'
-  if (browserDownload.value) return '下载 zip'
-  if (exportZip.value) return '导出 zip'
-  return '开始恢复'
+  if (submitting.value) {
+    return browserDownload.value ? t('restore.btn.downloading') : t('restore.btn.submitting')
+  }
+  if (browserDownload.value) return t('restore.btn.downloadZip')
+  if (exportZip.value) return t('restore.btn.exportZip')
+  return t('restore.btn.start')
 })
 const deletingVersionId = computed(() =>
   deleting.value && deleteTarget.value !== null ? deleteTarget.value.id : null,
@@ -176,7 +179,7 @@ const deletingVersionId = computed(() =>
 const deleteMessage = computed(() => {
   const target = deleteTarget.value
   if (target === null) return ''
-  return `确定删除版本 ${versionTitle(target)}？该版本独占且不再被其它版本引用的数据块会被清理，操作不可撤销。`
+  return t('restore.delete.message', { title: versionTitle(target) })
 })
 
 function scrollTop(): void {
@@ -261,7 +264,7 @@ async function confirmDelete(): Promise<void> {
     deleteTarget.value = null
   } catch (err) {
     deleteTarget.value = null
-    deleteError.value = `删除版本失败：${messageOf(err)}`
+    deleteError.value = t('restore.delete.failed', { message: messageOf(err) })
   } finally {
     deleting.value = false
   }
@@ -273,13 +276,15 @@ function validateStep(index: number): string {
   }
   if (index === 1) {
     if (selectedVersion.value !== null) return ''
-    return versionsLoading.value ? '版本列表仍在加载，请稍候。' : '请选择要恢复的版本。'
+    return versionsLoading.value
+      ? t('restore.versions.loadingWait')
+      : t('restore.versions.selectRequired')
   }
   if (index === 2) {
     const dir = targetDir.value.trim()
-    if (dir === '') return '请输入恢复目标目录。'
+    if (dir === '') return t('restore.target.required')
     if (!isAbsoluteRestorePath(dir)) {
-      return '恢复目标必须是绝对路径：Windows 盘符（D:\\restore）、UNC（\\\\server\\share）或 / 开头。'
+      return t('restore.target.absolute')
     }
     return ''
   }
@@ -288,7 +293,7 @@ function validateStep(index: number): string {
 
 function validateAll(): boolean {
   // 执行步只展示进度，不参与提交前校验。
-  for (let index = 0; index < steps.length - 1; index += 1) {
+  for (let index = 0; index < steps.value.length - 1; index += 1) {
     const message = validateStep(index)
     if (message !== '') {
       step.value = index
@@ -308,7 +313,7 @@ function next(): void {
     return
   }
   stepError.value = ''
-  if (step.value < steps.length - 1) {
+  if (step.value < steps.value.length - 1) {
     step.value += 1
     scrollTop()
   }
@@ -323,7 +328,7 @@ function prev(): void {
 
 function goStep(index: number): void {
   if (navigationLocked.value) return
-  if (index < 0 || index >= steps.length || index === step.value) return
+  if (index < 0 || index >= steps.value.length || index === step.value) return
   if (index > 0 && !taskReady.value) return
   stepError.value = ''
   if (index < step.value) {
@@ -425,10 +430,10 @@ async function downloadVersionZip(url: string): Promise<void> {
       cache: 'no-store',
     })
   } catch {
-    throw new ApiError('无法连接到服务，请确认 AutoBackup 正在运行。', 0)
+    throw new ApiError(t('restore.download.connectFailed'), 0)
   }
   if (!response.ok) {
-    let message = `下载失败（HTTP ${response.status}）`
+    let message = t('restore.download.httpFailed', { status: response.status })
     try {
       const text = await response.text()
       const parsed = JSON.parse(text) as { error?: unknown }
@@ -491,10 +496,10 @@ async function pollJob(generation: number): Promise<void> {
       stopPolling()
       jobId.value = ''
       job.value = null
-      jobError.value = `恢复任务不存在或已过期：${messageOf(err)}`
+      jobError.value = t('restore.job.notFoundExpired', { message: messageOf(err) })
       return
     }
-    jobError.value = `获取恢复进度失败：${messageOf(err)}`
+    jobError.value = t('restore.job.progressFailed', { message: messageOf(err) })
     startPolling(1000)
   }
 }
@@ -505,29 +510,29 @@ async function startJob(): Promise<void> {
   // 浏览器下载是只读 GET，不参与备份忙检查，也不创建恢复作业。
   if (browserDownload.value) {
     if (exportHref.value === '') {
-      stepError.value = '当前版本无法生成下载地址。'
+      stepError.value = t('restore.download.noUrl')
       return
     }
     submitting.value = true
     stepError.value = ''
     try {
       await downloadVersionZip(exportHref.value)
-      if (!disposed) setBanner('success', '版本 zip 已开始下载')
+      if (!disposed) setBanner('success', t('restore.download.started'))
     } catch (err) {
-      if (!disposed) stepError.value = `下载失败：${messageOf(err)}`
+      if (!disposed) stepError.value = t('restore.download.failed', { message: messageOf(err) })
     } finally {
       if (!disposed) submitting.value = false
     }
     return
   }
   if (backupBusy.value) {
-    stepError.value = '有备份正在运行或排队，暂不能开始恢复。'
+    stepError.value = t('restore.busy')
     return
   }
   const payload = buildPayload()
   if (payload === null) {
     step.value = 1
-    stepError.value = '请选择要恢复的版本。'
+    stepError.value = t('restore.versions.selectRequired')
     return
   }
   submitting.value = true
@@ -540,11 +545,11 @@ async function startJob(): Promise<void> {
     jobGeneration += 1
     jobId.value = id
     job.value = null
-    step.value = steps.length - 1
+    step.value = steps.value.length - 1
     scrollTop()
     startPolling(0)
   } catch (err) {
-    if (!disposed) stepError.value = `启动恢复失败：${messageOf(err)}`
+    if (!disposed) stepError.value = t('restore.start.failed', { message: messageOf(err) })
   } finally {
     if (!disposed) submitting.value = false
   }
@@ -572,9 +577,9 @@ async function cancelJob(): Promise<void> {
       stopPolling()
       jobId.value = ''
       job.value = null
-      jobError.value = `恢复任务不存在或已过期：${messageOf(err)}`
+      jobError.value = t('restore.job.notFoundExpired', { message: messageOf(err) })
     } else {
-      jobError.value = `取消恢复失败：${messageOf(err)}`
+      jobError.value = t('restore.cancel.failed', { message: messageOf(err) })
       // 取消失败后作业仍在运行，恢复进度轮询。
       startPolling(500)
     }
@@ -627,20 +632,20 @@ onBeforeUnmount(() => {
       :steps="steps"
       :current="step"
       :disabled="navigationLocked"
-      aria-label="恢复步骤"
+      :aria-label="t('restore.stepsAria')"
       @select="goStep"
     />
 
     <div class="wizard-card">
       <div v-if="tasksError" class="inline-banner" role="alert">
-        任务列表加载失败：{{ tasksError }}
+        {{ t('restore.tasks.loadFailed', { message: tasksError }) }}
         <button
           type="button"
           class="link-btn"
           :disabled="tasksLoading"
           @click="loadTasks"
         >
-          {{ tasksLoading ? '重试中…' : '重试' }}
+          {{ tasksLoading ? t('restore.retrying') : t('restore.retry') }}
         </button>
       </div>
       <div v-if="stepError && step !== 2" class="inline-banner" role="alert">
@@ -705,7 +710,7 @@ onBeforeUnmount(() => {
           :disabled="navigationLocked"
           @click="prev"
         >
-          上一步
+          {{ t('restore.btn.prev') }}
         </button>
         <span class="spacer"></span>
 
@@ -716,7 +721,7 @@ onBeforeUnmount(() => {
             :disabled="navigationLocked || tasksLoading || (step === 0 && !taskReady)"
             @click="next"
           >
-            下一步
+            {{ t('restore.btn.next') }}
           </button>
         </template>
         <template v-else>
@@ -725,7 +730,7 @@ onBeforeUnmount(() => {
             type="button"
             class="btn btn-primary"
             :disabled="submitting || (backupBusy && !browserDownload)"
-            :title="backupBusy && !browserDownload ? '有备份正在运行或排队，暂不能开始恢复' : ''"
+            :title="backupBusy && !browserDownload ? t('restore.busyTitle') : ''"
             @click="startJob"
           >
             {{ startButtonLabel }}
@@ -737,10 +742,10 @@ onBeforeUnmount(() => {
             :disabled="canceling"
             @click="cancelJob"
           >
-            {{ canceling ? '正在取消…' : '取消恢复' }}
+            {{ canceling ? t('restore.btn.canceling') : t('restore.btn.cancelRestore') }}
           </button>
           <button v-else type="button" class="btn btn-primary" @click="resetWizard">
-            重新开始
+            {{ t('restore.btn.restart') }}
           </button>
         </template>
       </div>
@@ -748,9 +753,9 @@ onBeforeUnmount(() => {
 
     <ConfirmDialog
       :open="deleteTarget !== null"
-      title="删除版本"
+      :title="t('restore.delete.title')"
       :message="deleteMessage"
-      confirm-text="删除"
+      :confirm-text="t('restore.delete.confirm')"
       danger
       :busy="deleting"
       @confirm="confirmDelete"

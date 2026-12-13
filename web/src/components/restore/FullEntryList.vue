@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { listFiles } from '../../api/client'
 import type { RestoreFileEntry } from '../../api/types'
+import { t } from '../../i18n'
 import { messageOf } from '../../stores/app'
 import AppIcon from '../AppIcon.vue'
 import { formatBytes } from '../../utils/format'
@@ -150,7 +151,7 @@ const visibleRows = computed<VisibleEntryRow[]>(() => {
           kind: 'status',
           path: node.path,
           depth: depth + 1,
-          text: `加载失败：${state.error}`,
+          text: t('restore.status.loadFailed', { message: state.error }),
           action: 'retry',
         })
         continue
@@ -161,7 +162,7 @@ const visibleRows = computed<VisibleEntryRow[]>(() => {
           kind: 'status',
           path: node.path,
           depth: depth + 1,
-          text: '正在加载…',
+          text: t('restore.status.loading'),
           action: null,
         })
       } else if (state.loaded && state.fetched < state.total) {
@@ -177,7 +178,7 @@ const visibleRows = computed<VisibleEntryRow[]>(() => {
           kind: 'status',
           path: node.path,
           depth: depth + 1,
-          text: '空目录',
+          text: t('restore.status.emptyDir'),
           action: null,
         })
       }
@@ -280,8 +281,8 @@ onMounted(() => {
 <template>
   <div class="step-body">
     <div v-if="rootError" class="inline-banner" role="alert">
-      条目列表加载失败：{{ rootError }}
-      <button type="button" class="link-btn" @click="retryRoot">重试</button>
+      {{ t('restore.entries.loadFailed', { message: rootError }) }}
+      <button type="button" class="link-btn" @click="retryRoot">{{ t('restore.retry') }}</button>
     </div>
 
     <div class="search-row">
@@ -289,33 +290,33 @@ onMounted(() => {
         v-model="search"
         type="text"
         class="text-input"
-        placeholder="按路径过滤已加载条目…"
-        aria-label="搜索 zip 条目"
+        :placeholder="t('restore.entries.searchPlaceholder')"
+        :aria-label="t('restore.entries.searchAria')"
       />
       <span class="hint">
-        已加载 {{ entries.length }} 条记录
+        {{ t('restore.entries.loadedCount', { count: entries.length }) }}
         <template v-if="rootState.total > 0">
-          · 根目录 {{ rootState.fetched }} / {{ rootState.total }}
+          {{ t('restore.entries.rootProgress', { fetched: rootState.fetched, total: rootState.total }) }}
         </template>
       </span>
     </div>
 
-    <div v-if="entries.length === 0 && rootLoading" class="empty">正在读取 zip 条目…</div>
+    <div v-if="entries.length === 0 && rootLoading" class="empty">{{ t('restore.entries.loading') }}</div>
     <div v-else-if="entries.length === 0 && rootError === ''" class="empty">
-      zip 中没有可展示的条目。
+      {{ t('restore.entries.empty') }}
     </div>
     <div v-else-if="filtered.length === 0 && entries.length > 0" class="empty">
-      没有匹配“{{ search }}”的条目。
+      {{ t('restore.entries.noMatch', { query: search }) }}
     </div>
 
     <div v-if="filtered.length > 0" class="table-wrap restore-entry-wrap">
       <table class="tbl restore-entry-table">
         <thead>
           <tr>
-            <th scope="col">类型</th>
-            <th scope="col">路径</th>
-            <th scope="col">大小</th>
-            <th scope="col">修改时间</th>
+            <th scope="col">{{ t('restore.table.type') }}</th>
+            <th scope="col">{{ t('restore.table.path') }}</th>
+            <th scope="col">{{ t('restore.table.size') }}</th>
+            <th scope="col">{{ t('restore.table.mtime') }}</th>
           </tr>
         </thead>
         <tbody>
@@ -324,7 +325,7 @@ onMounted(() => {
               v-if="row.kind === 'node'"
               :class="{ 'entry-dir-row': row.node.isDir }"
             >
-              <td class="cell-nowrap">{{ row.node.isDir ? '目录' : entryTypeLabel(row.node.entry?.type ?? 'file') }}</td>
+              <td class="cell-nowrap">{{ row.node.isDir ? t('restore.entries.dir') : entryTypeLabel(row.node.entry?.type ?? 'file') }}</td>
               <td class="entry-path">
                 <span class="entry-indent" :style="{ paddingLeft: `${row.depth * 16}px` }">
                   <button
@@ -372,7 +373,7 @@ onMounted(() => {
                   class="link-btn"
                   @click="retryDir(row.path)"
                 >
-                  重试
+                  {{ t('restore.retry') }}
                 </button>
                 <button
                   v-else-if="row.action === 'more'"
@@ -381,8 +382,12 @@ onMounted(() => {
                   :disabled="dirStates[row.path]?.loading"
                   @click="loadDir(row.path, false)"
                 >
-                  加载更多（{{ dirStates[row.path]?.fetched ?? 0 }} /
-                  {{ dirStates[row.path]?.total ?? 0 }}）
+                  {{
+                    t('restore.tree.loadMore', {
+                      fetched: dirStates[row.path]?.fetched ?? 0,
+                      total: dirStates[row.path]?.total ?? 0,
+                    })
+                  }}
                 </button>
               </td>
             </tr>
@@ -400,12 +405,15 @@ onMounted(() => {
       >
         {{
           rootLoading
-            ? '加载中…'
+            ? t('restore.entries.loadingBtn')
             : rootError
-              ? '加载失败'
+              ? t('restore.entries.loadFailedBtn')
               : hasMore
-                ? `加载更多根条目（${rootState.fetched} / ${rootState.total}）`
-                : '已全部加载'
+                ? t('restore.entries.loadMore', {
+                    fetched: rootState.fetched,
+                    total: rootState.total,
+                  })
+                : t('restore.entries.allLoaded')
         }}
       </button>
     </div>

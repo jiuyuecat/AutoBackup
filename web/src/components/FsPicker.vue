@@ -4,6 +4,7 @@ import { listFs } from '../api/client'
 import type { FsEntry, FsListing } from '../api/types'
 import { useDialogFocus } from '../composables/useDialogFocus'
 import { messageOf } from '../stores/app'
+import { t } from '../i18n'
 
 const props = withDefaults(
   defineProps<{
@@ -12,10 +13,13 @@ const props = withDefaults(
     initialPath?: string
   }>(),
   {
-    title: '选择目录',
+    title: '',
     initialPath: '',
   },
 )
+
+// 默认标题走字典，调用方显式传入时以其为准。
+const resolvedTitle = computed(() => props.title || t('common.selectDir'))
 
 const emit = defineEmits<{
   (event: 'select', path: string): void
@@ -83,7 +87,7 @@ async function openPicker(): Promise<void> {
   } catch (err) {
     if (seq !== requestSeq) return
     // 起始路径不可用（不存在、无权限或不是目录）时退回根列表。
-    error.value = `无法打开 ${start}：${messageOf(err)}`
+    error.value = t('common.openFailed', { path: start, message: messageOf(err) })
     try {
       const listing = await listFs('')
       if (seq !== requestSeq) return
@@ -168,15 +172,15 @@ watch(
         class="modal fs-picker"
         role="dialog"
         aria-modal="true"
-        :aria-label="title"
+        :aria-label="resolvedTitle"
         tabindex="-1"
       >
         <div class="fs-picker-head">
-          <h3 class="modal-title">{{ title }}</h3>
-          <button type="button" class="link-btn" @click="emit('close')">关闭</button>
+          <h3 class="modal-title">{{ resolvedTitle }}</h3>
+          <button type="button" class="link-btn" @click="emit('close')">{{ t('common.close') }}</button>
         </div>
 
-        <div class="fs-roots" role="group" aria-label="磁盘与根目录">
+        <div class="fs-roots" role="group" :aria-label="t('common.rootsLabel')">
           <button
             v-for="root in roots"
             :key="root"
@@ -187,7 +191,7 @@ watch(
           >
             {{ root }}
           </button>
-          <span v-if="roots.length === 0" class="hint">没有可用的根目录</span>
+          <span v-if="roots.length === 0" class="hint">{{ t('common.noRoots') }}</span>
         </div>
 
         <div class="fs-pathbar">
@@ -197,24 +201,24 @@ watch(
             :disabled="!canGoUp"
             @click="goUp"
           >
-            上级目录
+            {{ t('common.parentDir') }}
           </button>
           <input
             v-model="pathInput"
             class="text-input fs-path"
             type="text"
-            placeholder="输入目录路径，例如 D:\data"
-            aria-label="目录路径"
+            :placeholder="t('common.pathPlaceholder')"
+            :aria-label="t('common.dirPath')"
             spellcheck="false"
             @input="selectedPath = ''"
             @keydown.enter.prevent="commitPath"
           />
         </div>
 
-        <div class="fs-list" role="listbox" aria-label="子目录列表">
-          <div v-if="loading" class="empty">加载中…</div>
+        <div class="fs-list" role="listbox" :aria-label="t('common.subdirList')">
+          <div v-if="loading" class="empty">{{ t('common.loading') }}</div>
           <div v-else-if="entries.length === 0" class="empty">
-            {{ currentPath === '' ? '请选择磁盘或根目录' : '此目录下没有子目录' }}
+            {{ currentPath === '' ? t('common.chooseRoot') : t('common.noSubdirs') }}
           </div>
           <template v-else>
             <button
@@ -238,14 +242,14 @@ watch(
         <div v-if="error" class="inline-banner" role="alert">{{ error }}</div>
 
         <div class="modal-actions">
-          <button type="button" class="btn btn-ghost" @click="emit('close')">取消</button>
+          <button type="button" class="btn btn-ghost" @click="emit('close')">{{ t('common.cancel') }}</button>
           <button
             type="button"
             class="btn btn-primary"
             :disabled="loading || pathInput.trim() === ''"
             @click="selectCurrent"
           >
-            选择当前目录
+            {{ t('common.selectCurrentDir') }}
           </button>
         </div>
       </div>

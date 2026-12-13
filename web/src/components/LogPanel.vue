@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import type { LogEntry } from '../api/types'
 import { normalizeLogLevel } from '../utils/format'
+import { t } from '../i18n'
 
 const props = withDefaults(
   defineProps<{
@@ -11,11 +12,15 @@ const props = withDefaults(
     showPause?: boolean
   }>(),
   {
-    emptyText: '暂无日志',
+    emptyText: '',
     fill: false,
     showPause: true,
   },
 )
+
+// 空态文案：调用方未显式传入时用字典兜底，随语言切换即时更新。
+const resolvedEmptyText = computed(() => props.emptyText !== '' ? props.emptyText : t('log.empty'))
+const pauseText = computed(() => paused.value ? t('log.resumeScroll') : t('log.pauseScroll'))
 
 const PAUSE_STORAGE_KEY = 'autobackup.logs.paused'
 const SCROLL_STORAGE_KEY = 'autobackup.logs.scrollTop'
@@ -205,7 +210,7 @@ defineExpose({
         :aria-pressed="paused"
         @click="togglePause"
       >
-        {{ paused ? '继续滚动' : '暂停滚动' }}
+        {{ pauseText }}
       </button>
       <slot name="actions"></slot>
     </div>
@@ -234,6 +239,6 @@ defineExpose({
         <span class="log-msg">{{ item.entry.msg }}</span>
       </div>
     </div>
-    <div v-if="visibleEntries.length === 0" class="empty log-empty">{{ emptyText }}</div>
+    <div v-if="visibleEntries.length === 0" class="empty log-empty">{{ resolvedEmptyText }}</div>
   </div>
 </template>

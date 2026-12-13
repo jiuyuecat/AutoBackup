@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../i18n'
 import type { FieldErrors, TaskForm } from './form'
 import { ALL_DAYS, addScheduleTime, isValidClockTime, removeScheduleTime } from './form'
 
@@ -7,14 +8,14 @@ defineProps<{
   errors: FieldErrors
 }>()
 
-const DAY_LABELS: Record<string, string> = {
-  '1': '周一',
-  '2': '周二',
-  '3': '周三',
-  '4': '周四',
-  '5': '周五',
-  '6': '周六',
-  '7': '周日',
+const DAY_KEYS: Record<string, string> = {
+  '1': 'wizard.day1',
+  '2': 'wizard.day2',
+  '3': 'wizard.day3',
+  '4': 'wizard.day4',
+  '5': 'wizard.day5',
+  '6': 'wizard.day6',
+  '7': 'wizard.day7',
 }
 
 function canAddTime(form: TaskForm): boolean {
@@ -40,22 +41,22 @@ function selectWorkdays(form: TaskForm): void {
 <template>
   <div class="step-body">
     <div class="field">
-      <span class="field-label">计划类型</span>
+      <span class="field-label">{{ t('wizard.scheduleType') }}</span>
       <div class="radio-cards">
         <label class="radio-card" :class="{ active: form.schedule_mode === 'fixed' }">
           <input v-model="form.schedule_mode" type="radio" value="fixed" name="schedule-mode" />
-          <span class="radio-title">固定时间</span>
+          <span class="radio-title">{{ t('wizard.scheduleFixed') }}</span>
         </label>
         <label class="radio-card" :class="{ active: form.schedule_mode === 'interval' }">
           <input v-model="form.schedule_mode" type="radio" value="interval" name="schedule-mode" />
-          <span class="radio-title">间隔运行</span>
+          <span class="radio-title">{{ t('wizard.scheduleInterval') }}</span>
         </label>
       </div>
     </div>
 
     <div v-if="form.schedule_mode === 'fixed'" class="form-grid">
       <div class="field" :class="{ invalid: errors.schedule }">
-        <label class="field-label" for="field-schedule">运行时间（可添加多个）</label>
+        <label class="field-label" for="field-schedule">{{ t('wizard.runTimes') }}</label>
         <div class="chip-input">
           <input
             id="field-schedule"
@@ -71,7 +72,7 @@ function selectWorkdays(form: TaskForm): void {
             :disabled="!canAddTime(form)"
             @click="addScheduleTime(form)"
           >
-            添加时间
+            {{ t('wizard.addTime') }}
           </button>
         </div>
         <div v-if="form.schedule_times.length" class="chips">
@@ -80,7 +81,7 @@ function selectWorkdays(form: TaskForm): void {
             <button
               type="button"
               class="chip-remove"
-              :aria-label="`删除时间 ${time}`"
+              :aria-label="t('wizard.removeTime', { time })"
               @click="removeScheduleTime(form, time)"
             >
               ×
@@ -93,7 +94,7 @@ function selectWorkdays(form: TaskForm): void {
 
     <div v-else class="form-grid">
       <div class="field" :class="{ invalid: errors.schedule }">
-        <label class="field-label" for="field-schedule">运行间隔</label>
+        <label class="field-label" for="field-schedule">{{ t('wizard.interval') }}</label>
         <div class="inline-fields">
           <input
             id="field-schedule"
@@ -105,9 +106,9 @@ function selectWorkdays(form: TaskForm): void {
             :aria-invalid="Boolean(errors.schedule)"
           />
           <select v-model="form.interval_unit" class="text-input">
-            <option value="m">分钟</option>
-            <option value="h">小时</option>
-            <option value="d">天</option>
+            <option value="m">{{ t('wizard.unitMinutes') }}</option>
+            <option value="h">{{ t('wizard.unitHours') }}</option>
+            <option value="d">{{ t('wizard.unitDays') }}</option>
           </select>
         </div>
         <div v-if="errors.schedule" class="field-error">{{ errors.schedule }}</div>
@@ -116,10 +117,10 @@ function selectWorkdays(form: TaskForm): void {
 
     <div class="field" :class="{ invalid: errors.schedule_days }">
       <div class="field-head">
-        <span class="field-label">星期过滤</span>
+        <span class="field-label">{{ t('wizard.weekdayFilter') }}</span>
         <div class="day-shortcuts">
-          <button type="button" class="link-btn" @click="selectAll(form)">每天</button>
-          <button type="button" class="link-btn" @click="selectWorkdays(form)">工作日</button>
+          <button type="button" class="link-btn" @click="selectAll(form)">{{ t('wizard.everyDay') }}</button>
+          <button type="button" class="link-btn" @click="selectWorkdays(form)">{{ t('wizard.workdays') }}</button>
         </div>
       </div>
       <div class="day-row">
@@ -132,7 +133,7 @@ function selectWorkdays(form: TaskForm): void {
           :disabled="form.schedule_mode !== 'fixed'"
           @click="toggleDay(form, day)"
         >
-          {{ DAY_LABELS[day] }}
+          {{ t(DAY_KEYS[day]) }}
         </button>
       </div>
       <div v-if="errors.schedule_days" class="field-error">{{ errors.schedule_days }}</div>

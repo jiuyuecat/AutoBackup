@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { t } from '../i18n'
 
 const props = withDefaults(
   defineProps<{
@@ -11,7 +12,7 @@ const props = withDefaults(
   }>(),
   {
     inputId: 'pattern-input',
-    placeholder: '输入正则表达式后按 Enter 添加',
+    placeholder: '',
     errors: () => ({}),
   },
 )
@@ -51,17 +52,17 @@ function onKeydown(event: KeyboardEvent): void {
         v-model="draft"
         type="text"
         class="text-input"
-        :placeholder="placeholder"
+        :placeholder="placeholder || t('common.patternPlaceholder')"
         @keydown="onKeydown"
       />
       <slot name="actions" />
       <button
         type="button"
         class="btn btn-ghost"
-        :aria-label="`添加${label}规则`"
+        :aria-label="t('common.addRule', { label })"
         @click="add"
       >
-        添加
+        {{ t('common.add') }}
       </button>
     </div>
     <div v-if="modelValue.length" class="chips">
@@ -70,7 +71,7 @@ function onKeydown(event: KeyboardEvent): void {
         <button
           type="button"
           class="chip-remove"
-          :aria-label="`删除规则 ${pattern}`"
+          :aria-label="t('common.removeRule', { pattern })"
           @click="remove(index)"
         >
           ×
@@ -78,7 +79,7 @@ function onKeydown(event: KeyboardEvent): void {
       </span>
     </div>
     <div v-for="(message, index) in errors" :key="index" class="field-error">
-      第 {{ Number(index) + 1 }} 条：{{ message }}
+      {{ t('common.errorItem', { index: Number(index) + 1, message }) }}
     </div>
   </div>
 </template>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { Banner } from '../stores/app'
+import { t } from '../i18n'
 
 defineProps<{ banner: Banner }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
@@ -13,8 +14,8 @@ const emit = defineEmits<{ (e: 'close'): void }>()
         <li v-for="(detail, index) in banner.details" :key="index">{{ detail }}</li>
       </ul>
     </div>
-    <button type="button" class="banner-close" aria-label="关闭提示" @click="emit('close')">
-      关闭
+    <button type="button" class="banner-close" :aria-label="t('common.closeBanner')" @click="emit('close')">
+      {{ t('common.close') }}
     </button>
   </div>
 </template>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useDialogFocus } from '../composables/useDialogFocus'
+import { t } from '../i18n'
 
 const props = withDefaults(
   defineProps<{
@@ -13,12 +14,16 @@ const props = withDefaults(
     busy?: boolean
   }>(),
   {
-    confirmText: '确定',
-    cancelText: '取消',
+    confirmText: '',
+    cancelText: '',
     danger: false,
     busy: false,
   },
 )
+
+// 默认按钮文案走字典，且随语言切换实时更新；调用方显式传入时以其为准。
+const resolvedConfirmText = computed(() => props.confirmText || t('common.confirm'))
+const resolvedCancelText = computed(() => props.cancelText || t('common.cancel'))
 
 const emit = defineEmits<{
   (e: 'confirm'): void
@@ -59,7 +64,7 @@ useDialogFocus({
           <slot></slot>
           <div class="modal-actions">
             <button type="button" class="btn btn-ghost" :disabled="busy" @click="requestCancel">
-              {{ cancelText }}
+              {{ resolvedCancelText }}
             </button>
             <button
               type="button"
@@ -69,7 +74,7 @@ useDialogFocus({
               :disabled="busy"
               @click="emit('confirm')"
             >
-              {{ busy ? '处理中…' : confirmText }}
+              {{ busy ? t('common.processing') : resolvedConfirmText }}
             </button>
           </div>
         </div>

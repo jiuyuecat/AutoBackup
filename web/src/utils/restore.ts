@@ -1,5 +1,6 @@
 // 恢复页面的纯函数：路径校验、版本展示、状态文案。组件只负责渲染。
 import type { RestoreConflict, RestoreEntryType, RestoreVersion } from '../api/types'
+import { locale, t } from '../i18n'
 import { formatBytes, formatDateTime } from './format'
 
 /**
@@ -21,37 +22,43 @@ export function versionKeyOf(version: RestoreVersion): string {
 
 export function versionTitle(version: RestoreVersion): string {
   if (version.kind === 'full') return version.name
-  return version.display || version.timestamp || `版本 ${version.id}`
+  return version.display || version.timestamp || t('restore.versionFallback', { id: version.id })
 }
 
 export function versionMeta(version: RestoreVersion): string {
   if (version.kind === 'full') {
     return `${formatBytes(version.size)} · ${formatDateTime(version.mtime)}`
   }
-  const parts = [`${version.file_count} 个文件`, formatBytes(version.total_size)]
-  if (version.source_os !== '') parts.push(`来源 ${version.source_os}`)
+  const parts = [
+    t('restore.versionMeta.files', { count: version.file_count }),
+    formatBytes(version.total_size),
+  ]
+  if (version.source_os !== '') {
+    parts.push(t('restore.versionMeta.source', { os: version.source_os }))
+  }
   return parts.join(' · ')
 }
 
-const CONFLICT_LABELS: Record<RestoreConflict, string> = {
-  overwrite: '覆盖同名文件',
-  skip: '跳过已存在文件',
-  rename: '重命名新文件',
+const CONFLICT_KEYS: Record<RestoreConflict, string> = {
+  overwrite: 'restore.conflict.overwrite',
+  skip: 'restore.conflict.skip',
+  rename: 'restore.conflict.rename',
 }
 
 export function conflictLabel(conflict: RestoreConflict): string {
-  return CONFLICT_LABELS[conflict] ?? conflict
+  const key = CONFLICT_KEYS[conflict]
+  return key === undefined ? conflict : t(key)
 }
 
-const ENTRY_TYPE_LABELS: Record<RestoreEntryType, string> = {
-  file: '文件',
-  dir: '目录',
-  symlink: '链接',
+const ENTRY_TYPE_KEYS: Record<RestoreEntryType, string> = {
+  file: 'restore.entryType.file',
+  dir: 'restore.entryType.dir',
+  symlink: 'restore.entryType.symlink',
 }
 
 export function entryTypeLabel(type: RestoreEntryType | string): string {
-  const key = type as RestoreEntryType
-  return ENTRY_TYPE_LABELS[key] ?? String(type)
+  const key = ENTRY_TYPE_KEYS[type as RestoreEntryType]
+  return key === undefined ? String(type) : t(key)
 }
 
 /** 索引库/zip 条目使用纳秒时间戳；无效值显示占位符。 */
@@ -60,7 +67,7 @@ export function formatTimeNs(value: number | null | undefined): string {
   if (!Number.isFinite(ns) || ns <= 0) return '—'
   const date = new Date(ns / 1e6)
   if (Number.isNaN(date.getTime())) return '—'
-  return date.toLocaleString('zh-CN', { hour12: false })
+  return date.toLocaleString(locale.value === 'zh-CN' ? 'zh-CN' : 'en-US', { hour12: false })
 }
 
 export function isTerminalJobStatus(status: string): boolean {

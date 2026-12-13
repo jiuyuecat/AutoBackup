@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import AppIcon from '../AppIcon.vue'
+import { t } from '../../i18n'
 import type { FieldErrors, TaskForm } from './form'
 
 defineProps<{
@@ -13,7 +14,7 @@ defineProps<{
   <div class="step-body">
     <div class="field" :class="{ invalid: errors.name }">
       <label class="field-label field-label-strong" for="field-name">
-        备份名称（可随时修改） <span class="required-mark">*</span>
+        {{ t('wizard.nameLabel') }} <span class="required-mark">*</span>
       </label>
       <input
         id="field-name"
@@ -21,7 +22,7 @@ defineProps<{
         type="text"
         class="text-input"
         maxlength="100"
-        placeholder="你的任务名称，例如：任务1"
+        :placeholder="t('wizard.namePlaceholder')"
         :aria-invalid="Boolean(errors.name)"
       />
       <div v-if="errors.name" class="field-error">{{ errors.name }}</div>
@@ -29,7 +30,7 @@ defineProps<{
 
     <div class="field" :class="{ invalid: errors.id }">
       <label class="field-label field-label-strong" for="field-id">
-        任务ID（字母、数字、下划线、点和短横线，1-64 位） <span class="required-mark">*</span>
+        {{ t('wizard.idLabel') }} <span class="required-mark">*</span>
       </label>
       <input
         id="field-id"
@@ -38,32 +39,32 @@ defineProps<{
         class="text-input"
         :disabled="isEdit"
         maxlength="64"
-        placeholder="你的任务ID，例如：server"
+        :placeholder="t('wizard.idPlaceholder')"
         :aria-invalid="Boolean(errors.id)"
       />
       <div v-if="errors.id" class="field-error">{{ errors.id }}</div>
     </div>
 
     <div class="field">
-      <span class="field-label field-label-strong">备份类型</span>
+      <span class="field-label field-label-strong">{{ t('wizard.backupType') }}</span>
       <div
         class="radio-cards radio-cards-task-type"
         :class="{ 'is-incremental': form.type === 'incremental' }"
         role="radiogroup"
-        aria-label="备份类型"
+        :aria-label="t('wizard.backupType')"
       >
         <span class="task-type-thumb" aria-hidden="true"></span>
         <label class="radio-card" :class="{ active: form.type === 'full' }">
           <input v-model="form.type" type="radio" value="full" name="task-type" />
-          <span class="radio-title">全量备份</span>
-          <span class="radio-info" title="每次运行都完整打包源目录">
+          <span class="radio-title">{{ t('wizard.typeFull') }}</span>
+          <span class="radio-info" :title="t('wizard.typeFullHint')">
             <AppIcon name="info" :size="15" />
           </span>
         </label>
         <label class="radio-card" :class="{ active: form.type === 'incremental' }">
           <input v-model="form.type" type="radio" value="incremental" name="task-type" />
-          <span class="radio-title">增量备份</span>
-          <span class="radio-info" title="首次全量，之后只备份变化的块">
+          <span class="radio-title">{{ t('wizard.typeIncremental') }}</span>
+          <span class="radio-info" :title="t('wizard.typeIncrementalHint')">
             <AppIcon name="info" :size="15" />
           </span>
         </label>
@@ -74,7 +75,7 @@ defineProps<{
     <div class="field">
       <label class="check-row" for="field-enabled">
         <input id="field-enabled" v-model="form.enabled" type="checkbox" />
-        <span>启用任务</span>
+        <span>{{ t('wizard.enableTask') }}</span>
       </label>
     </div>
   </div>

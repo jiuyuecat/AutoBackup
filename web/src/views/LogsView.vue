@@ -5,6 +5,7 @@ import AppIcon from '../components/AppIcon.vue'
 import LogPanel from '../components/LogPanel.vue'
 import { fetchLogs } from '../api/client'
 import type { LogEntry } from '../api/types'
+import { t } from '../i18n'
 import { normalizeLogLevel } from '../utils/format'
 import { messageOf, useAppStore } from '../stores/app'
 
@@ -35,13 +36,13 @@ let generation = 0
 // 已请求的历史条数（服务端 offset 语义：0 为最新）。
 let loadedOffset = 0
 
-const LEVELS = [
-  { value: '', label: '全部级别' },
-  { value: 'trace', label: 'TRACE' },
-  { value: 'debug', label: 'DEBUG' },
-  { value: 'info', label: 'INFO' },
-  { value: 'warn', label: 'WARN' },
-  { value: 'error', label: 'ERROR' },
+const LEVELS: { value: string; labelKey: string; label: string }[] = [
+  { value: '', labelKey: 'logs.allLevels', label: '' },
+  { value: 'trace', labelKey: '', label: 'TRACE' },
+  { value: 'debug', labelKey: '', label: 'DEBUG' },
+  { value: 'info', labelKey: '', label: 'INFO' },
+  { value: 'warn', labelKey: '', label: 'WARN' },
+  { value: 'error', labelKey: '', label: 'ERROR' },
 ]
 
 const taskOptions = computed(() => {
@@ -102,10 +103,10 @@ const liveVisible = computed(() => {
 const mergedEntries = computed(() => [...filteredHistory.value, ...liveVisible.value])
 
 const emptyText = computed(() => {
-  if (loadingHistory.value) return '正在加载历史日志…'
-  if (historyError.value !== '') return '历史日志加载失败，请重试'
-  if (taskFilter.value !== '' || levelFilter.value !== '') return '当前筛选条件下没有日志'
-  return '暂无日志'
+  if (loadingHistory.value) return t('logs.loadingHistory')
+  if (historyError.value !== '') return t('logs.historyFailed')
+  if (taskFilter.value !== '' || levelFilter.value !== '') return t('logs.noFiltered')
+  return t('logs.noLogs')
 })
 
 function queryFor(offset: number): { task?: string; level?: string; limit: number; offset: number } {
@@ -206,16 +207,16 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="logs-page">
-    <section class="card logs-card" aria-label="日志">
+    <section class="card logs-card" :aria-label="t('logs.title')">
       <div v-if="historyError" class="inline-banner" role="alert">
-        历史日志加载失败：{{ historyError }}
+        {{ t('logs.historyError', { error: historyError }) }}
         <button
           type="button"
           class="link-btn"
           :disabled="loadingHistory"
           @click="reloadHistory"
         >
-          {{ loadingHistory ? '重试中…' : '重试' }}
+          {{ loadingHistory ? t('common.retrying') : t('common.retry') }}
         </button>
       </div>
       <LogPanel
@@ -227,11 +228,11 @@ onBeforeUnmount(() => {
         <template #filters>
           <div class="logs-filterbar">
             <label class="logs-filter">
-              <span class="logs-filter-label">任务</span>
+              <span class="logs-filter-label">{{ t('logs.taskFilter') }}</span>
               <select v-model="taskFilter" class="text-input logs-select">
-                <option value="">全部任务</option>
+                <option value="">{{ t('logs.allTasks') }}</option>
                 <option v-if="taskFilterMissing" :value="taskFilter">
-                  任务 {{ taskFilter }}（未在列表中）
+                  {{ t('logs.missingTask', { id: taskFilter }) }}
                 </option>
                 <option v-for="task in taskOptions" :key="task.id" :value="task.id">
                   {{ task.name }}（{{ task.id }}）
@@ -239,16 +240,16 @@ onBeforeUnmount(() => {
               </select>
             </label>
             <label class="logs-filter">
-              <span class="logs-filter-label">级别</span>
+              <span class="logs-filter-label">{{ t('logs.levelFilter') }}</span>
               <select v-model="levelFilter" class="text-input logs-select logs-select-level">
                 <option v-for="level in LEVELS" :key="level.value" :value="level.value">
-                  {{ level.label }}
+                  {{ level.labelKey ? t(level.labelKey) : level.label }}
                 </option>
               </select>
             </label>
           </div>
           <p v-if="historyLimited" class="hint logs-history-limit">
-            仅保留最近 {{ MAX_HISTORY }} 条历史日志
+            {{ t('logs.historyLimit', { count: MAX_HISTORY }) }}
           </p>
         </template>
 
@@ -260,7 +261,7 @@ onBeforeUnmount(() => {
             @click="reloadHistory()"
           >
             <AppIcon name="refresh" :size="12" :class="{ 'icon-busy': loadingHistory }" />
-            {{ loadingHistory ? '加载中…' : '刷新历史' }}
+            {{ loadingHistory ? t('logs.loading') : t('logs.refreshHistory') }}
           </button>
           <button
             v-if="hasMore"
@@ -270,7 +271,7 @@ onBeforeUnmount(() => {
             @click="loadMore()"
           >
             <AppIcon name="download" :size="12" />
-            {{ loadingMore ? '加载中…' : '加载更多' }}
+            {{ loadingMore ? t('logs.loading') : t('logs.loadMore') }}
           </button>
         </template>
       </LogPanel>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../i18n'
 import type { FieldErrors, TaskForm } from './form'
 
 defineProps<{
@@ -13,13 +14,13 @@ defineProps<{
       <div class="field">
         <label class="check-row" for="field-auto_delete">
           <input id="field-auto_delete" v-model="form.auto_delete" type="checkbox" />
-          <span>自动删除旧备份</span>
+          <span>{{ t('wizard.autoDelete') }}</span>
         </label>
       </div>
 
       <div class="form-grid">
         <div class="field" :class="{ invalid: errors.keep_count }">
-          <label class="field-label" for="field-keep_count">保留份数</label>
+          <label class="field-label" for="field-keep_count">{{ t('wizard.keepCount') }}</label>
           <input
             id="field-keep_count"
             v-model.number="form.keep_count"
@@ -32,7 +33,7 @@ defineProps<{
           />
           <div v-if="errors.keep_count" class="field-error">{{ errors.keep_count }}</div>
           <div v-else-if="!form.auto_delete" class="hint">
-            启用“自动删除旧备份”后生效。
+            {{ t('wizard.autoDeleteHint') }}
           </div>
         </div>
       </div>
@@ -41,7 +42,7 @@ defineProps<{
     <template v-else>
       <div class="form-grid">
         <div class="field" :class="{ invalid: errors.keep_versions }">
-          <label class="field-label" for="field-keep_versions">保留版本数（0表示不限）</label>
+          <label class="field-label" for="field-keep_versions">{{ t('wizard.keepVersions') }}</label>
           <input
             id="field-keep_versions"
             v-model.number="form.keep_versions"
@@ -55,13 +56,13 @@ defineProps<{
         </div>
 
         <div class="field" :class="{ invalid: errors.keep_time }">
-          <label class="field-label" for="field-keep_time">保留时间（留空表示不限）</label>
+          <label class="field-label" for="field-keep_time">{{ t('wizard.keepTime') }}</label>
           <input
             id="field-keep_time"
             v-model="form.keep_time"
             type="text"
             class="text-input"
-            placeholder="例如 30d、12h、60m"
+            :placeholder="t('wizard.keepTimePlaceholder')"
             :aria-invalid="Boolean(errors.keep_time)"
           />
           <div v-if="errors.keep_time" class="field-error">{{ errors.keep_time }}</div>

@@ -1,6 +1,7 @@
 import { reactive } from 'vue'
 import { ApiError, fetchState, listTasks, normalizeSnapshot } from '../api/client'
 import type { StateSnapshot, TaskDTO } from '../api/types'
+import { t } from '../i18n'
 
 export type BannerKind = 'info' | 'success' | 'warning' | 'error'
 
@@ -35,13 +36,22 @@ function emptySnapshot(): StateSnapshot {
   }
 }
 
+/** App.vue 取到真实版本号后写入；为空时由 version 访问器按当前语言返回占位文案。 */
+let versionValue = ''
+
 const state = reactive<AppState>({
   tasks: [],
   tasksLoading: false,
   tasksError: '',
   snapshot: emptySnapshot(),
   connection: 'connecting',
-  version: '读取中…',
+  // 用访问器而不是模块初始化时调用 t()，使占位文案随语言切换即时更新。
+  get version(): string {
+    return versionValue === '' ? t('misc.versionLoading') : versionValue
+  },
+  set version(value: string) {
+    versionValue = value
+  },
   banner: null,
 })
 
@@ -65,7 +75,7 @@ export function useAppStore(): AppState {
 export function messageOf(err: unknown): string {
   if (err instanceof ApiError) return err.message
   if (err instanceof Error && err.message !== '') return err.message
-  return '操作失败，请稍后重试。'
+  return t('misc.operationFailed')
 }
 
 export function setBanner(kind: BannerKind, text: string, details?: string[]): void {

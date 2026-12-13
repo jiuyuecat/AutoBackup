@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useAppStore } from '../stores/app'
+import { t } from '../i18n'
 
 const store = useAppStore()
 const visible = computed(() => store.connection === 'offline')
@@ -9,8 +10,8 @@ const visible = computed(() => store.connection === 'offline')
 <template>
   <!-- 断线只做顶部横幅提示：不阻塞页面操作，也不遮挡通知区。 -->
   <div v-if="visible" class="reconnect-banner" role="status" aria-live="polite">
-    <strong>重新连接中...</strong>
-    <span>与服务器的连接已丢失，正在自动重连；恢复后页面会自动继续。</span>
+    <strong>{{ t('common.reconnecting') }}</strong>
+    <span>{{ t('common.reconnectLost') }}</span>
   </div>
 </template>
 

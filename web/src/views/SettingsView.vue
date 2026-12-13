@@ -11,6 +11,7 @@ import {
   updateSettings,
 } from '../api/client'
 import type { ConfigImportResult, UpdateCheckResult, UpdateSource } from '../api/types'
+import { locale, setLocale, t, type Locale } from '../i18n'
 import { messageOf, refreshTasks, useAppStore } from '../stores/app'
 
 interface SettingsForm {
@@ -27,12 +28,17 @@ interface ViewBanner {
 }
 
 const LOG_LEVELS = [
-  { value: 'trace', label: 'trace · 最详细' },
-  { value: 'debug', label: 'debug · 调试' },
-  { value: 'info', label: 'info · 默认' },
-  { value: 'warn', label: 'warn · 警告' },
-  { value: 'error', label: 'error · 仅错误' },
+  { value: 'trace', labelKey: 'settings.logTrace' },
+  { value: 'debug', labelKey: 'settings.logDebug' },
+  { value: 'info', labelKey: 'settings.logInfo' },
+  { value: 'warn', labelKey: 'settings.logWarn' },
+  { value: 'error', labelKey: 'settings.logError' },
 ]
+
+/** 语言切换只改本地偏好，立即生效，不进 SQLite。 */
+function onLocaleChange(event: Event): void {
+  setLocale((event.target as HTMLSelectElement).value as Locale)
+}
 
 const form = reactive<SettingsForm>({
   host: '::',
@@ -71,7 +77,7 @@ const updateActionError = ref('')
 
 /** 优先用更新接口返回的当前版本；未检查时回落到侧栏使用的 /api/version。 */
 const currentVersionText = computed(
-  () => updateResult.value?.current_version || store.version || '未知',
+  () => updateResult.value?.current_version || store.version || t('settings.unknownVersion'),
 )
 
 /** 测试版开关即时保存中，避免加载/回填时误触发。 */
@@ -94,10 +100,10 @@ async function onPrereleaseChange(event: Event): Promise<void> {
     // 保存成功后自动重新检查，用户无需再点检查按钮。
     await checkForUpdate()
     if (result.restartRequired) {
-      banner.value = { kind: 'info', text: '接收测试版更新已保存。' }
+      banner.value = { kind: 'info', text: t('settings.prereleaseSaved') }
     }
   } catch (err) {
-    updateError.value = `保存测试版设置失败：${messageOf(err)}`
+    updateError.value = t('settings.prereleaseSaveFailed', { error: messageOf(err) })
   } finally {
     prereleaseSaving.value = false
   }
@@ -163,11 +169,11 @@ async function load(): Promise<void> {
 
 function validateForm(): string {
   const host = form.host.trim()
-  if (host === '') return '监听地址不能为空。'
-  if (/[\s/\\]/.test(host)) return '监听地址不能包含空格或斜杠。'
+  if (host === '') return t('settings.hostRequired')
+  if (/[\s/\\]/.test(host)) return t('settings.hostInvalid')
   const port = Number(form.port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return '端口必须是 1-65535 的整数。'
+    return t('settings.portInvalid')
   }
   return ''
 }
@@ -180,7 +186,7 @@ async function save(): Promise<void> {
     return
   }
   if (!dirty.value) {
-    banner.value = { kind: 'info', text: '没有需要保存的更改。' }
+    banner.value = { kind: 'info', text: t('settings.noChanges') }
     return
   }
 
@@ -194,11 +200,11 @@ async function save(): Promise<void> {
     banner.value = result.restartRequired
       ? {
           kind: 'success',
-          text: '设置已保存。部分设置需重启 AutoBackup 后生效。',
+          text: t('settings.savedRestart'),
         }
-      : { kind: 'success', text: '设置已保存。' }
+      : { kind: 'success', text: t('settings.saved') }
   } catch (err) {
-    banner.value = { kind: 'error', text: `保存设置失败：${messageOf(err)}` }
+    banner.value = { kind: 'error', text: t('settings.saveFailed', { error: messageOf(err) }) }
   } finally {
     saving.value = false
   }
@@ -220,10 +226,10 @@ async function downloadConfig(): Promise<void> {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     banner.value = {
       kind: 'success',
-      text: '任务配置已导出为 autobackup-tasks.yaml。',
+      text: t('settings.exported'),
     }
   } catch (err) {
-    banner.value = { kind: 'error', text: `导出失败：${messageOf(err)}` }
+    banner.value = { kind: 'error', text: t('settings.exportFailed', { error: messageOf(err) }) }
   } finally {
     exporting.value = false
   }
@@ -240,7 +246,7 @@ async function onImportFile(event: Event): Promise<void> {
   target.value = ''
   if (file === undefined) return
   if (file.size > 1024 * 1024) {
-    importError.value = '文件超过 1MB 上限，请拆分后导入。'
+    importError.value = t('settings.fileTooLarge')
     return
   }
   try {
@@ -248,7 +254,7 @@ async function onImportFile(event: Event): Promise<void> {
     importError.value = ''
     importResult.value = null
   } catch {
-    importError.value = '读取文件失败。'
+    importError.value = t('settings.readFileFailed')
   }
 }
 
@@ -256,11 +262,11 @@ async function runImport(): Promise<void> {
   if (importing.value) return
   const text = importText.value
   if (text.trim() === '') {
-    importError.value = '请粘贴 YAML 内容或选择文件。'
+    importError.value = t('settings.importEmpty')
     return
   }
   if (new Blob([text]).size > 1024 * 1024) {
-    importError.value = '内容超过 1MB 上限，请拆分后导入。'
+    importError.value = t('settings.contentTooLarge')
     return
   }
 
@@ -276,17 +282,20 @@ async function runImport(): Promise<void> {
     if (result.errors.length === 0) {
       banner.value = {
         kind: 'success',
-        text: `导入完成：新建 ${created} 个、更新 ${updated} 个任务。`,
+        text: t('settings.importDone', { created, updated }),
       }
     } else {
       banner.value = {
         kind: 'error',
-        text: `导入完成，但有 ${result.errors.length} 个任务失败；成功 ${result.imported.length} 个。`,
+        text: t('settings.importDoneWithErrors', {
+          failed: result.errors.length,
+          success: result.imported.length,
+        }),
       }
     }
     void refreshTasks()
   } catch (err) {
-    importError.value = `导入失败：${messageOf(err)}`
+    importError.value = t('settings.importFailed', { error: messageOf(err) })
   } finally {
     importing.value = false
   }
@@ -301,7 +310,7 @@ function clearImport(): void {
 /** 版本号统一展示为 v 前缀；空值给中文兜底。 */
 function displayVersion(version: string): string {
   const text = version.trim()
-  if (text === '') return '未知版本'
+  if (text === '') return t('settings.unknownVersion')
   return /^v/i.test(text) ? text : `v${text}`
 }
 
@@ -311,7 +320,7 @@ function formatPublishedAt(value: string): string {
   if (text === '') return ''
   const date = new Date(text)
   if (Number.isNaN(date.getTime())) return text
-  return date.toLocaleString('zh-CN', { hour12: false })
+  return date.toLocaleString(locale.value, { hour12: false })
 }
 
 async function checkForUpdate(): Promise<void> {
@@ -327,7 +336,7 @@ async function checkForUpdate(): Promise<void> {
   try {
     const result = await checkUpdate()
     if (form.updatePrerelease !== requestedPrerelease) {
-      updateStaleHint.value = '设置已更改，请重新检查'
+      updateStaleHint.value = t('settings.staleHint')
       return
     }
     updateResult.value = result
@@ -365,19 +374,23 @@ async function runApplyUpdate(): Promise<void> {
     } else if (result.stage === 'restarting') {
       updateActionResult.value = {
         kind: 'success',
-        text: `新版本${actionVersionText(result.latest_version)}已下载，正在重启 AutoBackup…`,
+        text: t('settings.updateRestarting', {
+          version: actionVersionText(result.latest_version),
+        }),
       }
     } else {
       updateActionResult.value = {
         kind: 'success',
-        text: `新版本${actionVersionText(result.latest_version)}已下载，重启后生效。`,
+        text: t('settings.updateReady', {
+          version: actionVersionText(result.latest_version),
+        }),
       }
     }
   } catch (err) {
     if (isPermissionFailure(err)) {
-      updateActionError.value = `自动更新失败：${messageOf(err)} 可点击“下载新版本”保存安装包，手动替换并重启。`
+      updateActionError.value = t('settings.applyPermissionFailed', { error: messageOf(err) })
     } else {
-      updateActionError.value = `自动更新失败：${messageOf(err)}`
+      updateActionError.value = t('settings.applyFailed', { error: messageOf(err) })
     }
   } finally {
     updateApplying.value = false
@@ -398,11 +411,11 @@ async function runDownloadUpdate(): Promise<void> {
       kind: 'info',
       text:
         path === ''
-          ? `新版本 ${versionText} 已下载，请手动替换并重启。`
-          : `已下载到：${path}，请手动替换并重启（版本 ${versionText}）。`,
+          ? t('settings.downloaded', { version: versionText })
+          : t('settings.downloadedTo', { path, version: versionText }),
     }
   } catch (err) {
-    updateActionError.value = `下载新版本失败：${messageOf(err)}`
+    updateActionError.value = t('settings.downloadFailed', { error: messageOf(err) })
   } finally {
     updateDownloading.value = false
   }
@@ -416,7 +429,7 @@ onMounted(() => {
 <template>
   <Teleport to="#app-header-actions">
     <button type="button" class="btn btn-ghost" :disabled="loading || saving" @click="load">
-      重置
+      {{ t('common.reset') }}
     </button>
     <button
       type="button"
@@ -424,32 +437,50 @@ onMounted(() => {
       :disabled="loading || saving || loadError !== '' || !dirty"
       @click="save"
     >
-      {{ saving ? '保存中…' : '保存设置' }}
+      {{ saving ? t('common.saving') : t('settings.saveSettings') }}
     </button>
   </Teleport>
 
   <div class="settings-page">
     <div v-if="loadError" class="inline-banner settings-load-error" role="alert">
       <span>
-        设置加载失败：{{ loadError }}。当前表单显示的不是服务端实际配置，保存已禁用。
+        {{ t('settings.loadFailed', { error: loadError }) }}
       </span>
       <button type="button" class="link-btn" :disabled="loading" @click="load">
-        {{ loading ? '重试中…' : '重试' }}
+        {{ loading ? t('common.retrying') : t('common.retry') }}
       </button>
     </div>
 
     <div v-if="banner" class="banner" :class="`banner-${banner.kind}`" role="status">
       <span class="banner-text">{{ banner.text }}</span>
-      <button type="button" class="banner-close" aria-label="关闭提示" @click="banner = null">
+      <button type="button" class="banner-close" :aria-label="t('settings.dismissBanner')" @click="banner = null">
         ×
       </button>
     </div>
 
     <div class="settings-sections">
+      <section id="settings-language" class="card settings-card settings-language-card">
+        <h2>{{ t('settings.language') }}</h2>
+        <div class="form-grid">
+          <div class="field">
+            <select
+              id="settings-locale"
+              class="text-input"
+              :value="locale"
+              @change="onLocaleChange"
+            >
+              <option value="zh-CN">{{ t('settings.languageZh') }}</option>
+              <option value="en">{{ t('settings.languageEn') }}</option>
+            </select>
+            <div class="hint">{{ t('settings.languageHint') }}</div>
+          </div>
+        </div>
+      </section>
+
       <section id="settings-web" class="card settings-card">
         <div class="form-grid">
           <div class="field">
-            <label class="field-label" for="settings-host">Web服务监听地址</label>
+            <label class="field-label" for="settings-host">{{ t('settings.webHost') }}</label>
             <input
               id="settings-host"
               v-model="form.host"
@@ -459,11 +490,11 @@ onMounted(() => {
               :disabled="loading || saving || loadError !== ''"
             />
             <div class="hint">
-              :: 同时监听 IPv4 和 IPv6（推荐）；0.0.0.0 仅监听 IPv4。修改后需重启服务生效。
+              {{ t('settings.webHostHint') }}
             </div>
           </div>
           <div class="field">
-            <label class="field-label" for="settings-port">端口</label>
+            <label class="field-label" for="settings-port">{{ t('settings.port') }}</label>
             <input
               id="settings-port"
               v-model.number="form.port"
@@ -480,7 +511,7 @@ onMounted(() => {
       <section id="settings-logs" class="card settings-card settings-log-card">
         <div class="form-grid">
           <div class="field">
-            <label class="field-label" for="settings-log-level">日志级别</label>
+            <label class="field-label" for="settings-log-level">{{ t('settings.logLevel') }}</label>
             <select
               id="settings-log-level"
               v-model="form.logLevel"
@@ -488,7 +519,7 @@ onMounted(() => {
               :disabled="loading || saving || loadError !== ''"
             >
               <option v-for="level in LOG_LEVELS" :key="level.value" :value="level.value">
-                {{ level.label }}
+                {{ t(level.labelKey) }}
               </option>
             </select>
           </div>
@@ -496,7 +527,7 @@ onMounted(() => {
       </section>
 
       <section id="settings-incr" class="card settings-card settings-incr-card">
-        <h2>增量备份</h2>
+        <h2>{{ t('settings.incremental') }}</h2>
         <div class="form-grid">
           <div class="field">
             <label class="check-row" for="settings-incr-seal-async">
@@ -506,11 +537,11 @@ onMounted(() => {
                 type="checkbox"
                 :disabled="loading || saving || loadError !== ''"
               />
-              <span>增量封卷后台写入（仅对新任务有效）</span>
+              <span>{{ t('settings.sealAsync') }}</span>
             </label>
             <div class="hint">
-              关闭后封卷会同步等待磁盘，适合机械盘。<br />
-              开启时后台持续写入，适合固态盘。设置对新任务生效，运行中任务不变。
+              {{ t('settings.sealAsyncHintOff') }}<br />
+              {{ t('settings.sealAsyncHintOn') }}
             </div>
           </div>
         </div>
@@ -518,23 +549,25 @@ onMounted(() => {
 
       <section id="settings-update" class="card settings-card settings-update-card">
         <div class="card-h settings-update-head">
-          <h2>检查更新</h2>
+          <h2>{{ t('settings.checkUpdate') }}</h2>
           <div class="settings-update-actions">
-            <span class="hint">当前版本 {{ currentVersionText }}</span>
+            <span class="hint">{{
+              t('settings.currentVersion', { version: currentVersionText })
+            }}</span>
             <button
               type="button"
               class="btn"
               :disabled="updateChecking"
               @click="checkForUpdate"
             >
-              {{ updateChecking ? '检查中…' : '检查更新' }}
+              {{ updateChecking ? t('settings.checking') : t('settings.checkUpdate') }}
             </button>
           </div>
         </div>
 
         <div class="field settings-update-prerelease">
           <div class="hint">
-            测试版版本号带 -001、-002 这类后缀，仅用于提前验证；默认关闭，正式版用户无需开启。
+            {{ t('settings.prereleaseHint') }}
           </div>
           <label class="check-row" for="settings-update-prerelease">
             <input
@@ -544,15 +577,15 @@ onMounted(() => {
               :disabled="loading || saving || prereleaseSaving || loadError !== ''"
               @change="onPrereleaseChange"
             />
-            <span>接收测试版更新</span>
+            <span>{{ t('settings.prerelease') }}</span>
           </label>
         </div>
 
         <div v-if="updateStaleHint" class="hint" role="status">{{ updateStaleHint }}</div>
 
         <div class="field settings-update-source">
-          <span class="field-label">下载源</span>
-          <div class="update-source-options" role="radiogroup" aria-label="下载源">
+          <span class="field-label">{{ t('settings.updateSource') }}</span>
+          <div class="update-source-options" role="radiogroup" :aria-label="t('settings.updateSource')">
             <label class="check-row" for="settings-update-source-gitee">
               <input
                 id="settings-update-source-gitee"
@@ -562,7 +595,7 @@ onMounted(() => {
                 value="gitee"
                 :disabled="updateApplying || updateDownloading"
               />
-              <span>Gitee（国内）</span>
+              <span>{{ t('settings.gitee') }}</span>
             </label>
             <label class="check-row" for="settings-update-source-github">
               <input
@@ -573,23 +606,23 @@ onMounted(() => {
                 value="github"
                 :disabled="updateApplying || updateDownloading"
               />
-              <span>GitHub（国外）</span>
+              <span>{{ t('settings.github') }}</span>
             </label>
           </div>
-          <div class="hint">国内网络优先选 Gitee；Gitee 不可用时切换到 GitHub。</div>
+          <div class="hint">{{ t('settings.updateSourceHint') }}</div>
         </div>
 
         <div v-if="updateError" class="field-error" role="alert">
-          检查更新失败：{{ updateError }}
+          {{ t('settings.checkFailed', { error: updateError }) }}
         </div>
 
         <div v-else-if="updateResult" class="update-result">
           <template v-if="updateResult.status === 'update_available'">
             <p class="update-title">
-              发现新版本 {{ displayVersion(updateResult.latest_version) }}
+              {{ t('settings.newVersion', { version: displayVersion(updateResult.latest_version) }) }}
             </p>
             <p v-if="formatPublishedAt(updateResult.published_at) !== ''" class="hint">
-              发布时间：{{ formatPublishedAt(updateResult.published_at) }}
+              {{ t('settings.publishedAt', { time: formatPublishedAt(updateResult.published_at) }) }}
             </p>
             <pre
               v-if="updateResult.release_notes.trim() !== ''"
@@ -602,7 +635,7 @@ onMounted(() => {
                 :disabled="updateApplying || updateDownloading"
                 @click="runApplyUpdate"
               >
-                {{ updateApplying ? '自动更新中…' : '自动更新' }}
+                {{ updateApplying ? t('settings.autoUpdating') : t('settings.autoUpdate') }}
               </button>
               <button
                 type="button"
@@ -610,18 +643,22 @@ onMounted(() => {
                 :disabled="updateApplying || updateDownloading"
                 @click="runDownloadUpdate"
               >
-                {{ updateDownloading ? '下载中…' : '下载新版本' }}
+                {{ updateDownloading ? t('settings.downloading') : t('settings.downloadNew') }}
               </button>
             </div>
-            <p class="hint">当前下载源：{{ updateSource === 'gitee' ? 'Gitee（国内）' : 'GitHub（国外）' }}</p>
+            <p class="hint">{{
+              t('settings.currentSource', {
+                source: updateSource === 'gitee' ? t('settings.gitee') : t('settings.github'),
+              })
+            }}</p>
           </template>
           <p v-else-if="updateResult.status === 'up_to_date'" class="update-title">
-            已是最新版本
+            {{ t('settings.upToDate') }}
           </p>
           <p v-else-if="updateResult.status === 'no_releases'" class="update-title">
-            暂无发布版本
+            {{ t('settings.noReleases') }}
           </p>
-          <p v-else class="update-title">开发版本，跳过更新检查</p>
+          <p v-else class="update-title">{{ t('settings.devVersion') }}</p>
         </div>
 
         <div v-if="updateActionError" class="field-error" role="alert">
@@ -639,17 +676,17 @@ onMounted(() => {
 
       <section id="settings-yaml" class="card settings-card settings-yaml-card">
         <div class="card-h settings-yaml-head">
-          <h2>任务配置导入 / 导出</h2>
+          <h2>{{ t('settings.yamlTitle') }}</h2>
           <div class="settings-yaml-actions">
             <button
               type="button"
               class="btn"
               :disabled="exporting || loading"
-              title="导出全部任务配置为 autobackup-tasks.yaml"
-              aria-label="导出全部任务配置为 autobackup-tasks.yaml"
+              :title="t('settings.exportAllTitle')"
+              :aria-label="t('settings.exportAllTitle')"
               @click="downloadConfig"
             >
-              {{ exporting ? '导出中…' : '导出任务 YAML' }}
+              {{ exporting ? t('settings.exporting') : t('settings.exportYaml') }}
             </button>
             <button
               type="button"
@@ -657,7 +694,7 @@ onMounted(() => {
               :disabled="importing"
               @click="chooseImportFile"
             >
-              选择 YAML 文件
+              {{ t('settings.chooseYaml') }}
             </button>
             <input
               ref="fileInput"
@@ -672,7 +709,7 @@ onMounted(() => {
               :disabled="importing || importText.trim() === ''"
               @click="runImport"
             >
-              {{ importing ? '导入中…' : '导入任务' }}
+              {{ importing ? t('settings.importing') : t('settings.importTasks') }}
             </button>
             <button
               type="button"
@@ -680,7 +717,7 @@ onMounted(() => {
               :disabled="importing || importText === ''"
               @click="clearImport"
             >
-              清空
+              {{ t('settings.clear') }}
             </button>
           </div>
         </div>
@@ -690,24 +727,29 @@ onMounted(() => {
           class="text-input yaml-text"
           rows="8"
           spellcheck="false"
-          placeholder="在此粘贴 YAML 内容，例如：&#10;version: 1&#10;tasks:&#10;  - id: t1&#10;    name: 示例任务&#10;    type: full&#10;    ..."
+          :placeholder="t('settings.yamlPlaceholder')"
           :disabled="importing"
         ></textarea>
         <div v-if="importError" class="field-error" role="alert">{{ importError }}</div>
 
         <div v-if="importResult" class="import-report">
           <p class="hint">
-            成功 {{ importResult.imported.length }} 个，失败 {{ importResult.errors.length }} 个。
+            {{
+              t('settings.importSummary', {
+                success: importResult.imported.length,
+                failed: importResult.errors.length,
+              })
+            }}
           </p>
           <ul v-if="importResult.imported.length">
             <li v-for="item in importResult.imported" :key="item.id">
               {{ item.id }} ·
-              {{ item.action === 'created' ? '新建' : '更新' }}
+              {{ item.action === 'created' ? t('settings.created') : t('settings.updated') }}
             </li>
           </ul>
           <ul v-if="importResult.errors.length" class="import-errors">
             <li v-for="item in importResult.errors" :key="`${item.id}|${item.error}`">
-              {{ item.id === '' ? '（无 ID）' : item.id }}：{{ item.error }}
+              {{ item.id === '' ? t('settings.noId') : item.id }}：{{ item.error }}
             </li>
           </ul>
         </div>
@@ -737,25 +779,30 @@ onMounted(() => {
   scroll-margin-top: calc(var(--header-h) + 14px);
 }
 
-/* 左列纵向堆叠：Web/端口 → 日志级别 → 增量备份 → 检查更新 */
-#settings-web {
+/* 左列纵向堆叠：界面语言 → Web/端口 → 日志级别 → 增量备份 → 检查更新 */
+#settings-language {
   grid-column: 1;
   grid-row: 1;
 }
 
-#settings-logs {
+#settings-web {
   grid-column: 1;
   grid-row: 2;
 }
 
-#settings-incr {
+#settings-logs {
   grid-column: 1;
   grid-row: 3;
 }
 
-#settings-update {
+#settings-incr {
   grid-column: 1;
   grid-row: 4;
+}
+
+#settings-update {
+  grid-column: 1;
+  grid-row: 5;
 }
 
 .settings-card {
@@ -780,13 +827,15 @@ onMounted(() => {
   grid-template-columns: minmax(0, 1fr);
 }
 
-.settings-incr-card h2 {
+.settings-incr-card h2,
+.settings-language-card h2 {
   margin: 0;
   font-size: 13px;
   font-weight: 600;
   color: var(--text);
 }
 
+.settings-language-card .form-grid,
 .settings-incr-card .form-grid {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -878,7 +927,7 @@ onMounted(() => {
 
 .settings-yaml-card {
   grid-column: 2;
-  grid-row: 1 / span 4;
+  grid-row: 1 / span 5;
 }
 
 .settings-yaml-head {
@@ -940,7 +989,8 @@ onMounted(() => {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  /* 单列时恢复自然流：左列四张按顺序堆叠，yaml 卡片排最后 */
+  /* 单列时恢复自然流：左列五张按顺序堆叠，yaml 卡片排最后 */
+  #settings-language,
   #settings-web,
   #settings-logs,
   #settings-incr,

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { setLocale } from '../i18n'
 import {
   activeDisplayName,
   activeKeyOf,
@@ -88,6 +89,7 @@ describe('activeKindOf', () => {
 
 describe('activeDisplayName', () => {
   it('备份保持任务名，恢复/导出加中文前缀', () => {
+    setLocale('zh-CN')
     expect(activeDisplayName('backup', '照片')).toBe('照片')
     expect(activeDisplayName('restore', '照片')).toBe('恢复 · 照片')
     expect(activeDisplayName('export', '照片')).toBe('导出 · 照片')
