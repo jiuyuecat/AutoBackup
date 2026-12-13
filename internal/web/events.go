@@ -12,12 +12,72 @@ const (
 	eventRefreshInterval = 500 * time.Millisecond
 	// 15s 心跳，避免代理/浏览器因空闲断开长连接。
 	eventHeartbeatInterval = 15 * time.Second
+
+	// sseCloseEvent 是服务关闭前发给订阅者的结束帧。前端收到后按 EventSource
+	// 默认策略重连即可；服务此时正在退出，重连失败属正常。
+	sseCloseEvent = "event: close\ndata: {}\n\n"
 )
+
+// sseClient 表示一个存活的 SSE 连接。done 由 CloseSSE 关闭，处理协程观察到
+// 后自行写出结束帧并返回。
+//
+// 结束帧只由处理协程写入：http.ResponseWriter 不允许在 handler 返回后被其他
+// goroutine 使用，也不能与 handler 的写入并发；因此 CloseSSE 只做非阻塞的信号
+// 关闭，不直接操作 writer。
+type sseClient struct {
+	w       io.Writer
+	flusher http.Flusher
+	done    chan struct{}
+}
+
+// registerSSEClient 登记连接。返回 false 表示服务已进入关闭流程，调用方应
+// 立即发送结束帧并返回，避免新连接拖住 Shutdown。
+func (s *Server) registerSSEClient(c *sseClient) bool {
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	if s.sseShutdown {
+		return false
+	}
+	s.sseClients[c] = struct{}{}
+	return true
+}
+
+// unregisterSSEClient 注销连接；对已清空的集合重复调用是幂等的。
+func (s *Server) unregisterSSEClient(c *sseClient) {
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	delete(s.sseClients, c)
+}
+
+// CloseSSE 通知所有 SSE 订阅者结束并清空登记表。
+//
+// 它只关闭每个客户端的 done 通道；各自的处理协程被唤醒后写出结束帧并返回，
+// 从而让 http.Server.Shutdown 不必等待这些永不空闲的长连接。可重复调用。
+func (s *Server) CloseSSE() {
+	s.sseMu.Lock()
+	s.sseShutdown = true
+	clients := s.sseClients
+	s.sseClients = make(map[*sseClient]struct{})
+	s.sseMu.Unlock()
+
+	for c := range clients {
+		close(c.done)
+	}
+}
+
+// writeCloseEvent 写出结束帧并 flush；错误只表示客户端已断开，忽略即可。
+func writeCloseEvent(w io.Writer, flusher http.Flusher) {
+	if _, err := io.WriteString(w, sseCloseEvent); err != nil {
+		return
+	}
+	flusher.Flush()
+}
 
 // handleEvents 通过 Server-Sent Events 推送状态快照。
 //
 // 连接建立后立即发送一帧，之后在 Bus 变更通知或 500ms ticker 触发时发送；
-// 请求 context 取消或写入失败时立即退出，不遗留 goroutine。
+// 请求 context 取消、写入失败或服务关闭（CloseSSE）时立即退出，不遗留
+// goroutine。
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w, r, "GET")
@@ -39,7 +99,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	changes, cancel := s.bus.Subscribe()
 	defer cancel()
 
+	// 先登记再写响应头：即使关闭流程恰好在此刻开始，也能保证连接要么被
+	// CloseSSE 通知、要么在登记时直接看到 sseShutdown。
+	client := &sseClient{w: w, flusher: flusher, done: make(chan struct{})}
+	registered := s.registerSSEClient(client)
+	defer s.unregisterSSEClient(client)
+
 	w.WriteHeader(http.StatusOK)
+	if !registered {
+		writeCloseEvent(w, flusher)
+		return
+	}
 	// 首帧必须无条件序列化：缓存可能来自其他订阅者，但仍要保证新连接立刻
 	// 拿到当前完整快照（空切片为 [] 等格式约定由 Snapshot 保证）。
 	if err := s.writeSnapshotEvent(w, flusher, true); err != nil {
@@ -54,6 +124,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-client.done:
+			writeCloseEvent(w, flusher)
 			return
 		case _, open := <-changes:
 			if !open {

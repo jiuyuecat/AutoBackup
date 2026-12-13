@@ -91,6 +91,13 @@ type Server struct {
 	snapVersion uint64
 	snapData    []byte
 	snapValid   bool
+
+	// SSE 订阅者登记表：CloseSSE 用它主动结束长连接，使 http.Server.Shutdown
+	// 不必等到超时。sseShutdown 置位后新连接立即返回结束帧，避免关闭过程中
+	// 又有连接挂住。
+	sseMu       sync.Mutex
+	sseClients  map[*sseClient]struct{}
+	sseShutdown bool
 }
 
 // New 构造 Server；不会启动监听。
@@ -115,12 +122,21 @@ func New(opts Options) *Server {
 		listen:     opts.Listen,
 		startedAt:  opts.StartedAt,
 		filesCache: newFilesCache(nil),
+		sseClients: make(map[*sseClient]struct{}),
 	}
 }
 
 // Handler 返回可直接挂到 http.Server 的路由处理器。
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(s.route)
+}
+
+// ServeHTTP 使 *Server 本身也能作为 http.Handler 使用。
+//
+// 关闭流程需要同时持有路由处理器与 CloseSSE；让 Server 直接实现 Handler，
+// 调用方（internal/app）就能用同一个值启动监听并在 Shutdown 前断开 SSE。
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.route(w, r)
 }
 
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {

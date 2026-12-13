@@ -68,6 +68,7 @@
   - **已知限制**：服务模式（systemd/Windows 服务）下更新器启动的是普通进程、不回 SCM/unit，建议服务场景用"下载新版本"手动替换；更新器等旧进程上限 90 秒；替换后新程序启动失败无回滚。
   - 全门禁通过：Go 32 包 test、改动包 race、双端交叉编译、前端 typecheck/build/58 测试。端到端验证真实 gz 下载→校验→解压还原完整 ELF。浏览器验收因本机 Chrome 路径问题跳过。
 - **v1.2.8（正式版）**：用户测试通过后发布正式版。决定：测试版命名由 `-001/-002` 改为 **`-dev1/-dev2`**（后续从 dev1 开始），`parseVersion` 兼容两种写法（devN 归一化为序号 N），dev 版排序遵循标准 SemVer（正式版 > dev2 > dev1），旧的数字写法仍兼容。DEVELOPMENT 设置表同步更新。验证 Gitee 上 win gz 下载解压后 `--version` 显示正确版本号。
+- v1.2.8 修复（覆盖发布）：①**自动更新在控制台启动场景下不替换**——根因是更新器用 os.StartProcess 继承控制台进程组，用户 Ctrl+C/关窗口时更新器与旧进程一起被杀，tmp 里的 `autobackup-new.exe` 残留。修复：新增 `fsutil.StartDetached`（Windows `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP`，Unix `Setsid`），web apply 的 `startUpdateProcess` 与 app `updaterStartProcess` 均改用它，更新器脱离控制台存活。②**WebUI 关闭超时告警**——SSE 长连接挂住 Shutdown；修复：新增 `Server.CloseSSE()` 主动结束订阅者，serveHTTP 关闭前先调它，残留连接强制关闭的日志从 Warn 降为 Debug。全门禁通过（Go 全量+race+双端编译）。
 
 ## 阶段总览
 

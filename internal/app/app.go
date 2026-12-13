@@ -222,7 +222,9 @@ func Run(ctx context.Context, opts Options) error {
 		StartedAt: startedAt,
 	})
 	webServer.StartSystemSampling(runCtx)
-	runErr := serveHTTP(runCtx, logger, webServer.Handler(), addr)
+	// 传 *web.Server 本身（已实现 http.Handler），关闭时才能通过类型断言
+	// 调用 CloseSSE 主动断开长连接。
+	runErr := serveHTTP(runCtx, logger, webServer, addr)
 
 	// 先取消内部上下文，确保恢复/修复/调度/同步协程都退出后再返回，
 	// 避免日志关闭后仍有协程写入。
@@ -253,15 +255,18 @@ const updaterRetryAttempts = 10
 var updaterRetryDelay = 200 * time.Millisecond
 
 // updaterProcessAlive 与 updaterStartProcess 抽成变量仅为测试注入替身；
-// 生产环境使用 fsutil.ProcessAlive 与 os.StartProcess。
+// 生产环境使用 fsutil.ProcessAlive 与 fsutil.StartDetached。
 var (
 	updaterProcessAlive = fsutil.ProcessAlive
 	updaterStartProcess = func(path string, args []string, attr *os.ProcAttr) error {
-		proc, err := os.StartProcess(path, args, attr)
-		if err != nil {
-			return err
+		// 新程序必须脱离旧进程的控制台/进程组：控制台启动的用户按 Ctrl+C
+		// 或关窗口会向整个进程组发信号，若新程序仍在该组内会被一并杀掉。
+		// 因此忽略 attr.Files（detached 进程不继承标准句柄），只用 Dir。
+		dir := ""
+		if attr != nil {
+			dir = attr.Dir
 		}
-		return proc.Release()
+		return fsutil.StartDetached(path, args, dir)
 	}
 )
 
@@ -320,26 +325,10 @@ func replaceExecutable(newExe, targetExe string) error {
 	}); err != nil {
 		return fmt.Errorf("替换程序失败: %w", err)
 	}
-	if err := updaterStartProcess(targetExe, []string{targetExe}, &os.ProcAttr{Files: updaterStdio()}); err != nil {
+	if err := updaterStartProcess(targetExe, []string{targetExe}, &os.ProcAttr{}); err != nil {
 		return fmt.Errorf("启动新程序失败: %w", err)
 	}
 	return nil
-}
-
-// updaterStdio 返回可继承的标准输入/输出/错误。Windows 服务等场景下标准
-// 句柄无效，此时用 nil 占位（表示子进程该项关闭），避免 StartProcess 因
-// 复制无效句柄而失败；控制台模式则保持日志输出。
-func updaterStdio() []*os.File {
-	out := make([]*os.File, 3)
-	for i, f := range []*os.File{os.Stdin, os.Stdout, os.Stderr} {
-		if f == nil {
-			continue
-		}
-		if _, err := f.Stat(); err == nil {
-			out[i] = f
-		}
-	}
-	return out
 }
 
 // retryUpdaterStep 在 updaterRetryDelay 间隔下重试 fn，最多 updaterRetryAttempts 次。
@@ -420,10 +409,17 @@ func serveHTTP(ctx context.Context, logger *logfile.Logger, handler http.Handler
 	select {
 	case <-ctx.Done():
 		logger.Info("收到退出信号，正在关闭 WebUI")
+		// 先通知 SSE 订阅者结束：/api/events 是永不空闲的长连接，若不主动
+		// 断开，Shutdown 会一直等到超时再强制关闭。
+		if closer, ok := handler.(interface{ CloseSSE() }); ok {
+			closer.CloseSSE()
+		}
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
-			logger.Warn("WebUI 关闭超时，强制结束: %v", err)
+			// 仍有连接未在超时内结束（如客户端卡死）属正常收尾路径，
+			// 不需要用户关注，因此只记 Debug。
+			logger.Debug("WebUI 关闭超时，强制结束残留连接: %v", err)
 			_ = srv.Close()
 		}
 		return nil

@@ -523,6 +523,13 @@ func (r *streamingRecorder) headerValue(key string) string {
 	return r.header.Get(key)
 }
 
+// body 返回已写入的原始内容，供测试检查非 data 帧（如 close 事件、注释心跳）。
+func (r *streamingRecorder) body() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.buf.String()
+}
+
 // snapshots 解析已完整写入的 `data: <json>` 事件；未完整的帧会在下一次轮询重试。
 func (r *streamingRecorder) snapshots() []state.Snapshot {
 	r.mu.Lock()

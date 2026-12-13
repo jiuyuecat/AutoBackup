@@ -35,12 +35,16 @@ var (
 
 // startUpdateProcess 启动更新器进程并立即释放句柄。抽成变量返回 error，
 // 便于测试注入替身而不真正启动进程。
+//
+// 生产实现走 fsutil.StartDetached：更新器必须脱离当前控制台/进程组，否则
+// 控制台启动的用户按 Ctrl+C 或关闭窗口时会把更新器一起杀掉，替换永远不会
+// 发生。因此忽略 attr.Files，只沿用工作目录。
 var startUpdateProcess = func(path string, args []string, attr *os.ProcAttr) error {
-	proc, err := os.StartProcess(path, args, attr)
-	if err != nil {
-		return err
+	dir := ""
+	if attr != nil {
+		dir = attr.Dir
 	}
-	return proc.Release()
+	return fsutil.StartDetached(path, args, dir)
 }
 
 // updateFileNameMaxBytes 是 checksums.txt 的大小上限；正常文件只有几行。
@@ -169,7 +173,7 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	arg := fmt.Sprintf("--apply-update=%d|%s|%s", os.Getpid(), newExe, exePath)
-	attr := &os.ProcAttr{Dir: exeDir, Env: os.Environ(), Files: updateStdio()}
+	attr := &os.ProcAttr{Dir: exeDir, Env: os.Environ()}
 	if err := startUpdateProcess(newExe, []string{newExe, arg}, attr); err != nil {
 		_ = os.Remove(newExe)
 		writeInternalError(w, r, "启动更新器失败", err, "启动更新器失败，请使用下载新版本功能")
@@ -310,22 +314,6 @@ func fetchUpdateChecksum(ctx context.Context, base, gzName string) (string, erro
 		return "", fmt.Errorf("校验文件中缺少 %s 的 SHA256", gzName)
 	}
 	return sum, nil
-}
-
-// updateStdio 返回可继承的标准句柄，供更新器子进程输出诊断。Windows 服务
-// 场景下标准句柄可能无效，此时用 nil 占位（子进程该项关闭），避免
-// StartProcess 复制无效句柄失败。
-func updateStdio() []*os.File {
-	out := make([]*os.File, 3)
-	for i, f := range []*os.File{os.Stdin, os.Stdout, os.Stderr} {
-		if f == nil {
-			continue
-		}
-		if _, err := f.Stat(); err == nil {
-			out[i] = f
-		}
-	}
-	return out
 }
 
 // joinUpdateURL 把源地址与文件名拼成 URL，避免出现双斜杠。
