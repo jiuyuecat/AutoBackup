@@ -514,11 +514,6 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="system-page">
-    <div v-if="loadError" class="inline-banner" role="alert">
-      系统状态刷新失败：{{ loadError }}。当前显示的是最近一次成功数据。
-      <button type="button" class="link-btn" @click="loadStatus">重试</button>
-    </div>
-
     <section class="sys-stats" aria-label="系统状态概览">
       <article
         v-for="stat in stats"
