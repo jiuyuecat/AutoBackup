@@ -59,6 +59,14 @@
 - 注意：检查更新读到 Gitee Release 的 tag/说明后可提示新版本，“前往下载”跳 Release 页；实际 exe 需用户到仓库 bin/ 目录下载。
 - v1.2.8-002（tag，HEAD=3f75b97）：删除主页“任务列表加载失败”与系统状态页“系统状态刷新失败”两处断连红色横幅（含重试按钮）；重建前端 dist 与 win_x64/linux_x64 产物。合并了用户在 Gitee 网页添加的 LICENSE（commit e5aa405），两端 main/tag 已对齐；全门禁通过（Go 30 包 + 前端 58 测试 + typecheck/build）。
 - v1.2.8-003：检查更新两处体验修正：①“接收测试版更新”开关改为**点击即生效**（单独写 `update.prerelease` 到后端并自动重新检查，无需点“保存设置”）；②下载入口给出**国内 Gitee / GitHub 两个按钮**（`release_url` 指 Gitee bin、`download_url_github` 指 GitHub bin，两边 bin 目录均已由镜像同步）。修正“暂无发布版本”误判：根因是此前只推了 tag 未建对应 Release，检查更新读的是 Release 列表；已用仓库凭证重建 v1.2.8-002 Release。全门禁通过。
+- v1.2.8-002（最终，含以上全部，版本号不升）：实现**自动更新（方案 B）**。发布产物改为只放 gzip 包（`autobackup_win_x64.exe.gz` / `autobackup_linux_x64.gz`，约 6MB，绕开 Gitee >10MB 无法程序化下载的限制）+ `checksums.txt`（校验 gz 本身 SHA256）。gzip 不报毒、Go 标准库流式解压。新增：
+  - `internal/autoupdate`：流式下载 gz→校验 SHA256→gzip 解压到目标，100MB 上限、ctx 取消、临时文件原子替换；`ParseChecksums` 解析校验和。
+  - `internal/fsutil`：`AssetGZName(version)` 按平台返回 gz 名；`ProcessAlive(pid)`（build tag 实现，更新器等旧进程退出用）。
+  - web `POST /api/update/apply`（任务忙 409/无权限 403/串行化；下载校验后启动 `--apply-update` 更新器，用户关闭程序后自动覆盖+重启+删 tmp）与 `POST /api/update/download`（下载带版本号文件 `autobackup-v{版本}_{平台}` 到 exe 目录，用户手动替换）。下载源用户选 Gitee/GitHub 单选。
+  - 更新器模式（`cmd/autobackup/main.go` 隐藏 `--apply-update`、`internal/app.RunUpdater`）：等旧 PID 退出→删旧→rename→启动新→删 `{exe目录}/tmp`。Windows/Linux 统一走 tmp + 更新器流程。
+  - 构建脚本改为只输出 gz + checksums（gzip -9 -n 确定性、PowerShell GZipStream）；`.gitignore` 只放行 gz 与 checksums。
+  - **已知限制**：服务模式（systemd/Windows 服务）下更新器启动的是普通进程、不回 SCM/unit，建议服务场景用"下载新版本"手动替换；更新器等旧进程上限 90 秒；替换后新程序启动失败无回滚。
+  - 全门禁通过：Go 32 包 test、改动包 race、双端交叉编译、前端 typecheck/build/58 测试。端到端验证真实 gz 下载→校验→解压还原完整 ELF。浏览器验收因本机 Chrome 路径问题跳过。
 
 ## 阶段总览
 

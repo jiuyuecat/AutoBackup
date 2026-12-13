@@ -11,6 +11,10 @@
 *.db-shm
 
 # 构建产物（bin 随仓库发布，供用户直接下载）
+# bin/ 下只提交发布产物：*.gz 压缩包与 checksums.txt，二者均不得被忽略。
+/bin/*
+!/bin/*.gz
+!/bin/checksums.txt
 /dist/
 *.test
 *.out

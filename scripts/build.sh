@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # 构建前端并交叉编译。默认构建 Windows/Linux x64 两个产物；
 # --all 构建全部 7 个目标；--target=NAME 只构建指定目标。
+# 发布产物只保留 gz 压缩包：构建后立即压缩并删除未压缩文件，
+# 最后在 bin/checksums.txt 写入全部 gz 的 SHA256（供自动更新校验）。
 # 用法: scripts/build.sh [--all] [--target=NAME] [--skip-web]
 set -euo pipefail
 
@@ -114,12 +116,31 @@ build_target() {
   fi
 }
 
+# 发布产物只保留 gz 压缩包（Gitee 对 >10MB 单文件有限制）。
+# -n 去掉头部原始文件名与时间戳，保证同样输入产生同样字节。
+gzip_target() {
+  local out="$1"
+  echo "==> gzip -> ${out}.gz"
+  gzip -9 -n -c "bin/$out" > "bin/${out}.gz"
+  rm -f "bin/$out"
+}
+
 built=()
 for spec in "${selected_specs[@]}"; do
   IFS='|' read -r name goos goarch goarm out <<< "$spec"
   build_target "$name" "$goos" "$goarch" "$goarm" "$out"
-  built+=("bin/$out")
+  gzip_target "$out"
+  built+=("bin/${out}.gz")
+done
+
+# 校验和覆盖 bin 下全部 gz，使 checksums.txt 始终与发布目录内容一致：
+# 任何已发布的 gz 都能被自动更新端查到哈希，且 sha256sum -c 不会报缺文件。
+: > bin/checksums.txt
+for f in bin/*.gz; do
+  [ -e "$f" ] || continue
+  hash="$(sha256sum "$f" | awk '{print $1}')"
+  printf '%s  %s\n' "$hash" "${f#bin/}" >> bin/checksums.txt
 done
 
 echo "==> 完成:"
-printf '  %s\n' "${built[@]}"
+printf '  %s\n' "${built[@]}" "bin/checksums.txt"

@@ -1,7 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { checkUpdate, exportConfig, getSettings, importConfig, updateSettings } from '../api/client'
-import type { ConfigImportResult, UpdateCheckResult } from '../api/types'
+import {
+  ApiError,
+  applyUpdate,
+  checkUpdate,
+  downloadUpdate,
+  exportConfig,
+  getSettings,
+  importConfig,
+  updateSettings,
+} from '../api/client'
+import type { ConfigImportResult, UpdateCheckResult, UpdateSource } from '../api/types'
 import { messageOf, refreshTasks, useAppStore } from '../stores/app'
 
 interface SettingsForm {
@@ -52,6 +61,13 @@ const updateResult = ref<UpdateCheckResult | null>(null)
 const updateError = ref('')
 /** 切换测试版开关后旧检查结果失效，用这条提示要求重新检查。 */
 const updateStaleHint = ref('')
+/** 下载源：Gitee 国内优先，GitHub 作为备选。 */
+const updateSource = ref<UpdateSource>('gitee')
+const updateApplying = ref(false)
+const updateDownloading = ref(false)
+/** 自动更新/下载新版本的结果与错误，与 updateResult 独立，切换开关时清空。 */
+const updateActionResult = ref<{ kind: 'success' | 'info' | 'error'; text: string } | null>(null)
+const updateActionError = ref('')
 
 /** 优先用更新接口返回的当前版本；未检查时回落到侧栏使用的 /api/version。 */
 const currentVersionText = computed(
@@ -68,6 +84,8 @@ async function onPrereleaseChange(event: Event): Promise<void> {
   updateResult.value = null
   updateError.value = ''
   updateStaleHint.value = ''
+  updateActionResult.value = null
+  updateActionError.value = ''
   prereleaseSaving.value = true
   try {
     const result = await updateSettings({ 'update.prerelease': enabled ? 'true' : 'false' })
@@ -302,6 +320,8 @@ async function checkForUpdate(): Promise<void> {
   updateError.value = ''
   updateResult.value = null
   updateStaleHint.value = ''
+  updateActionResult.value = null
+  updateActionError.value = ''
   // 检查期间若开关被切换，返回的结果对应旧过滤条件，直接丢弃。
   const requestedPrerelease = form.updatePrerelease
   try {
@@ -316,6 +336,75 @@ async function checkForUpdate(): Promise<void> {
     updateError.value = messageOf(err)
   } finally {
     updateChecking.value = false
+  }
+}
+
+/** 403 或提示含“权限/只读”时，引导用户改用“下载新版本”手动替换。 */
+function isPermissionFailure(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.status === 403 || /权限|只读/.test(err.message)
+  }
+  return err instanceof Error && /权限|只读/.test(err.message)
+}
+
+function actionVersionText(version: string | undefined): string {
+  const text = (version ?? '').trim()
+  return text === '' ? '' : ` ${displayVersion(text)}`
+}
+
+/** POST /api/update/apply：自动下载并替换/重启。 */
+async function runApplyUpdate(): Promise<void> {
+  if (updateApplying.value || updateDownloading.value) return
+  updateApplying.value = true
+  updateActionResult.value = null
+  updateActionError.value = ''
+  try {
+    const result = await applyUpdate(updateSource.value)
+    if (result.message !== undefined && result.message.trim() !== '') {
+      updateActionResult.value = { kind: 'success', text: result.message }
+    } else if (result.stage === 'restarting') {
+      updateActionResult.value = {
+        kind: 'success',
+        text: `新版本${actionVersionText(result.latest_version)}已下载，正在重启 AutoBackup…`,
+      }
+    } else {
+      updateActionResult.value = {
+        kind: 'success',
+        text: `新版本${actionVersionText(result.latest_version)}已下载，重启后生效。`,
+      }
+    }
+  } catch (err) {
+    if (isPermissionFailure(err)) {
+      updateActionError.value = `自动更新失败：${messageOf(err)} 可点击“下载新版本”保存安装包，手动替换并重启。`
+    } else {
+      updateActionError.value = `自动更新失败：${messageOf(err)}`
+    }
+  } finally {
+    updateApplying.value = false
+  }
+}
+
+/** POST /api/update/download：仅下载安装包，交给用户手动替换。 */
+async function runDownloadUpdate(): Promise<void> {
+  if (updateApplying.value || updateDownloading.value) return
+  updateDownloading.value = true
+  updateActionResult.value = null
+  updateActionError.value = ''
+  try {
+    const result = await downloadUpdate(updateSource.value)
+    const path = result.path.trim()
+    const versionText = displayVersion(result.version)
+    updateActionResult.value = {
+      kind: 'info',
+      text:
+        path === ''
+          ? `新版本 ${versionText} 已下载，请手动替换并重启。`
+          : `已下载到：${path}，请手动替换并重启（版本 ${versionText}）。`,
+    }
+  } catch (err) {
+    updateActionError.value = `下载新版本失败：${messageOf(err)}`
+  } finally {
+    updateDownloading.value = false
   }
 }
 
@@ -461,6 +550,35 @@ onMounted(() => {
 
         <div v-if="updateStaleHint" class="hint" role="status">{{ updateStaleHint }}</div>
 
+        <div class="field settings-update-source">
+          <span class="field-label">下载源</span>
+          <div class="update-source-options" role="radiogroup" aria-label="下载源">
+            <label class="check-row" for="settings-update-source-gitee">
+              <input
+                id="settings-update-source-gitee"
+                v-model="updateSource"
+                type="radio"
+                name="update-source"
+                value="gitee"
+                :disabled="updateApplying || updateDownloading"
+              />
+              <span>Gitee（国内）</span>
+            </label>
+            <label class="check-row" for="settings-update-source-github">
+              <input
+                id="settings-update-source-github"
+                v-model="updateSource"
+                type="radio"
+                name="update-source"
+                value="github"
+                :disabled="updateApplying || updateDownloading"
+              />
+              <span>GitHub（国外）</span>
+            </label>
+          </div>
+          <div class="hint">国内网络优先选 Gitee；Gitee 不可用时切换到 GitHub。</div>
+        </div>
+
         <div v-if="updateError" class="field-error" role="alert">
           检查更新失败：{{ updateError }}
         </div>
@@ -497,6 +615,25 @@ onMounted(() => {
                 GitHub 下载
               </a>
             </div>
+            <div class="update-download">
+              <button
+                type="button"
+                class="btn btn-primary"
+                :disabled="updateApplying || updateDownloading"
+                @click="runApplyUpdate"
+              >
+                {{ updateApplying ? '自动更新中…' : '自动更新' }}
+              </button>
+              <button
+                type="button"
+                class="btn"
+                :disabled="updateApplying || updateDownloading"
+                @click="runDownloadUpdate"
+              >
+                {{ updateDownloading ? '下载中…' : '下载新版本' }}
+              </button>
+            </div>
+            <p class="hint">当前下载源：{{ updateSource === 'gitee' ? 'Gitee（国内）' : 'GitHub（国外）' }}</p>
           </template>
           <p v-else-if="updateResult.status === 'up_to_date'" class="update-title">
             已是最新版本
@@ -506,6 +643,18 @@ onMounted(() => {
           </p>
           <p v-else class="update-title">开发版本，跳过更新检查</p>
         </div>
+
+        <div v-if="updateActionError" class="field-error" role="alert">
+          {{ updateActionError }}
+        </div>
+        <p
+          v-else-if="updateActionResult"
+          class="update-action-result"
+          :class="`update-action-${updateActionResult.kind}`"
+          role="status"
+        >
+          {{ updateActionResult.text }}
+        </p>
       </section>
 
       <section id="settings-yaml" class="card settings-card settings-yaml-card">
@@ -715,6 +864,36 @@ onMounted(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.settings-update-source {
+  gap: 6px;
+}
+
+.update-source-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.update-action-result {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.update-action-success {
+  color: var(--ok);
+}
+
+.update-action-info {
+  color: var(--accent-2);
+}
+
+.update-action-error {
+  color: var(--err);
 }
 
 .settings-yaml-card {

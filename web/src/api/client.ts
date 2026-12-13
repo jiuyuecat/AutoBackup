@@ -33,8 +33,11 @@ import type {
   SystemStatus,
   TaskDTO,
   TaskPayload,
+  UpdateApplyResult,
   UpdateAsset,
   UpdateCheckResult,
+  UpdateDownloadResult,
+  UpdateSource,
   UpdateStatus,
 } from './types'
 
@@ -909,6 +912,34 @@ function normalizeUpdateResult(raw: unknown): UpdateCheckResult {
 /** GET /api/update/check：查询最新发布版本，错误由 request 统一归一化为 ApiError。 */
 export async function checkUpdate(signal?: AbortSignal): Promise<UpdateCheckResult> {
   return normalizeUpdateResult(await request<unknown>('/update/check', { signal }))
+}
+
+/**
+ * POST /api/update/apply：自动下载并替换程序，stage 表示进度。
+ * 无权限/目录只读时后端返回 403，request 会把服务端 message 放进 ApiError。
+ */
+export async function applyUpdate(source: UpdateSource): Promise<UpdateApplyResult> {
+  const data = await request<unknown>('/update/apply', { method: 'POST', body: { source } })
+  const record = asRecord(data)
+  const latestVersion = textField(record, 'latest_version')
+  const message = textField(record, 'message')
+  return {
+    ok: true,
+    stage: textField(record, 'stage'),
+    ...(latestVersion === '' ? {} : { latest_version: latestVersion }),
+    ...(message === '' ? {} : { message }),
+  }
+}
+
+/** POST /api/update/download：只下载新版本到本地，由用户手动替换。 */
+export async function downloadUpdate(source: UpdateSource): Promise<UpdateDownloadResult> {
+  const data = await request<unknown>('/update/download', { method: 'POST', body: { source } })
+  const record = asRecord(data)
+  return {
+    ok: true,
+    path: textField(record, 'path'),
+    version: textField(record, 'version'),
+  }
 }
 
 function normalizeSystemHistory(raw: unknown): SystemHistoryPoint[] {

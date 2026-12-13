@@ -1,5 +1,7 @@
 ﻿# 构建前端并交叉编译。默认构建 Windows/Linux x64 两个产物；
 # -All 构建全部 7 个目标；-Target NAME 只构建指定目标。
+# 发布产物只保留 gz 压缩包：构建后立即压缩并删除未压缩文件，
+# 最后在 bin/checksums.txt 写入全部 gz 的 SHA256（供自动更新校验）。
 # 用法: powershell -File scripts/build.ps1 [-All] [-Target NAME] [-SkipWeb]
 param(
     [switch]$All,
@@ -65,6 +67,30 @@ $ldflags = "-s -w -X autobackup/internal/version.Version=$version " +
 New-Item -ItemType Directory -Force -Path bin | Out-Null
 
 $env:CGO_ENABLED = "0"
+
+# 发布产物只保留 gz 压缩包（Gitee 对 >10MB 单文件有限制）。
+# GZipStream 头部不含时间戳，同样输入产生同样字节。
+function Compress-Target {
+    param([string]$Out)
+    $src = "bin/$Out"
+    $dst = "bin/$Out.gz"
+    Write-Host "==> gzip -> $Out.gz"
+    $in = [System.IO.File]::OpenRead((Resolve-Path $src))
+    try {
+        $outStream = [System.IO.File]::Create((Join-Path (Get-Location) $dst))
+        try {
+            $gz = New-Object System.IO.Compression.GZipStream(
+                $outStream,
+                [System.IO.Compression.CompressionLevel]::Optimal,
+                $true)
+            try { $in.CopyTo($gz) } finally { $gz.Dispose() }
+        }
+        finally { $outStream.Dispose() }
+    }
+    finally { $in.Dispose() }
+    Remove-Item -Force $src
+}
+
 $built = @()
 foreach ($t in $selected) {
     $out = $t.Out
@@ -75,8 +101,23 @@ foreach ($t in $selected) {
     if ($t.Goarm) { $env:GOARM = $t.Goarm } else { Remove-Item Env:GOARM -ErrorAction SilentlyContinue }
     go build -trimpath -ldflags $ldflags -o "bin/$out" ./cmd/autobackup
     if ($LASTEXITCODE -ne 0) { throw "$($t.Name) 构建失败" }
-    $built += "bin/$out"
+    Compress-Target $out
+    $built += "bin/$out.gz"
+}
+
+# 校验和覆盖 bin 下全部 gz（含此前构建的其它目标），
+# 保证 checksums.txt 始终描述当前发布目录的真实内容。
+$lines = @()
+Get-ChildItem -Path bin -Filter *.gz -File | Sort-Object Name | ForEach-Object {
+    $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+    $lines += "$hash  $($_.Name)"
+}
+if ($lines.Count -gt 0) {
+    [System.IO.File]::WriteAllText(
+        (Join-Path (Get-Location) "bin/checksums.txt"),
+        ($lines -join "`n") + "`n")
 }
 
 Write-Host "==> 完成:"
 $built | ForEach-Object { Write-Host "  $_" }
+Write-Host "  bin/checksums.txt"

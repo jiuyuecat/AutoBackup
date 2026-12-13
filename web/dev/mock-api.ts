@@ -1483,6 +1483,36 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return
   }
 
+  // 自动更新 / 下载新版本：只校验 source，返回固定成功结果，便于开发验证。
+  if (path === '/api/update/apply' || path === '/api/update/download') {
+    if (method !== 'POST') {
+      sendError(res, 405, 'method not allowed')
+      return
+    }
+    const body = await readJSON(req)
+    const source = str(body.source).trim().toLowerCase()
+    if (source !== 'gitee' && source !== 'github') {
+      sendError(res, 400, '下载源必须是 gitee 或 github')
+      return
+    }
+    const sourceLabel = source === 'gitee' ? 'Gitee' : 'GitHub'
+    if (path === '/api/update/apply') {
+      sendJSON(res, 200, {
+        ok: true,
+        stage: 'restarting',
+        latest_version: 'v1.2.8-001',
+        message: `已从 ${sourceLabel} 下载新版本，AutoBackup 正在重启。`,
+      })
+      return
+    }
+    sendJSON(res, 200, {
+      ok: true,
+      path: 'D:\\AutoBackupData\\updates\\AutoBackup-v1.2.8-001-x64.exe',
+      version: 'v1.2.8-001',
+    })
+    return
+  }
+
   if (path === '/api/notifications/clear') {
     if (method !== 'POST') {
       sendError(res, 405, 'method not allowed')

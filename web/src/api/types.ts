@@ -457,6 +457,24 @@ export interface UpdateCheckResult {
   sources_ok: string[]
 }
 
+/** 更新下载源：gitee 为国内，github 为国外。 */
+export type UpdateSource = 'gitee' | 'github'
+
+/** POST /api/update/apply 的响应；stage 由后端定义（如 downloaded/restarting）。 */
+export interface UpdateApplyResult {
+  ok: true
+  stage: string
+  latest_version?: string
+  message?: string
+}
+
+/** POST /api/update/download 的响应；path 为下载文件的本地路径。 */
+export interface UpdateDownloadResult {
+  ok: true
+  path: string
+  version: string
+}
+
 export type ConfigImportAction = 'created' | 'updated'
 
 export interface ConfigImportItem {

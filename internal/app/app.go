@@ -234,6 +234,169 @@ func Run(ctx context.Context, opts Options) error {
 	return runErr
 }
 
+// 更新器等待旧进程退出的轮询参数；做成变量便于测试缩短。
+var (
+	updaterWaitTimeout  = 90 * time.Second
+	updaterPollInterval = 200 * time.Millisecond
+)
+
+const (
+	updaterArgSeparator  = "|"
+	updaterArgFieldCount = 3
+	updaterTmpDirName    = "tmp"
+)
+
+// updaterRetryAttempts/updaterRetryDelay 用于旧进程刚退出、文件句柄尚未完全
+// 释放时的短重试（Windows 上删除刚退出的 exe 偶发共享冲突）。
+const updaterRetryAttempts = 10
+
+var updaterRetryDelay = 200 * time.Millisecond
+
+// updaterProcessAlive 与 updaterStartProcess 抽成变量仅为测试注入替身；
+// 生产环境使用 fsutil.ProcessAlive 与 os.StartProcess。
+var (
+	updaterProcessAlive = fsutil.ProcessAlive
+	updaterStartProcess = func(path string, args []string, attr *os.ProcAttr) error {
+		proc, err := os.StartProcess(path, args, attr)
+		if err != nil {
+			return err
+		}
+		return proc.Release()
+	}
+)
+
+// RunUpdater 以后台“更新器”身份运行：等待旧进程退出后，用下载好的新可执行
+// 文件替换目标程序，再启动新程序，最后清理临时目录。
+//
+// raw 由 Web 层生成，格式为 `PID|新exe路径|目标exe路径`。返回进程退出码：
+// 0 表示替换并重启成功，非 0 表示失败（调用方直接 os.Exit）。
+//
+// 该模式不触碰数据目录、日志与数据库，只是最小化的文件替换器；等待旧进程
+// 退出是必要步骤，Windows 不允许覆盖正在运行的可执行文件。
+func RunUpdater(raw string) int {
+	pid, newExe, targetExe, err := parseUpdaterArgs(raw)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "更新器参数无效:", err)
+		return 1
+	}
+	logf := func(format string, args ...any) {
+		fmt.Fprintf(os.Stderr, "更新器: "+format+"\n", args...)
+	}
+
+	if !waitProcessExit(pid, updaterWaitTimeout, updaterPollInterval) {
+		logf("等待旧进程 %d 退出超时，放弃替换", pid)
+		cleanupUpdaterTmp(newExe, targetExe)
+		return 1
+	}
+	if err := replaceExecutable(newExe, targetExe); err != nil {
+		logf("%v", err)
+		cleanupUpdaterTmp(newExe, targetExe)
+		return 1
+	}
+
+	// 临时目录里只有本次下载的产物；Windows 上更新器自身仍占用其中一个
+	// 文件，删除可能失败，忽略即可，下次更新会复用/覆盖。
+	_ = os.RemoveAll(filepath.Join(filepath.Dir(targetExe), updaterTmpDirName))
+	return 0
+}
+
+// replaceExecutable 删除旧目标、把新程序改名到目标位置并启动它。
+// 目标程序可能已被用户删除或移动，NotExist 不视为错误。
+//
+// 旧进程刚退出时，Windows 可能仍短暂持有 exe 句柄，删除/改名会返回共享冲突；
+// 这里做短重试，避免“明明已退出却替换失败”。
+func replaceExecutable(newExe, targetExe string) error {
+	if err := retryUpdaterStep(func() error {
+		err := os.Remove(targetExe)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}); err != nil {
+		return fmt.Errorf("删除旧程序失败: %w", err)
+	}
+	if err := retryUpdaterStep(func() error {
+		return os.Rename(newExe, targetExe)
+	}); err != nil {
+		return fmt.Errorf("替换程序失败: %w", err)
+	}
+	if err := updaterStartProcess(targetExe, []string{targetExe}, &os.ProcAttr{Files: updaterStdio()}); err != nil {
+		return fmt.Errorf("启动新程序失败: %w", err)
+	}
+	return nil
+}
+
+// updaterStdio 返回可继承的标准输入/输出/错误。Windows 服务等场景下标准
+// 句柄无效，此时用 nil 占位（表示子进程该项关闭），避免 StartProcess 因
+// 复制无效句柄而失败；控制台模式则保持日志输出。
+func updaterStdio() []*os.File {
+	out := make([]*os.File, 3)
+	for i, f := range []*os.File{os.Stdin, os.Stdout, os.Stderr} {
+		if f == nil {
+			continue
+		}
+		if _, err := f.Stat(); err == nil {
+			out[i] = f
+		}
+	}
+	return out
+}
+
+// retryUpdaterStep 在 updaterRetryDelay 间隔下重试 fn，最多 updaterRetryAttempts 次。
+func retryUpdaterStep(fn func() error) error {
+	var err error
+	for i := 0; i < updaterRetryAttempts; i++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if i < updaterRetryAttempts-1 {
+			time.Sleep(updaterRetryDelay)
+		}
+	}
+	return err
+}
+
+// cleanupUpdaterTmp 尽力删除下载的新程序与同级 tmp 目录；失败忽略。
+// 注意：更新器自身可能正从 tmp 中运行，Windows 下删除会失败，属预期。
+func cleanupUpdaterTmp(newExe, targetExe string) {
+	_ = os.Remove(newExe)
+	_ = os.RemoveAll(filepath.Join(filepath.Dir(targetExe), updaterTmpDirName))
+}
+
+// parseUpdaterArgs 解析 `PID|新exe路径|目标exe路径`。三段均不能为空，
+// PID 必须是正整数；路径按原样使用（Web 层给出的是绝对路径）。
+func parseUpdaterArgs(raw string) (pid int, newExe, targetExe string, err error) {
+	parts := strings.SplitN(strings.TrimSpace(raw), updaterArgSeparator, updaterArgFieldCount)
+	if len(parts) != updaterArgFieldCount {
+		return 0, "", "", fmt.Errorf("应为 PID|新exe路径|目标exe路径，实际 %q", raw)
+	}
+	pidText := strings.TrimSpace(parts[0])
+	newExe = strings.TrimSpace(parts[1])
+	targetExe = strings.TrimSpace(parts[2])
+	pid, convErr := strconv.Atoi(pidText)
+	if convErr != nil || pid <= 0 {
+		return 0, "", "", fmt.Errorf("PID 无效: %q", pidText)
+	}
+	if newExe == "" || targetExe == "" {
+		return 0, "", "", fmt.Errorf("新程序路径与目标路径不能为空")
+	}
+	return pid, newExe, targetExe, nil
+}
+
+// waitProcessExit 轮询等待 pid 退出，超时返回 false。
+func waitProcessExit(pid int, timeout, interval time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if !updaterProcessAlive(pid) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(interval)
+	}
+}
+
 // serveHTTP 启动 HTTP 监听并阻塞到 ctx 取消或监听失败。
 func serveHTTP(ctx context.Context, logger *logfile.Logger, handler http.Handler, addr string) error {
 	srv := &http.Server{

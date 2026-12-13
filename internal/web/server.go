@@ -140,6 +140,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleVersion(w, r)
 	case r.URL.Path == "/api/update/check":
 		s.handleUpdateCheck(w, r)
+	case r.URL.Path == "/api/update/apply":
+		s.handleUpdateApply(w, r)
+	case r.URL.Path == "/api/update/download":
+		s.handleUpdateDownload(w, r)
 	case r.URL.Path == "/api/system":
 		s.handleSystem(w, r)
 	case r.URL.Path == "/api/tasks":
