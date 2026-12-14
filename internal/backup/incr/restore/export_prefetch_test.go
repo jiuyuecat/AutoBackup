@@ -299,6 +299,18 @@ func (f *prefetchFixture) setBsCache(key string, id int64) {
 	f.blockSets[key] = id
 }
 
+// TestExportPrefetchBudgetDefault 锁定生产默认预取预算为 64MiB。预算决定导出
+// 时的峰值内存（一批最多暂存这么多解压块数据），改动必须是有意为之。
+func TestExportPrefetchBudgetDefault(t *testing.T) {
+	const want = 64 * 1024 * 1024
+	if exportPrefetchBytes != want {
+		t.Fatalf("exportPrefetchBytes = %d，期望 %d", exportPrefetchBytes, want)
+	}
+	if exportPrefetchBudget != want {
+		t.Fatalf("exportPrefetchBudget = %d，期望 %d", exportPrefetchBudget, want)
+	}
+}
+
 // TestExportPrefetchByteIdentical 构造多卷、多文件、跨卷块的版本，分别用
 // 旧的逐文件读取路径（exportPrefetchDisabled=true）与新的按卷分组预取路径
 // 导出，断言两个 zip 的输出字节完全一致。

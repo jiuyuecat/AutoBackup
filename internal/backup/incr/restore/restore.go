@@ -50,7 +50,8 @@ const maxReportItems = 500
 // 查询索引库没有意义。缓存生命周期仅限一次运行，不跨请求复用；只缓存成功
 // 结果，查询失败仍返回原错误，后续引用会重新查询。
 //
-// 当前恢复与导出都是单 goroutine 消费缓存；互斥锁保证缓存本身可安全读取。
+// 当前恢复的串行旧路径与导出都是单 goroutine 消费缓存；双缓冲恢复流水线
+// 中生产者（只读预取）与消费者（写文件）会并发查询，互斥锁保证缓存本身安全。
 type blockQueryCache struct {
 	mu        sync.Mutex
 	blockSets map[int64]*index.BlockSet
@@ -521,7 +522,13 @@ func selectFileLookups(all []index.FileLookup, paths []string) ([]index.FileLook
 	return selected, warnings
 }
 
-// restoreRun 汇总一次恢复的可变状态。单 goroutine 使用。
+// restoreRun 汇总一次恢复的可变状态。
+//
+// 双缓冲恢复时由两个 goroutine 共享：主 goroutine（消费者）独占目标目录、
+// report/进度字段与竞争策略状态；后台生产者只做只读预取（块序列查询与读卷），
+// 不触碰 target 目录与 report。底层 blockStore 与 blockQueryCache 自带互斥，
+// 可并发访问。warnMu 保护 report.Warnings 与截断计数，保证告警回调与报告
+// 顺序一致（与导出侧一致，为未来可能的生产者告警留出安全边界）。
 type restoreRun struct {
 	db      *index.DB
 	fileSet *index.FileSet
@@ -577,6 +584,10 @@ type restoreRun struct {
 	progressBytes int64
 	progressSent  bool
 
+	// warnMu 保护 report.Warnings、suppressedWarnings 与 onWarning 回调的串行
+	// 追加。双缓冲恢复的生产者只做只读预取，目前不产生告警；加锁与导出侧保持
+	// 一致，保证将来生产者告警时回调与报告仍一一对应、顺序一致。
+	warnMu             sync.Mutex
 	suppressedWarnings int
 	suppressedErrors   int
 }
@@ -590,6 +601,10 @@ type dirMeta struct {
 
 // run 执行恢复：按 path 顺序处理条目（父目录先于子项），最后统一恢复目录
 // 元数据。
+//
+// 普通文件走双缓冲流水线：后台生产者预读下一批块，主 goroutine 同时写当前
+// 批，磁盘读取与目标文件写入重叠。restorePrefetchDisabled（仅测试）时退回
+// 逐块串行旧路径，用于对拍。
 func (r *restoreRun) run(ctx context.Context) (Report, error) {
 	// started 在 prepare 中赋值，进度上报用它写 Active.StartedAt 供前端计算 ETA。
 	started := r.started
@@ -600,27 +615,161 @@ func (r *restoreRun) run(ctx context.Context) (Report, error) {
 	// 终态强制上报一次，保证被节流的计数收敛到最终报告（含成功/取消/出错路径）。
 	defer r.emitProgress(true)
 
-	for _, entry := range r.entries {
-		if err := ctx.Err(); err != nil {
-			return r.report, err
+	if restorePrefetchDisabled {
+		for _, entry := range r.entries {
+			if err := ctx.Err(); err != nil {
+				return r.report, err
+			}
+			if err := taskpause.Wait(ctx); err != nil {
+				return r.report, err
+			}
+			if err := r.restoreEntry(ctx, entry); err != nil {
+				return r.report, err
+			}
 		}
-		if err := taskpause.Wait(ctx); err != nil {
-			return r.report, err
-		}
-		if err := r.restoreEntry(ctx, entry); err != nil {
-			return r.report, err
-		}
+		r.applyDirMetas()
+		r.logFinished(started)
+		return r.report, nil
+	}
+
+	if err := r.runPipelined(ctx); err != nil {
+		return r.report, err
 	}
 
 	r.applyDirMetas()
+	r.logFinished(started)
+	return r.report, nil
+}
 
+// runPipelined 执行双缓冲恢复主循环。
+//
+// 段划分把连续文件批与单个非文件条目分开；文件批进入 jobs 通道由生产者预读，
+// 非文件条目由主 goroutine 按原位置处理。任一时刻最多“正在写的 1 批 + 已读
+// 好的 1 批”驻留内存。所有会修改目标目录/报告状态的逻辑都在主 goroutine。
+func (r *restoreRun) runPipelined(ctx context.Context) error {
+	segments := r.sliceRestoreSegments()
+
+	jobs := make(chan restoreBatchJob, 1)
+	results := make(chan restoreBatchResult, 1)
+	pipeCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r.runRestoreBatchProducer(pipeCtx, jobs, results)
+	}()
+	// 清理顺序：先取消（唤醒阻塞在 channel 上的生产者），再关 jobs 并等待，
+	// 保证主 goroutine 返回前生产者一定已退出，不会在 run 状态被回收后继续
+	// 读取。生产者只读块、不写目标目录，取消是安全的。
+	defer func() {
+		cancel()
+		close(jobs)
+		wg.Wait()
+	}()
+
+	next := 0
+	// pipeErr 优先父 ctx.Err()（保持“取消返回 ctx.Err()”语义，含 DeadlineExceeded），
+	// 其次内部管道的取消。
+	pipeErr := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return pipeCtx.Err()
+	}
+	// sendNextFileBatch 发送下一个文件批；非文件段跳过（它们不进预读通道）。
+	sendNextFileBatch := func() (bool, error) {
+		for next < len(segments) && segments[next].nonFile {
+			next++
+		}
+		if next >= len(segments) {
+			return false, nil
+		}
+		seg := segments[next]
+		next++
+		select {
+		case jobs <- restoreBatchJob{entries: r.entries[seg.filesStart:seg.filesEnd], index: seg.batch}:
+			return true, nil
+		case <-pipeCtx.Done():
+			return false, pipeErr()
+		}
+	}
+	// receiveBatch 等待生产者交回一批已预读的数据。
+	receiveBatch := func() (*preparedRestoreBatch, error) {
+		select {
+		case res := <-results:
+			if res.err != nil {
+				return nil, res.err
+			}
+			return res.prepared, nil
+		case <-pipeCtx.Done():
+			return nil, pipeErr()
+		}
+	}
+
+	// 预读第一批；此后每写一批前先发送下一批，实现“写批 N 时读批 N+1”。
+	var pending *preparedRestoreBatch
+	havePending := false
+	if ok, err := sendNextFileBatch(); err != nil {
+		return err
+	} else if ok {
+		prepared, err := receiveBatch()
+		if err != nil {
+			return err
+		}
+		pending, havePending = prepared, true
+	}
+
+	for si := 0; si < len(segments); si++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
+			return err
+		}
+		seg := segments[si]
+		if seg.nonFile {
+			// 非文件条目按原位置处理；不增加 files/bytes。
+			if err := r.restoreEntry(ctx, seg.entry); err != nil {
+				return err
+			}
+			continue
+		}
+		if !havePending {
+			// 切段与发送顺序一致，正常不会发生；防御性报错避免静默丢数据。
+			return errRestorePipelineInternal
+		}
+		prepared := pending
+		pending, havePending = nil, false
+
+		// 先发送下一批，让生产者在主 goroutine 写当前批时开始读下一批。
+		ok, err := sendNextFileBatch()
+		if err != nil {
+			return err
+		}
+		restorePipelineEvent("write-start", seg.batch)
+		if err := r.writePrepared(ctx, prepared); err != nil {
+			return err
+		}
+		restorePipelineEvent("write-done", seg.batch)
+		if ok {
+			prepared, err := receiveBatch()
+			if err != nil {
+				return err
+			}
+			pending, havePending = prepared, true
+		}
+	}
+	return nil
+}
+
+// logFinished 写恢复完成日志。
+func (r *restoreRun) logFinished(started time.Time) {
 	elapsed := time.Since(started)
 	if elapsed < 0 {
 		elapsed = 0
 	}
 	r.info("[%s] 恢复完成 — %d files, 用时 %s, %s",
 		r.taskID, r.report.Restored, formatElapsed(elapsed), r.root)
-	return r.report, nil
 }
 
 // close 释放索引库与打开的 dblock 句柄。
@@ -643,8 +792,11 @@ func (r *restoreRun) info(format string, args ...any) {
 }
 
 // warnf 记录一条警告并写 WARN 日志；超过上限后只累计计数，由
-// flushSuppressed 统一输出汇总，避免日志与报告无限增长。
+// flushSuppressed 统一输出汇总，避免日志与报告无限增长。warnMu 保证与未来的
+// 生产者告警串行追加，回调与 Warnings 一一对应。
 func (r *restoreRun) warnf(format string, args ...any) {
+	r.warnMu.Lock()
+	defer r.warnMu.Unlock()
 	if len(r.report.Warnings) >= maxReportItems {
 		r.suppressedWarnings++
 		return
@@ -674,6 +826,7 @@ func (r *restoreRun) errorf(format string, args ...any) {
 
 // flushSuppressed 把被截断的警告/错误以一条提示追加到报告，并写汇总日志。
 func (r *restoreRun) flushSuppressed() {
+	r.warnMu.Lock()
 	if r.suppressedWarnings > 0 {
 		msg := fmt.Sprintf("另有 %d 条警告未显示（仅保留前 %d 条，详见日志）",
 			r.suppressedWarnings, maxReportItems)
@@ -687,6 +840,7 @@ func (r *restoreRun) flushSuppressed() {
 				r.suppressedWarnings, maxReportItems)
 		}
 	}
+	r.warnMu.Unlock()
 	if r.suppressedErrors > 0 {
 		r.report.Errors = append(r.report.Errors,
 			fmt.Sprintf("另有 %d 条错误未显示（仅保留前 %d 条，详见日志）",

@@ -20,14 +20,27 @@ import (
 	"autobackup/internal/taskpause"
 )
 
-// restoreEntry 分派一个版本条目。返回非 nil 错误只表示 ctx 取消；条目级
-// 问题（非法路径、冲突、块损坏）记录到 Report 后继续。
+// restoreEntry 分派一个版本条目（串行旧路径）。返回非 nil 错误只表示 ctx
+// 取消；条目级问题（非法路径、冲突、块损坏）记录到 Report 后继续。
 func (r *restoreRun) restoreEntry(ctx context.Context, entry index.FileLookup) error {
 	rel, err := normalizeRelPath(entry.Path)
 	if err != nil {
 		r.skipWarn("恢复路径 %q 非法，已跳过: %v", entry.Path, err)
 		return nil
 	}
+	return r.restoreEntryRel(ctx, entry, rel, nil, nil)
+}
+
+// restoreEntryRel 在已规范化的相对路径上处理一个条目。
+//
+// prefetched 非 nil 时文件块数据来自双缓冲流水线的预读 map；nil 时走逐块
+// 现场读取的旧路径。prefetchErr 是生产者预读该文件时遇到的块级错误：它必须
+// 在冲突策略判定“确实要写这个文件”之后才生效，保证 skip 策略下被跳过的
+// 文件不会因为预读失败而变成错误（与串行旧路径的顺序一致）。
+//
+// 大小写冲突、目录改名映射等状态依赖处理顺序，全部在消费者侧按原始条目
+// 顺序执行，生产者只做只读预取，不触碰这些状态。
+func (r *restoreRun) restoreEntryRel(ctx context.Context, entry index.FileLookup, rel string, prefetched map[int64][]byte, prefetchErr error) error {
 	if other, conflict := r.caseConflict(rel); conflict {
 		r.skipWarn("路径 %q 与 %q 在目标文件系统上大小写冲突，已跳过", entry.Path, other)
 		return nil
@@ -48,7 +61,7 @@ func (r *restoreRun) restoreEntry(ctx context.Context, entry index.FileLookup) e
 		r.restoreSymlink(actual, dest, entry)
 		return nil
 	case "file":
-		return r.restoreFile(ctx, actual, dest, entry)
+		return r.restoreFile(ctx, actual, dest, entry, prefetched, prefetchErr)
 	default:
 		r.skipWarn("条目 %q 的类型 %q 未知，已跳过", entry.Path, entry.Type)
 		return nil
@@ -57,7 +70,11 @@ func (r *restoreRun) restoreEntry(ctx context.Context, entry index.FileLookup) e
 
 // restoreFile 恢复一个普通文件：解析 blockset、按 blocksetentry 顺序读取
 // 块、写同目录临时文件、校验整文件 SHA256、原子改名、恢复元数据。
-func (r *restoreRun) restoreFile(ctx context.Context, rel, dest string, entry index.FileLookup) error {
+//
+// prefetched 非 nil 时块数据来自预读 map（双缓冲流水线），否则现场 readBlock。
+// prefetchErr 非 nil 表示生产者预读该文件失败；只在真正进入写文件阶段后返回，
+// 让 skip 冲突策略仍能正常跳过而不误报。
+func (r *restoreRun) restoreFile(ctx context.Context, rel, dest string, entry index.FileLookup, prefetched map[int64][]byte, prefetchErr error) error {
 	parent := parentRel(rel)
 	if err := r.ensureDirs(parent); err != nil {
 		r.failFile(entry, err)
@@ -94,7 +111,7 @@ func (r *restoreRun) restoreFile(ctx context.Context, rel, dest string, entry in
 	// CreateTemp 默认 0600；先给普通文件权限，ApplyMeta 会按清单覆盖。
 	_ = tmp.Chmod(0o644)
 
-	written, err := r.writeFileContent(ctx, entry, tmp)
+	written, err := r.writeFileContent(ctx, entry, tmp, prefetched, prefetchErr)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -127,48 +144,97 @@ func (r *restoreRun) restoreFile(ctx context.Context, rel, dest string, entry in
 	return nil
 }
 
-// writeFileContent 把 blockset 的所有数据块顺序写入 w，并校验每块与整文件
-// 的 SHA256。返回写入的字节数。
-func (r *restoreRun) writeFileContent(ctx context.Context, entry index.FileLookup, w io.Writer) (int64, error) {
+// planFileContent 完成旧 writeFileContent 的前置校验：解析块序列与块列表，
+// 检查大小/空块序列。返回 blockSet==nil 表示文件没有块序列。错误文案与旧
+// 实现逐字一致，由调用方记为文件级失败。
+//
+// warn=false 用于双缓冲生产者的只读预读：此时不产生任何告警，消费者随后以
+// warn=true 重新调用（命中查询缓存，不再访问数据库）在原始条目顺序上补发
+// “索引大小与块序列长度不一致”告警，保证告警顺序与串行旧路径一致。
+func (r *restoreRun) planFileContent(ctx context.Context, entry index.FileLookup, warn bool) (*index.BlockSet, []index.BlockSetEntry, error) {
 	if entry.BlocksetID == 0 {
 		// 空文件在索引库中没有 blockset（blockset_id=NULL），属于正常情况；
 		// 大小非 0 却没有 blockset 说明索引数据已损坏，不能静默创建空文件，
 		// 否则用户会拿到“恢复成功”的 0 字节文件。
 		if entry.Size > 0 {
-			return 0, fmt.Errorf("文件大小为 %d 但缺少块序列，无法恢复", entry.Size)
+			return nil, nil, fmt.Errorf("文件大小为 %d 但缺少块序列，无法恢复", entry.Size)
 		}
-		return 0, nil
+		return nil, nil, nil
 	}
 
 	blockSet, err := r.cache.blockSet(ctx, r.db, entry.BlocksetID)
 	if err != nil {
-		return 0, fmt.Errorf("读取块序列 %d 失败: %w", entry.BlocksetID, err)
+		return nil, nil, fmt.Errorf("读取块序列 %d 失败: %w", entry.BlocksetID, err)
 	}
 	if blockSet.Length == 0 {
 		// 空 blockset 只允许用于空文件；大小非 0 说明索引数据已损坏，
 		// 不能静默创建大小不符的空文件。
 		if entry.Size > 0 {
-			return 0, fmt.Errorf("文件大小为 %d，但块序列 %d 的长度为 0", entry.Size, blockSet.ID)
+			return nil, nil, fmt.Errorf("文件大小为 %d，但块序列 %d 的长度为 0", entry.Size, blockSet.ID)
 		}
-		if blockSet.FullHash != "" {
-			emptySum := sha256.Sum256(nil)
-			actual := base64.RawURLEncoding.EncodeToString(emptySum[:])
-			if actual != blockSet.FullHash {
-				return 0, fmt.Errorf("文件内容校验失败：期望 %s，实际 %s", blockSet.FullHash, actual)
-			}
-		}
-		return 0, nil
+		return blockSet, nil, nil
 	}
-	if entry.Size != blockSet.Length {
+	if entry.Size != blockSet.Length && warn {
 		r.warnf("文件 %s 的索引大小 %d 与块序列长度 %d 不一致", entry.Path, entry.Size, blockSet.Length)
 	}
 
 	entries, err := r.cache.blockSetEntries(ctx, r.db, blockSet.ID)
 	if err != nil {
-		return 0, fmt.Errorf("读取块序列 %d 的块列表失败: %w", blockSet.ID, err)
+		return nil, nil, fmt.Errorf("读取块序列 %d 的块列表失败: %w", blockSet.ID, err)
 	}
 	if len(entries) == 0 {
-		return 0, fmt.Errorf("块序列 %d 的长度为 %d，但没有任何块记录", blockSet.ID, blockSet.Length)
+		return nil, nil, fmt.Errorf("块序列 %d 的长度为 %d，但没有任何块记录", blockSet.ID, blockSet.Length)
+	}
+	return blockSet, entries, nil
+}
+
+// verifyEmptyBlockSetHash 校验空 blockset 的整文件哈希（空内容 SHA256）。
+func verifyEmptyBlockSetHash(blockSet *index.BlockSet) error {
+	if blockSet == nil || blockSet.FullHash == "" {
+		return nil
+	}
+	emptySum := sha256.Sum256(nil)
+	actual := base64.RawURLEncoding.EncodeToString(emptySum[:])
+	if actual != blockSet.FullHash {
+		return fmt.Errorf("文件内容校验失败：期望 %s，实际 %s", blockSet.FullHash, actual)
+	}
+	return nil
+}
+
+// verifyFileContent 校验写入长度与整文件 SHA256；错误文案与旧实现一致。
+func verifyFileContent(blockSet *index.BlockSet, written int64, sum []byte) error {
+	if written != blockSet.Length {
+		return fmt.Errorf("块序列 %d 的长度 %d 与实际块总大小 %d 不一致",
+			blockSet.ID, blockSet.Length, written)
+	}
+	if actual := base64.RawURLEncoding.EncodeToString(sum); actual != blockSet.FullHash {
+		return fmt.Errorf("文件内容校验失败：期望 %s，实际 %s", blockSet.FullHash, actual)
+	}
+	return nil
+}
+
+// writeFileContent 把 blockset 的所有数据块顺序写入 w，并校验每块与整文件
+// 的 SHA256。返回写入的字节数。
+//
+// prefetched 非 nil 时块数据来自双缓冲流水线的预读 map（消费者按 blocksetentry
+// 的 idx 顺序写出，字节序不变）；nil 时逐块现场 readBlock。prefetchErr 是生产
+// 者预读阶段记录的文件级错误，直接返回给调用方记为失败。
+func (r *restoreRun) writeFileContent(ctx context.Context, entry index.FileLookup, w io.Writer, prefetched map[int64][]byte, prefetchErr error) (int64, error) {
+	// 先做与旧实现相同的前置规划与告警，保证“索引大小不一致”等告警在原始
+	// 条目顺序上发出；随后才把生产者预读的块级错误交出去，保持与串行路径
+	// 相同的“告警 → 失败”顺序。
+	blockSet, entries, err := r.planFileContent(ctx, entry, true)
+	if err != nil {
+		return 0, err
+	}
+	if prefetchErr != nil {
+		return 0, prefetchErr
+	}
+	if blockSet == nil || blockSet.Length == 0 {
+		if err := verifyEmptyBlockSetHash(blockSet); err != nil {
+			return 0, err
+		}
+		return 0, nil
 	}
 
 	hasher := sha256.New()
@@ -182,17 +248,26 @@ func (r *restoreRun) writeFileContent(ctx context.Context, entry index.FileLooku
 		if err := taskpause.Wait(ctx); err != nil {
 			return written, err
 		}
-		if r.blockHook != nil {
-			r.blockHook()
-		}
 
-		block, err := r.cache.block(ctx, r.db, blockSetEntry.BlockID)
-		if err != nil {
-			return written, fmt.Errorf("读取块记录 %d 失败: %w", blockSetEntry.BlockID, err)
+		var data []byte
+		if prefetched != nil {
+			data = prefetched[blockSetEntry.BlockID]
 		}
-		data, err := r.blocks.readBlock(ctx, r.db, block)
-		if err != nil {
-			return written, err
+		if data == nil {
+			// 旧路径或预读缺块时的回退：语义与触发条件与旧实现一致。块读取
+			// 钩子只在真正现场读块时调用；流水线预读路径由生产者调用，这里
+			// 不再读取 blockHook，避免与生产者 goroutine 产生数据竞争。
+			if prefetched == nil && r.blockHook != nil {
+				r.blockHook()
+			}
+			block, err := r.cache.block(ctx, r.db, blockSetEntry.BlockID)
+			if err != nil {
+				return written, fmt.Errorf("读取块记录 %d 失败: %w", blockSetEntry.BlockID, err)
+			}
+			data, err = r.blocks.readBlock(ctx, r.db, block)
+			if err != nil {
+				return written, err
+			}
 		}
 		if _, err := out.Write(data); err != nil {
 			return written, fmt.Errorf("写入临时文件失败: %w", err)
@@ -202,12 +277,8 @@ func (r *restoreRun) writeFileContent(ctx context.Context, entry index.FileLooku
 		r.updateActive(entry.Path, false)
 	}
 
-	if written != blockSet.Length {
-		return written, fmt.Errorf("块序列 %d 的长度 %d 与实际块总大小 %d 不一致",
-			blockSet.ID, blockSet.Length, written)
-	}
-	if actual := base64.RawURLEncoding.EncodeToString(hasher.Sum(nil)); actual != blockSet.FullHash {
-		return written, fmt.Errorf("文件内容校验失败：期望 %s，实际 %s", blockSet.FullHash, actual)
+	if err := verifyFileContent(blockSet, written, hasher.Sum(nil)); err != nil {
+		return written, err
 	}
 	return written, nil
 }

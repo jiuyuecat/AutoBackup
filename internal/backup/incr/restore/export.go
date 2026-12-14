@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"autobackup/internal/backup/incr/index"
@@ -106,9 +107,14 @@ func ExportZip(ctx context.Context, opts ExportOptions, w io.Writer) (ExportResu
 	return run.result, nil
 }
 
-// exportPrefetchBytes 是按卷分组预取的字节预算：一批内最多暂存这么多字节的
-// 块数据，批结束时释放，避免大版本导出把整个备份读进内存。
-const exportPrefetchBytes = 128 * 1024 * 1024
+// exportPrefetchBytes 是按卷分组预取的字节预算：一批内最多暂存 64MiB 解压后
+// 的块数据，批写完即释放。导出采用双缓冲流水线：后台生产者读批 N+1 与主
+// goroutine 写批 N 重叠，任一批数据在写出后立即释放，稳定驻留最多两批，
+// 峰值约 2×64MiB（写批 N 与已读好的批 N+1）。
+//
+// 单文件超过预算时仍会独占一批，因此峰值略高于 2 倍预算，取决于最大单文件
+// 大小。
+const exportPrefetchBytes = 64 * 1024 * 1024
 
 // 进度回调节流：一批写完后按时间/文件数决定是否上报，避免几万次回调 ×
 // SSE 上报风暴。第一个条目与最后一个条目强制上报，保证进度条从 0 起步并在
@@ -130,7 +136,24 @@ var exportPrefetchDisabled = false
 // 用于对拍物理序与 Hash 序两种读法的导出字节是否完全一致；生产恒为 false。
 var exportPhysicalSortDisabled = false
 
-// exportRun 汇总一次导出的可变状态；单 goroutine 使用。
+// exportPipelineObserver 仅供本包测试观测双缓冲流水线的批次时序：事件名 +
+// 从 0 开始的批序号。生产恒为 nil。prepare-* 事件来自后台生产者 goroutine，
+// write-* 事件来自主 goroutine，测试实现必须自行加锁；只在批级调用，开销可忽略。
+var exportPipelineObserver func(event string, batch int64)
+
+// exportPipelineEvent 触发测试观察者；生产路径只是空判断。
+func exportPipelineEvent(event string, batch int64) {
+	if exportPipelineObserver != nil {
+		exportPipelineObserver(event, batch)
+	}
+}
+
+// exportRun 汇总一次导出的可变状态。
+//
+// 双缓冲导出时由两个 goroutine 共享：主 goroutine 负责写 zip 并独占
+// result.Files/Bytes 与进度字段；后台生产者只做读（块查询/读卷），可能经
+// warnf 追加警告，警告相关状态由 warnMu 保护。底层 blockStore 与
+// blockQueryCache 自带互斥，可并发访问。
 type exportRun struct {
 	db      *index.DB
 	taskID  string
@@ -155,6 +178,10 @@ type exportRun struct {
 	progressFiles int64
 	emitted       bool
 
+	// warnMu 保护 result.Warnings 与 suppressedWarnings：双缓冲导出时后台
+	// 生产者（planFile 的非法路径等）与写 zip 的主 goroutine 都可能产生警告，
+	// 必须串行追加，保证回调与 Warnings 一一对应。
+	warnMu             sync.Mutex
 	suppressedWarnings int
 }
 
@@ -269,11 +296,16 @@ func (r *exportRun) close() {
 
 // write 按 path 顺序把全部条目写入 zip。
 //
-// 普通文件采用“按卷分组预取”：以整文件为边界分批，每批先把所有唯一块按
-// dblock 卷分组、按卷顺序读进内存，再按原文件顺序写出。这样卷句柄 LRU 不再
-// 随文件顺序反复抖动（机械盘上从几万次随机定位变成按卷顺序扫），同时 zip
-// 条目的顺序、块顺序与每个块内容都不变，输出与逐文件读取逐字节一致。
-// 目录、符号链接等小条目仍走原 writeEntry；预取只覆盖普通文件。
+// 普通文件采用“按卷分组预取 + 双缓冲流水线”：以整文件为边界分批，后台生产者
+// 负责把下一批的唯一块按 dblock 卷分组、按卷顺序读进内存，主 goroutine 同时
+// 把当前批按原文件顺序写进 zip。这样磁盘读取（生产者）与 zip 压缩/写出
+// （主 goroutine）重叠，消除了旧实现“读完一批再写一批”的磁盘空转。zip 条目
+// 的顺序、块顺序与每个块内容都不变，输出与逐文件读取逐字节一致。
+//
+// 有界交接：jobs 与 results 容量均为 1，任一时刻最多“主 goroutine 正在写的
+// 1 批 + 生产者已读好的 1 批”驻留内存，约 2×exportPrefetchBudget。
+// 目录、符号链接等小条目不能进入预读通道（它们要按序写 zip），仍在主
+// goroutine 处理；它们会打断连续文件段，但不会阻塞已经发送的预读批。
 func (r *exportRun) write(ctx context.Context, zw *zip.Writer) error {
 	started := time.Now()
 	r.info("[导出] 版本 %d（%s），共 %d 个条目", r.fileSet.ID, r.fileSet.Timestamp, len(r.entries))
@@ -299,65 +331,363 @@ func (r *exportRun) write(ctx context.Context, zw *zip.Writer) error {
 		return r.finishWrite(started)
 	}
 
-	// batch 收集一批连续的文件条目；目录/符号链接等非文件条目直接写出，
-	// 不进入预取，但它们会打断连续文件段——为保证批内是连续的文件区间，
-	// 遇到非文件条目时先冲刷当前批。
-	var batch []index.FileLookup
-	var batchBytes int64
-	flush := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		// writeFileBatch 内部按条目上报进度；这里不再重复上报。
-		if err := r.writeFileBatch(ctx, zw, batch); err != nil {
+	// 先按原逻辑切段：连续文件批 + 单个非文件条目。段只记录 r.entries 的
+	// 半开区间，不复制条目。
+	segments := r.sliceSegments()
+
+	jobs := make(chan exportBatchJob, 1)
+	results := make(chan exportBatchResult, 1)
+	pipeCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r.runBatchProducer(pipeCtx, jobs, results)
+	}()
+	// 清理顺序：先取消（唤醒阻塞在 channel 上的生产者），再关 jobs 并等待，
+	// 保证主 goroutine 返回前生产者一定已退出，不会在 zip writer 被回收后
+	// 继续使用 run 状态。生产者只读块、不写 zip，取消是安全的。
+	defer func() {
+		cancel()
+		close(jobs)
+		wg.Wait()
+	}()
+
+	next := 0
+	// pipeErr 返回对外暴露的取消错误：优先父 ctx.Err()（保持原有“取消返回
+	// ctx.Err()”的语义，含 DeadlineExceeded），其次内部管道的取消。
+	pipeErr := func() error {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		batch = nil
-		batchBytes = 0
-		return nil
+		return pipeCtx.Err()
+	}
+	// sendNextFileBatch 发送下一个文件批；非文件段跳过（它们不进预读通道）。
+	sendNextFileBatch := func() (bool, error) {
+		for next < len(segments) && segments[next].nonFile {
+			next++
+		}
+		if next >= len(segments) {
+			return false, nil
+		}
+		seg := segments[next]
+		next++
+		select {
+		case jobs <- exportBatchJob{entries: r.entries[seg.filesStart:seg.filesEnd], index: seg.batch}:
+			return true, nil
+		case <-pipeCtx.Done():
+			return false, pipeErr()
+		}
+	}
+	// receiveBatch 等待生产者交回一批已读好的数据。
+	receiveBatch := func() (*preparedBatch, error) {
+		select {
+		case res := <-results:
+			if res.err != nil {
+				return nil, res.err
+			}
+			return res.prepared, nil
+		case <-pipeCtx.Done():
+			return nil, pipeErr()
+		}
 	}
 
-	for _, entry := range r.entries {
+	// 预读第一批；此后每写一批前先发送下一批，实现“写批 N 时读批 N+1”。
+	var pending *preparedBatch
+	havePending := false
+	if ok, err := sendNextFileBatch(); err != nil {
+		return err
+	} else if ok {
+		prepared, err := receiveBatch()
+		if err != nil {
+			return err
+		}
+		pending, havePending = prepared, true
+	}
+
+	for si := 0; si < len(segments); si++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := taskpause.Wait(ctx); err != nil {
 			return err
 		}
-		if entry.Type != "file" {
-			if err := flush(); err != nil {
+		seg := segments[si]
+		if seg.nonFile {
+			// 非文件条目按原位置写出；不增加 files/bytes，但仍按时间节流上报
+			// 一次，让仅含目录/符号链接的版本也有可见进度。
+			if err := r.writeEntry(ctx, zw, seg.entry); err != nil {
 				return err
 			}
-			if err := r.writeEntry(ctx, zw, entry); err != nil {
-				return err
-			}
-			// 非文件条目不增加 files/bytes，但仍按时间节流上报一次，让仅含
-			// 目录/符号链接的版本也有可见进度。
 			r.reportProgress(false)
 			continue
 		}
-
-		size := entry.Size
-		if size < 0 {
-			size = 0
+		if !havePending {
+			// 切段与发送顺序一致，正常不会发生；防御性报错避免静默丢数据。
+			return errors.New("导出流水线内部错误：文件批未就绪")
 		}
-		// 累加达到预算即结束本批；单文件超过预算时它自己独占一批，不拆
-		// 文件（一个文件的所有块必须同批）。
-		if len(batch) > 0 && batchBytes+size > exportPrefetchBudget {
-			if err := flush(); err != nil {
+		prepared := pending
+		pending, havePending = nil, false
+
+		// 先发送下一批，让生产者在主 goroutine 写当前批时开始读下一批。
+		ok, err := sendNextFileBatch()
+		if err != nil {
+			return err
+		}
+		exportPipelineEvent("write-start", seg.batch)
+		if err := r.writePrepared(ctx, zw, prepared); err != nil {
+			return err
+		}
+		exportPipelineEvent("write-done", seg.batch)
+		if ok {
+			prepared, err := receiveBatch()
+			if err != nil {
 				return err
 			}
+			pending, havePending = prepared, true
 		}
-		batch = append(batch, entry)
-		batchBytes += size
-	}
-	if err := flush(); err != nil {
-		return err
 	}
 	// 最后一个条目写完强制上报终态（空版本也已由入口的 0/0 覆盖）。
 	r.reportProgress(true)
 
 	return r.finishWrite(started)
+}
+
+// exportSegment 是导出流水线的一段：连续文件批（r.entries 的半开区间）或单个
+// 非文件条目。非文件条目不进预读通道，由主 goroutine 按序写出。
+type exportSegment struct {
+	filesStart int
+	filesEnd   int
+	nonFile    bool
+	entry      index.FileLookup
+	batch      int64 // 文件批序号，从 0 开始；仅用于测试观察时序
+}
+
+// exportBatchJob 是交给后台生产者的一批文件条目。
+type exportBatchJob struct {
+	entries []index.FileLookup
+	index   int64
+}
+
+// exportBatchResult 是生产者交回的一批已读好的数据或错误。
+type exportBatchResult struct {
+	prepared *preparedBatch
+	err      error
+}
+
+// sliceSegments 按原“整文件为边界 + 字节预算”的规则把 r.entries 切成流水线
+// 段：连续文件归入同一批，非文件条目单独成段。单文件超过预算时独占一批，
+// 不拆文件（一个文件的所有块必须同批）。
+func (r *exportRun) sliceSegments() []exportSegment {
+	segments := make([]exportSegment, 0, len(r.entries))
+	var (
+		batchStart int
+		batchBytes int64
+		batch      int64
+		inBatch    bool
+	)
+	flush := func(end int) {
+		if !inBatch {
+			return
+		}
+		segments = append(segments, exportSegment{
+			filesStart: batchStart, filesEnd: end, batch: batch,
+		})
+		batch++
+		inBatch = false
+		batchBytes = 0
+	}
+
+	for i, entry := range r.entries {
+		if entry.Type != "file" {
+			flush(i)
+			segments = append(segments, exportSegment{nonFile: true, entry: entry})
+			continue
+		}
+		size := entry.Size
+		if size < 0 {
+			size = 0
+		}
+		if inBatch && batchBytes+size > exportPrefetchBudget {
+			flush(i)
+		}
+		if !inBatch {
+			batchStart = i
+			inBatch = true
+		}
+		batchBytes += size
+	}
+	flush(len(r.entries))
+	return segments
+}
+
+// runBatchProducer 是双缓冲流水线的后台生产者：从 jobs 取文件批，只做读
+// （planFile → 批量块记录 → 物理序排序 → readBlock），不碰 zip writer。
+// ctx 取消、jobs 关闭或任一批准备失败时退出；失败时把错误交给消费者后退出，
+// 由消费者 cancel 唤醒。
+func (r *exportRun) runBatchProducer(ctx context.Context, jobs <-chan exportBatchJob, results chan<- exportBatchResult) {
+	for {
+		var job exportBatchJob
+		select {
+		case <-ctx.Done():
+			return
+		case next, ok := <-jobs:
+			if !ok {
+				return
+			}
+			job = next
+		}
+
+		exportPipelineEvent("prepare-start", job.index)
+		prepared, err := r.prepareBatch(ctx, job.entries)
+		if err != nil {
+			select {
+			case results <- exportBatchResult{err: err}:
+			case <-ctx.Done():
+			}
+			return
+		}
+		exportPipelineEvent("prepare-done", job.index)
+		select {
+		case results <- exportBatchResult{prepared: prepared}:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// preparedBatch 是一批已读入内存、可直接写 zip 的数据。
+// plans 顺序 = batch 内文件原始顺序；prefetched 是 blockID->解压后块数据。
+type preparedBatch struct {
+	plans      []*plannedFile
+	prefetched map[int64][]byte
+}
+
+// prepareBatch 只做读：planFile → 批量 primeBlocks → 取 block 记录 → 按
+// (VolumeID, 物理偏移, Hash) 排序 → 逐个 readBlock 填 prefetched。返回
+// preparedBatch，不碰 zip writer；由后台生产者调用。
+func (r *exportRun) prepareBatch(ctx context.Context, batch []index.FileLookup) (*preparedBatch, error) {
+	plans := make([]*plannedFile, 0, len(batch))
+	// 按 block ID 去重；同一块可能被多个文件引用（相同内容）。
+	// blockIDs 收集本批所有唯一 block ID，规划完成后一次批量查询，
+	// 避免逐块 GetBlock（64MB/1MiB 约 64 次点查）。
+	unique := make(map[int64]*exportPrefetchBlock)
+	blockIDs := make([]int64, 0, len(batch)*2)
+	for _, entry := range batch {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
+			return nil, err
+		}
+		plan, err := r.planFile(ctx, entry)
+		if err != nil {
+			return nil, err
+		}
+		if plan == nil {
+			continue // 非法路径等已跳过并告警
+		}
+		plans = append(plans, plan)
+		for _, ref := range plan.blocks {
+			if _, exists := unique[ref.BlockID]; exists {
+				continue
+			}
+			// 占位：block 记录稍后由 primeBlocks 批量填入。
+			unique[ref.BlockID] = &exportPrefetchBlock{path: entry.Path}
+			blockIDs = append(blockIDs, ref.BlockID)
+		}
+	}
+
+	// 批量载入块记录；缺失的 ID 不进缓存，后续 block() 仍按原 ErrNotFound
+	// 语义报错（见下方读取循环）。
+	if len(blockIDs) > 0 {
+		if err := r.cache.primeBlocks(ctx, r.db, blockIDs); err != nil {
+			return nil, err
+		}
+		// 逐块取记录（命中缓存，不再访问 DB），保持与逐条 GetBlock 相同的
+		// 错误文案与触发条件。
+		for id, task := range unique {
+			block, err := r.cache.block(ctx, r.db, id)
+			if err != nil {
+				return nil, fmt.Errorf("读取文件 %s 的块记录 %d 失败: %w", task.path, id, err)
+			}
+			task.block = block
+		}
+	}
+
+	// 按 (VolumeID, 物理偏移) 排序，让同卷块按卷内物理顺序连续读取，
+	// 减少机械盘在同一卷内来回 seek。物理偏移取不到时该块按 0 处理，
+	// 最终排序仍按 (VolumeID, Hash) 稳定退化（见 fallback 判断）。
+	//
+	// 写回仍按文件原始块顺序（见下面的 commitFile），卷内读取顺序不影响
+	// zip 输出字节。
+	tasks := make([]*exportPrefetchBlock, 0, len(unique))
+	physicalSort := !exportPhysicalSortDisabled
+	for _, task := range unique {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
+			return nil, err
+		}
+		// 物理偏移只用于排序，获取失败不影响读取；缺卷/缺块的错误仍由
+		// 后面的 readBlock 按原语义报出。
+		if physicalSort {
+			task.offset, _ = r.blockDataOffset(ctx, task.block)
+		} else {
+			task.offset = 0
+		}
+		tasks = append(tasks, task)
+	}
+	sort.Slice(tasks, func(i, j int) bool {
+		if tasks[i].block.VolumeID != tasks[j].block.VolumeID {
+			return tasks[i].block.VolumeID < tasks[j].block.VolumeID
+		}
+		if tasks[i].offset != tasks[j].offset {
+			return tasks[i].offset < tasks[j].offset
+		}
+		return tasks[i].block.Hash < tasks[j].block.Hash
+	})
+
+	prefetched := make(map[int64][]byte, len(tasks))
+	for _, task := range tasks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
+			return nil, err
+		}
+		data, err := r.blocks.readBlock(ctx, r.db, task.block)
+		if err != nil {
+			return nil, fmt.Errorf("导出文件 %s 失败: %w", task.path, err)
+		}
+		prefetched[task.block.ID] = data
+	}
+
+	return &preparedBatch{plans: plans, prefetched: prefetched}, nil
+}
+
+// writePrepared 只做写：遍历 prepared.plans，按原文件顺序调用 commitFile 并
+// 按节流上报进度，最后释放暂存数据。由主 goroutine 调用，独占 zip writer。
+func (r *exportRun) writePrepared(ctx context.Context, zw *zip.Writer, prepared *preparedBatch) error {
+	for _, plan := range prepared.plans {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := taskpause.Wait(ctx); err != nil {
+			return err
+		}
+		if err := r.commitFile(ctx, zw, plan, prepared.prefetched); err != nil {
+			return err
+		}
+		// 每个文件写出后按节流上报，避免单批包含全部文件时进度条一直 0、
+		// 结束时才突然拉满。
+		r.reportProgress(false)
+	}
+
+	// 批结束即释放暂存数据，不跨批持有。
+	prepared.prefetched = nil
+	return nil
 }
 
 // reportProgress 在写完一个条目后按需回调进度。force=true 用于第一个条目与
@@ -441,126 +771,6 @@ func (r *exportRun) blockDataOffset(ctx context.Context, block *index.Block) (in
 		return 0, false
 	}
 	return offset, true
-}
-
-// writeFileBatch 用两阶段处理一批连续的文件条目：先计划并收集唯一块，按卷
-// 分组预取到内存，再按原顺序写 zip。全程单 goroutine。
-func (r *exportRun) writeFileBatch(ctx context.Context, zw *zip.Writer, batch []index.FileLookup) error {
-	plans := make([]*plannedFile, 0, len(batch))
-	// 按 block ID 去重；同一块可能被多个文件引用（相同内容）。
-	// blockIDs 收集本批所有唯一 block ID，规划完成后一次批量查询，
-	// 避免逐块 GetBlock（128MB/1MiB 约 128 次点查）。
-	unique := make(map[int64]*exportPrefetchBlock)
-	blockIDs := make([]int64, 0, len(batch)*2)
-	for _, entry := range batch {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := taskpause.Wait(ctx); err != nil {
-			return err
-		}
-		plan, err := r.planFile(ctx, entry)
-		if err != nil {
-			return err
-		}
-		if plan == nil {
-			continue // 非法路径等已跳过并告警
-		}
-		plans = append(plans, plan)
-		for _, ref := range plan.blocks {
-			if _, exists := unique[ref.BlockID]; exists {
-				continue
-			}
-			// 占位：block 记录稍后由 primeBlocks 批量填入。
-			unique[ref.BlockID] = &exportPrefetchBlock{path: entry.Path}
-			blockIDs = append(blockIDs, ref.BlockID)
-		}
-	}
-
-	// 批量载入块记录；缺失的 ID 不进缓存，后续 block() 仍按原 ErrNotFound
-	// 语义报错（见下方读取循环）。
-	if len(blockIDs) > 0 {
-		if err := r.cache.primeBlocks(ctx, r.db, blockIDs); err != nil {
-			return err
-		}
-		// 逐块取记录（命中缓存，不再访问 DB），保持与逐条 GetBlock 相同的
-		// 错误文案与触发条件。
-		for id, task := range unique {
-			block, err := r.cache.block(ctx, r.db, id)
-			if err != nil {
-				return fmt.Errorf("读取文件 %s 的块记录 %d 失败: %w", task.path, id, err)
-			}
-			task.block = block
-		}
-	}
-
-	// 按 (VolumeID, 物理偏移) 排序，让同卷块按卷内物理顺序连续读取，
-	// 减少机械盘在同一卷内来回 seek。物理偏移取不到时该块按 0 处理，
-	// 最终排序仍按 (VolumeID, Hash) 稳定退化（见 fallback 判断）。
-	//
-	// 写回仍按文件原始块顺序（见下面的 commitFile），卷内读取顺序不影响
-	// zip 输出字节。
-	tasks := make([]*exportPrefetchBlock, 0, len(unique))
-	physicalSort := !exportPhysicalSortDisabled
-	for _, task := range unique {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := taskpause.Wait(ctx); err != nil {
-			return err
-		}
-		// 物理偏移只用于排序，获取失败不影响读取；缺卷/缺块的错误仍由
-		// 后面的 readBlock 按原语义报出。
-		if physicalSort {
-			task.offset, _ = r.blockDataOffset(ctx, task.block)
-		} else {
-			task.offset = 0
-		}
-		tasks = append(tasks, task)
-	}
-	sort.Slice(tasks, func(i, j int) bool {
-		if tasks[i].block.VolumeID != tasks[j].block.VolumeID {
-			return tasks[i].block.VolumeID < tasks[j].block.VolumeID
-		}
-		if tasks[i].offset != tasks[j].offset {
-			return tasks[i].offset < tasks[j].offset
-		}
-		return tasks[i].block.Hash < tasks[j].block.Hash
-	})
-
-	prefetched := make(map[int64][]byte, len(tasks))
-	for _, task := range tasks {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := taskpause.Wait(ctx); err != nil {
-			return err
-		}
-		data, err := r.blocks.readBlock(ctx, r.db, task.block)
-		if err != nil {
-			return fmt.Errorf("导出文件 %s 失败: %w", task.path, err)
-		}
-		prefetched[task.block.ID] = data
-	}
-
-	for _, plan := range plans {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := taskpause.Wait(ctx); err != nil {
-			return err
-		}
-		if err := r.commitFile(ctx, zw, plan, prefetched); err != nil {
-			return err
-		}
-		// 每个文件写出后按节流上报，避免单批包含全部文件时进度条一直 0、
-		// 结束时才突然拉满。
-		r.reportProgress(false)
-	}
-
-	// 批结束即释放暂存数据，不跨批持有。
-	prefetched = nil
-	return nil
 }
 
 // planFile 解析一个文件条目并读取其块序列，但不读取块数据。返回 nil 表示该
@@ -873,17 +1083,27 @@ func normalizeExportPath(path string) (string, error) {
 }
 
 // warnf 记录一条警告并写 WARN 日志；超过上限后只累计计数，由
-// flushSuppressed 输出一条汇总提示。
+// flushSuppressed 输出一条汇总提示。生产者与主 goroutine 并发调用，用 warnMu
+// 保证 result.Warnings 与回调顺序一致。
 func (r *exportRun) warnf(format string, args ...any) {
+	r.warnMu.Lock()
+	defer r.warnMu.Unlock()
 	if len(r.result.Warnings) >= maxReportItems {
 		r.suppressedWarnings++
 		return
 	}
-	r.emitWarning(fmt.Sprintf(format, args...))
+	r.emitWarningLocked(fmt.Sprintf(format, args...))
 }
 
 // emitWarning 把一条警告写入结果并同步回调；回调与 Warnings 一一对应。
 func (r *exportRun) emitWarning(msg string) {
+	r.warnMu.Lock()
+	defer r.warnMu.Unlock()
+	r.emitWarningLocked(msg)
+}
+
+// emitWarningLocked 是 emitWarning 的实现；调用方持有 warnMu。
+func (r *exportRun) emitWarningLocked(msg string) {
 	r.result.Warnings = append(r.result.Warnings, msg)
 	if r.onWarning != nil {
 		r.onWarning(msg)
@@ -895,14 +1115,18 @@ func (r *exportRun) emitWarning(msg string) {
 
 // flushSuppressed 追加截断提示并写汇总日志。
 func (r *exportRun) flushSuppressed() {
-	if r.suppressedWarnings == 0 {
+	r.warnMu.Lock()
+	suppressed := r.suppressedWarnings
+	if suppressed == 0 {
+		r.warnMu.Unlock()
 		return
 	}
-	r.emitWarning(fmt.Sprintf("另有 %d 条警告未显示（仅保留前 %d 条，详见日志）",
-		r.suppressedWarnings, maxReportItems))
+	r.emitWarningLocked(fmt.Sprintf("另有 %d 条警告未显示（仅保留前 %d 条，详见日志）",
+		suppressed, maxReportItems))
+	r.warnMu.Unlock()
 	if r.log != nil {
 		r.log.Warn("导出警告过多：%d 条未进入报告（仅保留前 %d 条）",
-			r.suppressedWarnings, maxReportItems)
+			suppressed, maxReportItems)
 	}
 }
 

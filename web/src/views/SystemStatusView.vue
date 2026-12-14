@@ -558,7 +558,54 @@ onBeforeUnmount(() => {
           >
             <div class="sys-active-head">
               <span class="sys-active-name">{{ titleOf(item) }}</span>
-              <span class="sys-active-phase">{{ phaseLabel(item.phase) }}</span>
+              <div class="sys-active-head-right">
+                <span class="sys-active-phase">{{ phaseLabel(item.phase) }}</span>
+                <div
+                  class="sys-active-actions"
+                  role="group"
+                  :aria-label="t('system.actionsLabel', { name: titleOf(item) })"
+                >
+                  <button
+                    type="button"
+                    class="task-action"
+                    :disabled="busy || (!isBackup(item) && item.job_id === '')"
+                    :aria-label="`${item.paused ? t('system.resume') : t('system.pause')} ${titleOf(item)}`"
+                    :title="item.paused ? t('system.resume') : t('system.pause')"
+                    @click.stop="togglePause(item)"
+                  >
+                    <AppIcon :name="item.paused ? 'play' : 'clock'" :size="13" />
+                    <span>{{ item.paused ? t('system.resume') : t('system.pause') }}</span>
+                  </button>
+                  <button
+                    v-if="isBackup(item)"
+                    type="button"
+                    class="task-action"
+                    :disabled="busy"
+                    :aria-label="t('system.stopTaskLabel', { name: nameOf(item.task_id) })"
+                    :title="t('system.stopTask')"
+                    @click.stop="cancelActive(item)"
+                  >
+                    <AppIcon name="stop" :size="13" />
+                    <span>{{ t('system.stopTask') }}</span>
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="task-action"
+                    :disabled="busy || item.job_id === ''"
+                    :aria-label="
+                      activeKindOf(item) === 'restore'
+                        ? t('system.stopRestoreJob', { name: titleOf(item) })
+                        : t('system.stopExportJob', { name: titleOf(item) })
+                    "
+                    :title="item.job_id === '' ? t('system.missingJobTitle') : t('system.stopTask')"
+                    @click.stop="cancelActive(item)"
+                  >
+                    <AppIcon name="stop" :size="13" />
+                    <span>{{ t('system.stopTask') }}</span>
+                  </button>
+                </div>
+              </div>
             </div>
             <div class="sys-active-stats">
               <span>{{ t('system.files') }} {{ filesDone(item) }} / {{ filesTotal(item) }}</span>
@@ -587,51 +634,6 @@ onBeforeUnmount(() => {
             </div>
             <div v-if="item.kind !== 'export'" class="sys-active-file">
               {{ t('system.currentFile', { file: item.current_file || '—' }) }}
-            </div>
-            <div
-              class="sys-active-actions"
-              role="group"
-              :aria-label="t('system.actionsLabel', { name: titleOf(item) })"
-            >
-              <button
-                type="button"
-                class="task-action"
-                :disabled="busy || (!isBackup(item) && item.job_id === '')"
-                :aria-label="`${item.paused ? t('system.resume') : t('system.pause')} ${titleOf(item)}`"
-                :title="item.paused ? t('system.resume') : t('system.pause')"
-                @click.stop="togglePause(item)"
-              >
-                <AppIcon :name="item.paused ? 'play' : 'clock'" :size="13" />
-                <span>{{ item.paused ? t('system.resume') : t('system.pause') }}</span>
-              </button>
-              <button
-                v-if="isBackup(item)"
-                type="button"
-                class="task-action"
-                :disabled="busy"
-                :aria-label="t('system.stopTaskLabel', { name: nameOf(item.task_id) })"
-                :title="t('system.stopTask')"
-                @click.stop="cancelActive(item)"
-              >
-                <AppIcon name="stop" :size="13" />
-                <span>{{ t('system.stopTask') }}</span>
-              </button>
-              <button
-                v-else
-                type="button"
-                class="task-action"
-                :disabled="busy || item.job_id === ''"
-                :aria-label="
-                  activeKindOf(item) === 'restore'
-                    ? t('system.stopRestoreJob', { name: titleOf(item) })
-                    : t('system.stopExportJob', { name: titleOf(item) })
-                "
-                :title="item.job_id === '' ? t('system.missingJobTitle') : t('system.stopTask')"
-                @click.stop="cancelActive(item)"
-              >
-                <AppIcon name="stop" :size="13" />
-                <span>{{ t('system.stopTask') }}</span>
-              </button>
             </div>
           </article>
         </div>
@@ -988,12 +990,20 @@ onBeforeUnmount(() => {
 
 /* 操作按钮沿用任务列表的视觉语言（TaskList 的 .task-action），
    因 scoped 样式不能跨组件复用，这里按同一 token 重新声明。 */
+.sys-active-head-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  min-width: 0;
+}
+
 .sys-active-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  margin-top: 6px;
 }
 
 .task-action {
